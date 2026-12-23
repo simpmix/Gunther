@@ -17,6 +17,7 @@ void MemoryManager::reset() {
     directVirtCursor_ = kDirectMemBase;
     flexVirtCursor_ = kFlexibleMemBase;
     lastFaultAddr_ = 0;
+    invalidateTlbLocked();
 }
 
 MemoryManager::Page& MemoryManager::ensurePageLocked(u64 pageIdx, u32 prot) {
@@ -117,6 +118,7 @@ bool MemoryManager::unmapRegion(VAddr addr, u64 size) {
             return r.start >= start && (r.start + r.size) <= end;
         }),
         regions_.end());
+    invalidateTlbLocked();
     return true;
 }
 
@@ -284,19 +286,26 @@ u32 MemoryManager::pageProt(VAddr addr) const {
 
 bool MemoryManager::readBytes(VAddr addr, void* dst, std::size_t size) const {
     if (size == 0) return true;
+    u64 pageOff = addr & kPageMask;
+    if (pageOff + size <= kPageSize) {
+        u8* p = tlbLookup(addr >> 12);
+        if (p) {
+            std::memcpy(dst, p + pageOff, size);
+            return true;
+        }
+        return false;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     u8* out = static_cast<u8*>(dst);
     std::size_t remaining = size;
     VAddr cur = addr;
     while (remaining > 0) {
         u64 pageIdx = cur >> 12;
-        u64 pageOff = cur & kPageMask;
-        std::size_t chunk = std::min<std::size_t>(remaining, static_cast<std::size_t>(kPageSize - pageOff));
+        u64 off = cur & kPageMask;
+        std::size_t chunk = std::min<std::size_t>(remaining, static_cast<std::size_t>(kPageSize - off));
         auto it = pages_.find(pageIdx);
-        if (it == pages_.end()) {
-            return false;
-        }
-        std::memcpy(out, it->second.data->data() + pageOff, chunk);
+        if (it == pages_.end()) return false;
+        std::memcpy(out, it->second.data->data() + off, chunk);
         out += chunk;
         cur += chunk;
         remaining -= chunk;
@@ -306,20 +315,30 @@ bool MemoryManager::readBytes(VAddr addr, void* dst, std::size_t size) const {
 
 bool MemoryManager::writeBytes(VAddr addr, const void* src, std::size_t size) {
     if (size == 0) return true;
+    u64 pageOff = addr & kPageMask;
+    if (pageOff + size <= kPageSize) {
+        u8* p = tlbLookup(addr >> 12);
+        if (p) {
+            std::memcpy(p + pageOff, src, size);
+            return true;
+        }
+        lastFaultAddr_ = addr;
+        return false;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     const u8* in = static_cast<const u8*>(src);
     std::size_t remaining = size;
     VAddr cur = addr;
     while (remaining > 0) {
         u64 pageIdx = cur >> 12;
-        u64 pageOff = cur & kPageMask;
-        std::size_t chunk = std::min<std::size_t>(remaining, static_cast<std::size_t>(kPageSize - pageOff));
+        u64 off = cur & kPageMask;
+        std::size_t chunk = std::min<std::size_t>(remaining, static_cast<std::size_t>(kPageSize - off));
         auto it = pages_.find(pageIdx);
         if (it == pages_.end()) {
             lastFaultAddr_ = cur;
             return false;
         }
-        std::memcpy(it->second.data->data() + pageOff, in, chunk);
+        std::memcpy(it->second.data->data() + off, in, chunk);
         in += chunk;
         cur += chunk;
         remaining -= chunk;
@@ -352,22 +371,38 @@ bool MemoryManager::copyWithin(VAddr dst, VAddr src, u64 size) {
     return writeBytes(dst, tmp.data(), tmp.size());
 }
 
+u8* MemoryManager::tlbFill(u64 pageIdx) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = pages_.find(pageIdx);
+    if (it == pages_.end()) return nullptr;
+    u8* ptr = it->second.data->data();
+    auto& e = tlb_[pageIdx & kTlbMask];
+    e.pageIdx = pageIdx;
+    e.gen = tlbGen_;
+    e.ptr = ptr;
+    return ptr;
+}
+
 std::size_t MemoryManager::readUpTo(VAddr addr, u8* dst, std::size_t maxBytes) const {
     if (maxBytes == 0 || !dst) return 0;
-    std::lock_guard<std::mutex> lock(mutex_);
-    std::size_t copied = 0;
-    VAddr cur = addr;
-    while (copied < maxBytes) {
-        u64 pageIdx = cur >> 12;
-        u64 pageOff = cur & kPageMask;
-        auto it = pages_.find(pageIdx);
-        if (it == pages_.end()) break;
-        std::size_t chunk = std::min<std::size_t>(maxBytes - copied, static_cast<std::size_t>(kPageSize - pageOff));
-        std::memcpy(dst + copied, it->second.data->data() + pageOff, chunk);
-        copied += chunk;
-        cur += chunk;
+    u64 pageIdx = addr >> 12;
+    u64 pageOff = addr & kPageMask;
+    u8* base = tlbLookup(pageIdx);
+    if (base) {
+        std::size_t avail = static_cast<std::size_t>(kPageSize - pageOff);
+        if (maxBytes <= avail) {
+            std::memcpy(dst, base + pageOff, maxBytes);
+            return maxBytes;
+        }
+        std::memcpy(dst, base + pageOff, avail);
+        u8* next = tlbLookup(pageIdx + 1);
+        if (!next) return avail;
+        std::size_t rem = maxBytes - avail;
+        std::size_t c2 = std::min<std::size_t>(rem, kPageSize);
+        std::memcpy(dst + avail, next, c2);
+        return avail + c2;
     }
-    return copied;
+    return 0;
 }
 
 MemoryManager::SerializedState MemoryManager::captureSnapshot() const {
@@ -401,6 +436,7 @@ void MemoryManager::restoreSnapshot(const SerializedState& snap) {
         pg.prot = MemProt::RWX;
         pages_.emplace(idx, std::move(pg));
     }
+    invalidateTlbLocked();
 }
 
 u8* MemoryManager::getHostPtr(VAddr addr, bool /*forWrite*/) {

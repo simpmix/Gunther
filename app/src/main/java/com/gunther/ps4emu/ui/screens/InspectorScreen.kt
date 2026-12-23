@@ -6,10 +6,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Calculate
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -59,7 +55,7 @@ fun InspectorScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = PsBlue),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(GuntherIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Inspect File")
             }
@@ -116,7 +112,7 @@ fun InspectorScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = PsViolet),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Icon(Icons.Default.Calculate, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(GuntherIcons.Calculate, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Compute NID")
                 }
@@ -149,7 +145,7 @@ fun InspectorScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = SurfaceElevated),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(GuntherIcons.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Disassemble", color = TextPrimary)
                 }

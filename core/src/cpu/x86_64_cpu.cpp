@@ -1175,12 +1175,22 @@ StepOutcome X86_64Cpu::step() {
         }
     }
 
-    if (breakpoints_.find(ripStart) != breakpoints_.end()) {
+    if (!breakpoints_.empty() && breakpoints_.find(ripStart) != breakpoints_.end()) {
         return StepOutcome::Breakpoint;
     }
 
-    u8 code[15]{};
-    std::size_t avail = mem_.readUpTo(ripStart, code, sizeof(code));
+    u8 codeBuf[15];
+    const u8* code = codeBuf;
+    std::size_t avail = 0;
+    const u64 pageIdx = ripStart >> 12;
+    const u64 pageOff = ripStart & kPageMask;
+    u8* fastPage = mem_.tlbLookup(pageIdx);
+    if (fastPage && pageOff + 15 <= kPageSize) {
+        code = fastPage + pageOff;
+        avail = 15;
+    } else {
+        avail = mem_.readUpTo(ripStart, codeBuf, sizeof(codeBuf));
+    }
     if (avail == 0) {
         fault("Instruction fetch failed at unmapped address " + toHex(ripStart));
         return StepOutcome::Fault;
@@ -1192,16 +1202,32 @@ StepOutcome X86_64Cpu::step() {
     u8 segOverride = 0;
     bool rex = false, rexW = false, rexR = false, rexX = false, rexB = false;
 
-    while (pos < avail) {
-        u8 b = code[pos];
-        if (b == 0x66) { op66 = true; ++pos; }
-        else if (b == 0x67) { addr32 = true; ++pos; }
-        else if (b == 0xF3) { repF3 = true; ++pos; }
-        else if (b == 0xF2) { repF2 = true; ++pos; }
-        else if (b == 0xF0) { ++pos; } // LOCK
-        else if (b == 0x64 || b == 0x65) { segOverride = b; ++pos; }
-        else if (b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36) { ++pos; }
-        else break;
+    // Fast O(1) prefix classification lookup table (avoids 8 chained comparisons per instruction)
+    static constexpr bool kLegacyPrefix[256] = {
+        /*00*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*10*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*20*/0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0, // 0x26 ES, 0x2E CS
+        /*30*/0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0, // 0x36 SS, 0x3E DS
+        /*40*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*50*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*60*/0,0,0,0,1,1,1,1,0,0,0,0,0,0,0,0, // 0x64 FS, 0x65 GS, 0x66 OpSize, 0x67 AddrSize
+        /*70*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*80*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*90*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*A0*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*B0*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*C0*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*D0*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*E0*/0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        /*F0*/1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0, // 0xF0 LOCK, 0xF2 REPNE, 0xF3 REP
+    };
+    while (pos < avail && kLegacyPrefix[code[pos]]) {
+        u8 b = code[pos++];
+        if (b == 0x66) op66 = true;
+        else if (b == 0x67) addr32 = true;
+        else if (b == 0xF3) repF3 = true;
+        else if (b == 0xF2) repF2 = true;
+        else if (b == 0x64 || b == 0x65) segOverride = b;
     }
     if (pos < avail && code[pos] >= 0x40 && code[pos] <= 0x4F) {
         u8 r = code[pos++];

@@ -1,7 +1,8 @@
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v2.0.0-3B82FF)
+![Version](https://img.shields.io/badge/release-v2.1.0-3B82FF)
+![APK Size](https://img.shields.io/badge/APK%20size-3.19%20MiB-10B981)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-10B981)
 ![License](https://img.shields.io/badge/license-MIT-8B5CF6)
 
@@ -44,10 +45,20 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ---
 
-## Key Features (v2.0.0)
+## Key Features & Optimizations (v2.1.0)
+
+- **Ultra-Lean Android Release APK:** **3.19 MiB** (`3,345,583 bytes`) — reduced by **94.3%** from v2.0.0's 55.55 MiB by replacing the ~16 MB `material-icons-extended` dependency with inline vector glyphs (`GuntherIcons.kt`), enabling R8 minification + resource shrinking, `-O3 -ffunction-sections -fdata-sections -Wl,--gc-sections`, and compressed native libraries (`libgunther.so`: 218 KB compressed on `arm64-v8a`, 227 KB on `x86_64`).
+- **Measured Performance (`-O3`, 64-entry Software TLB, Zero-Copy Fetch & Prefix LUT):**
+
+| Homebrew ELF | Workload | Throughput (i7-8665U host) |
+| :--- | :--- | :---: |
+| `orbis_starfield.elf` | PM4 `IT_INDIRECT_BUFFER` + `IT_DRAW_INDEX_2` + `EOP` (320×180) | **4,979 FPS** |
+| `orbis_cube.elf` | PM4 `IT_DRAW_INDEX_AUTO` + SSE2 3D cube (320×180) | **2,448 FPS** |
+| `orbis_selftest.elf` | Pixel-by-pixel x86-64 software framebuffer (160×90) | **21.5 MIPS (38.8 FPS)** |
+| `orbis_plasma.elf` | Pixel-by-pixel x86-64 plasma + live audio synth (160×90) | **17.2 MIPS (41.3 FPS)** |
 
 - **x86-64 CPU Interpreter (`core/src/cpu/x86_64_cpu.cpp`)**
-  - Burst single-lock instruction fetch (`MemoryManager::readUpTo`) for substantially higher throughput
+  - Direct-mapped 64-entry Software TLB (`MemoryManager::tlbLookup`), zero-copy instruction fetch pointer, and O(1) `kLegacyPrefix[256]` lookup table
   - Full 64-bit GPRs (`RAX`–`R15`), `RFLAGS`, `FS`/`GS` bases (Orbis TLS `fs:[0]`), `XMM0`–`XMM15`
   - Core ALU, `MUL`/`IMUL`/`DIV`/`IDIV`, shifts/rotates, `CMPXCHG`, `XADD`, `MOVNTI`, `MOVBE`, `CRC32C`, `TZCNT`, `LZCNT`, `POPCNT`, `BSF`/`BSR`, `BSWAP`, `CMOVcc`, `SETcc`, `REP MOVS/CMPS/STOS/SCAS`
   - SSE/SSE2/SSE4.1: scalar & packed FP (`ADD`/`SUB`/`MUL`/`DIV`/`SQRT`/`RSQRT`/`RCP`/`MIN`/`MAX`), `UCOMISS`/`UCOMISD`, `UNPCKLPS`/`UNPCKHPS`/`MOVLHPS`/`MOVHLPS`, conversions (`CVTSI2SS/SD`, `CVTTSS2SI/SD2SI`, `CVTDQ2PS`, `CVTTPS2DQ`), packed int (`PADDB/W/D/Q`, `PSUBB/W/D/Q`, `PMULLD`, `PMINSD`, `PMAXSD`, shifts, shuffles)
@@ -91,10 +102,10 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ## Installing on Android
 
-1. Download `Gunther-PS4-Android-v2.0.0.apk` from the [Releases](https://github.com/simpmix/Gunther/releases) page (or build from source below).
+1. Download `Gunther-PS4-Android-v2.1.0.apk` (**3.19 MiB**) from the [Releases](https://github.com/simpmix/Gunther/releases) page (or build from source below).
 2. Sideload via ADB or file manager on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`):
    ```bash
-   adb install -r Gunther-PS4-Android-v2.0.0.apk
+   adb install -r Gunther-PS4-Android-v2.1.0.apk
    ```
 3. Launch one of the 4 bundled homebrew demos immediately, or tap **Load ELF / SELF / PKG** to run an unencrypted Orbis executable or inspect a `.pkg` / `.sfo` file.
 
@@ -117,9 +128,9 @@ cmake --build build-host --parallel
 ### 3. Build the Android APK
 Requires JDK 17, Android SDK 35, NDK `27.2.12479018`, and CMake `3.22.1`:
 ```bash
-gradle :app:assembleDebug
+gradle :app:assembleRelease
 ```
-Output: `app/build/outputs/apk/debug/app-debug.apk`.
+Output: `app/build/outputs/apk/release/app-release.apk`.
 
 ---
 

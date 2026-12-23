@@ -70,6 +70,15 @@ public:
     // Single-lock instruction/burst fetch helper (avoids locking per byte in the CPU loop)
     std::size_t readUpTo(VAddr addr, u8* dst, std::size_t maxBytes) const;
 
+    // Ultra-fast direct-mapped 64-entry Software TLB lookup for the hot CPU interpreter loop.
+    // Returns host pointer for page (pageIdx), valid until next map/unmap/reset/restore.
+    u8* tlbLookup(u64 pageIdx) const {
+        const auto& e = tlb_[pageIdx & kTlbMask];
+        if (e.gen == tlbGen_ && e.pageIdx == pageIdx) return e.ptr;
+        return tlbFill(pageIdx);
+    }
+    u64 tlbGeneration() const { return tlbGen_; }
+
     // Fast raw page pointer for hot CPU/rasterizer paths (valid for remainder of the 4 KiB page)
     u8* getHostPtr(VAddr addr, bool forWrite = false);
     const u8* getHostPtrConst(VAddr addr) const;
@@ -129,7 +138,20 @@ private:
     bool regionOverlapsLocked(VAddr start, u64 size) const;
     VAddr findFreeSpaceLocked(VAddr base, u64 size, u64 alignment = kLargePageSize) const;
 
+    struct TlbEntry {
+        u64 pageIdx = ~0ULL;
+        u64 gen = 0;
+        u8* ptr = nullptr;
+    };
+    static constexpr std::size_t kTlbSize = 64;
+    static constexpr u64 kTlbMask = kTlbSize - 1;
+
+    u8* tlbFill(u64 pageIdx) const;
+    void invalidateTlbLocked() { ++tlbGen_; }
+
     mutable std::mutex mutex_;
+    mutable std::array<TlbEntry, kTlbSize> tlb_{};
+    mutable u64 tlbGen_ = 1;
     std::unordered_map<u64, Page> pages_;
     std::vector<MemoryRegion> regions_;
     std::vector<DirectAlloc> directAllocs_;

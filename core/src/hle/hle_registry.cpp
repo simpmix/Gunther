@@ -49,6 +49,8 @@ void HleRegistry::reset() {
     byNid_.clear();
     byThunk_.clear();
     callTrace_.clear();
+    traceHead_ = 0;
+    traceCount_ = 0;
     nextSeq_ = 1;
     totalCalls_ = 0;
     nextThunkAddr_ = kHleTrampolineBase;
@@ -135,17 +137,25 @@ bool HleRegistry::dispatch(VAddr thunkAddr, HleContext& ctx, CpuState& cpu) {
     if (e.fn) {
         e.fn(ctx, cpu);
     }
-    if (callTrace_.size() >= 256) {
-        callTrace_.erase(callTrace_.begin());
+    if (callTrace_.size() < kMaxTraceEntries) {
+        callTrace_.resize(kMaxTraceEntries);
     }
-    callTrace_.push_back(HleCallTrace{nextSeq_++, e.moduleName, e.symbolName, e.nid, a0, a1, cpu.gpr[RAX]});
+    callTrace_[traceHead_] = HleCallTrace{nextSeq_++, e.moduleName, e.symbolName, e.nid, a0, a1, cpu.gpr[RAX]};
+    traceHead_ = (traceHead_ + 1) % kMaxTraceEntries;
+    if (traceCount_ < kMaxTraceEntries) ++traceCount_;
     return true;
 }
 
 std::vector<HleCallTrace> HleRegistry::recentCalls(std::size_t maxCount) const {
-    if (callTrace_.empty()) return {};
-    std::size_t n = callTrace_.size() < maxCount ? callTrace_.size() : maxCount;
-    return std::vector<HleCallTrace>(callTrace_.end() - static_cast<std::ptrdiff_t>(n), callTrace_.end());
+    if (traceCount_ == 0) return {};
+    std::size_t n = traceCount_ < maxCount ? traceCount_ : maxCount;
+    std::vector<HleCallTrace> out;
+    out.reserve(n);
+    std::size_t start = (traceHead_ + kMaxTraceEntries - n) % kMaxTraceEntries;
+    for (std::size_t i = 0; i < n; ++i) {
+        out.push_back(callTrace_[(start + i) % kMaxTraceEntries]);
+    }
+    return out;
 }
 
 void HleRegistry::registerAllOrbisModules() {

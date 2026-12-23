@@ -283,6 +283,9 @@ bool VulkanRenderer::ensureSourceImage(u32 width, u32 height) {
     if (mai.memoryTypeIndex == UINT32_MAX) return false;
     if (vkAllocateMemory(device_, &mai, nullptr, &stagingMemory_) != VK_SUCCESS) return false;
     vkBindBufferMemory(device_, stagingBuffer_, stagingMemory_, 0);
+    if (vkMapMemory(device_, stagingMemory_, 0, stagingSize_, 0, &stagingMapped_) != VK_SUCCESS) {
+        stagingMapped_ = nullptr;
+    }
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -316,6 +319,7 @@ void VulkanRenderer::destroySourceImage() {
     vkDeviceWaitIdle(device_);
     if (srcImage_) { vkDestroyImage(device_, srcImage_, nullptr); srcImage_ = VK_NULL_HANDLE; }
     if (srcMemory_) { vkFreeMemory(device_, srcMemory_, nullptr); srcMemory_ = VK_NULL_HANDLE; }
+    if (stagingMapped_ && stagingMemory_) { vkUnmapMemory(device_, stagingMemory_); stagingMapped_ = nullptr; }
     if (stagingBuffer_) { vkDestroyBuffer(device_, stagingBuffer_, nullptr); stagingBuffer_ = VK_NULL_HANDLE; }
     if (stagingMemory_) { vkFreeMemory(device_, stagingMemory_, nullptr); stagingMemory_ = VK_NULL_HANDLE; }
     srcWidth_ = srcHeight_ = 0;
@@ -395,11 +399,9 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
 
     vkResetFences(device_, 1, &inFlightFence_);
 
-    // Upload RGBA8888 pixels to staging buffer
-    void* mapped = nullptr;
-    if (vkMapMemory(device_, stagingMemory_, 0, stagingSize_, 0, &mapped) == VK_SUCCESS) {
-        std::memcpy(mapped, rgba, static_cast<std::size_t>(stagingSize_));
-        vkUnmapMemory(device_, stagingMemory_);
+    // Upload RGBA8888 pixels directly into persistently mapped staging buffer
+    if (stagingMapped_) {
+        std::memcpy(stagingMapped_, rgba, static_cast<std::size_t>(stagingSize_));
     }
 
     vkResetCommandBuffer(commandBuffer_, 0);

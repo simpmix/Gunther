@@ -8,10 +8,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -78,7 +76,7 @@ fun LibraryScreen(
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Text(
-                            text = "v2.0",
+                            text = "v2.1",
                             color = PsBlue,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -100,7 +98,7 @@ fun LibraryScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = PsBlue),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(GuntherIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Load ELF / SELF / PKG")
                     }
@@ -108,7 +106,7 @@ fun LibraryScreen(
                         onClick = onInspectSamplePkg,
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(GuntherIcons.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Sample fPKG")
                     }
@@ -122,7 +120,7 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.padding(top = 4.dp)
             ) {
-                Icon(Icons.Default.Verified, contentDescription = null, tint = EmeraldOk, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = EmeraldOk, modifier = Modifier.size(18.dp))
                 Text(
                     text = "Bundled Homebrew & Tests (${titles.size})",
                     color = TextPrimary,

@@ -65,6 +65,9 @@ private:
     std::unordered_map<std::string, std::size_t> byNid_;
     std::unordered_map<VAddr, std::size_t> byThunk_;
     std::vector<HleCallTrace> callTrace_;
+    std::size_t traceHead_ = 0;
+    std::size_t traceCount_ = 0;
+    static constexpr std::size_t kMaxTraceEntries = 256;
     u64 nextSeq_ = 1;
     u64 totalCalls_ = 0;
     VAddr nextThunkAddr_ = kHleTrampolineBase;

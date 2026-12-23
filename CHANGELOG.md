@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.0] - 2026-12-23
+
+### Fixed
+- **GitHub Actions CI:** Replaced `android-actions/setup-android@v3` (which failed requesting the deprecated legacy `tools` SDK package) with the runner's preinstalled `sdkmanager` directly. CI now builds the R8-minified release APK.
+
+### Optimized & Bloat Removed
+- **94.3% Smaller Android APK:** Shrunk from **55.55 MiB** (`58,248,010 bytes`) to **3.19 MiB** (`3,345,583 bytes`) by removing `material-icons-extended` (~16 MB) in favor of inline vector paths (`GuntherIcons.kt`), enabling R8 minification & resource shrinking, `-O3 -ffunction-sections -fdata-sections -Wl,--gc-sections`, and compressed JNI packaging.
+- **64-Entry Direct-Mapped Software TLB + Zero-Copy Instruction Fetch:** Eliminated per-instruction mutex locks, hash lookups, and 15-byte `memcpy` calls on the hot CPU path.
+- **O(1) Prefix Lookup Table:** Replaced the chained prefix `if/else if` loop with `kLegacyPrefix[256]`, lifting `orbis_selftest.elf` from 13.9 → **21.5 MIPS** (+55%) and `orbis_plasma.elf` from 12.3 → **17.2 MIPS** (+40%).
+- **Zero-Alloc Liverpool PM4 GPU & Incremental Edge-Stepper:** Persistent PM4/vertex/row scratch buffers and incremental barycentric deltas lifted `orbis_starfield.elf` from 3,552 → **4,979 FPS** (+40%).
+- **O(1) Circular HLE Trace Ring & Persistent Vulkan Staging Map:** Replaced `erase(begin())` shifts in `HleRegistry` and per-frame `vkMapMemory`/`vkUnmapMemory` calls in `VulkanRenderer`.
+
 ## [2.0.0] - 2026-12-23
 
 ### Added

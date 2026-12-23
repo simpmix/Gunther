@@ -9,8 +9,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Games
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,6 +21,7 @@ import com.gunther.ps4emu.ui.screens.EmulatorScreen
 import com.gunther.ps4emu.ui.screens.InspectorScreen
 import com.gunther.ps4emu.ui.screens.LibraryScreen
 import com.gunther.ps4emu.ui.screens.SettingsScreen
+import com.gunther.ps4emu.ui.theme.GuntherIcons
 import com.gunther.ps4emu.ui.theme.SurfaceCard
 
 private enum class AppTab { LIBRARY, INSPECTOR, SETTINGS, PLAYING }
@@ -172,13 +171,13 @@ fun GuntherApp() {
                 NavigationBarItem(
                     selected = tab == AppTab.LIBRARY,
                     onClick = { tab = AppTab.LIBRARY },
-                    icon = { Icon(Icons.Default.Games, contentDescription = "Library") },
+                    icon = { Icon(GuntherIcons.Games, contentDescription = "Library") },
                     label = { Text("Library") }
                 )
                 NavigationBarItem(
                     selected = tab == AppTab.INSPECTOR,
                     onClick = { tab = AppTab.INSPECTOR },
-                    icon = { Icon(Icons.Default.Memory, contentDescription = "Inspector") },
+                    icon = { Icon(GuntherIcons.Memory, contentDescription = "Inspector") },
                     label = { Text("Inspector") }
                 )
                 NavigationBarItem(

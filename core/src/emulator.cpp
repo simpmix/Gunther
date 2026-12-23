@@ -526,7 +526,6 @@ bool consumeBytes(const u8* data, std::size_t size, std::size_t& off, void* dst,
 } // namespace
 
 Result<std::vector<u8>> Emulator::saveStateToMemory() const {
-    const bool wasRunning = (state_.load() == EmulatorRunState::Running);
     std::vector<u8> out;
     out.reserve(512 * 1024);
 
@@ -565,7 +564,6 @@ Result<std::vector<u8>> Emulator::saveStateToMemory() const {
     appendBytes(out, &lb.g, 1);
     appendBytes(out, &lb.b, 1);
 
-    (void)wasRunning;
     LOG_INFO("state", "Saved emulator state (%zu KiB, %u pages)", out.size() / 1024, pageCount);
     return Result<std::vector<u8>>::success(std::move(out));
 }

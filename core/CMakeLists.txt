@@ -27,7 +27,7 @@ set(GUNTHER_CORE_SOURCES
 
 add_library(gunther_core STATIC ${GUNTHER_CORE_SOURCES})
 target_include_directories(gunther_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_options(gunther_core PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_options(gunther_core PRIVATE -Wall -Wextra -Wno-unused-parameter -O3 -ffunction-sections -fdata-sections)
 
 if(ANDROID)
     target_link_libraries(gunther_core PUBLIC m)

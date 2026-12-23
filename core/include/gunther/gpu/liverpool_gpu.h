@@ -88,6 +88,10 @@ private:
     std::vector<u32> backBuffer_; // RGBA8888 packed as 0xAABBGGRR (bytes R, G, B, A on LE)
     std::vector<f32> depthBuffer_;
     std::vector<u8> frontBuffer_; // RGBA8888 bytes
+    // Persistent scratch buffers to eliminate per-frame / per-draw heap allocations
+    std::vector<u32> pm4Scratch_;
+    std::vector<GpuVertex> vertexScratch_;
+    std::vector<u32> rowScratch_;
     u64 frontFrameId_ = 0;
     u32 frontWidth_ = kDefaultWidth;
     u32 frontHeight_ = kDefaultHeight;

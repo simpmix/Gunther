@@ -72,6 +72,7 @@ private:
 
     VkBuffer stagingBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory stagingMemory_ = VK_NULL_HANDLE;
+    void* stagingMapped_ = nullptr; // Persistently mapped for zero-overhead per-frame upload
     VkImage srcImage_ = VK_NULL_HANDLE;
     VkDeviceMemory srcMemory_ = VK_NULL_HANDLE;
     u32 srcWidth_ = 0;

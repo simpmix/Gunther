@@ -15,7 +15,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -168,7 +169,7 @@ fun EmulatorScreen(
                     modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
-                        if (paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        if (paused) Icons.Default.PlayArrow else GuntherIcons.Pause,
                         contentDescription = "Pause/Resume",
                         tint = Color.White
                     )
@@ -177,7 +178,7 @@ fun EmulatorScreen(
                     onClick = { EmulatorBridge.nativeStepOnce() },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Default.SkipNext, contentDescription = "Step", tint = TextMuted)
+                    Icon(GuntherIcons.SkipNext, contentDescription = "Step", tint = TextMuted)
                 }
                 IconButton(
                     onClick = {
@@ -186,7 +187,7 @@ fun EmulatorScreen(
                     },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Default.Save, contentDescription = "Save State", tint = EmeraldOk)
+                    Icon(GuntherIcons.Save, contentDescription = "Save State", tint = EmeraldOk)
                 }
                 IconButton(
                     onClick = {
@@ -195,7 +196,7 @@ fun EmulatorScreen(
                     },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Default.Restore, contentDescription = "Load State", tint = AmberWarn)
+                    Icon(GuntherIcons.Restore, contentDescription = "Load State", tint = AmberWarn)
                 }
                 IconButton(
                     onClick = { EmulatorBridge.nativeReset() },
@@ -208,7 +209,7 @@ fun EmulatorScreen(
                     modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
-                        Icons.Default.Gamepad,
+                        GuntherIcons.Gamepad,
                         contentDescription = "Controls",
                         tint = if (settings.showTouchControls) PsBlue else TextMuted
                     )
@@ -218,7 +219,7 @@ fun EmulatorScreen(
                     modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
-                        Icons.Default.BugReport,
+                        GuntherIcons.BugReport,
                         contentDescription = "HUD",
                         tint = if (showDebugger) EmeraldOk else TextMuted
                     )

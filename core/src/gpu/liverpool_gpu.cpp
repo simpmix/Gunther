@@ -18,14 +18,6 @@ inline void unpackRGBA(u32 c, f32& r, f32& g, f32& b, f32& a) {
     a = static_cast<f32>((c >> 24) & 0xFFu);
 }
 
-inline u32 packRGBA(f32 r, f32 g, f32 b, f32 a) {
-    u32 ri = static_cast<u32>(std::clamp(r, 0.0f, 255.0f));
-    u32 gi = static_cast<u32>(std::clamp(g, 0.0f, 255.0f));
-    u32 bi = static_cast<u32>(std::clamp(b, 0.0f, 255.0f));
-    u32 ai = static_cast<u32>(std::clamp(a, 0.0f, 255.0f));
-    return ri | (gi << 8) | (bi << 16) | (ai << 24);
-}
-
 inline f32 edgeFunc(f32 ax, f32 ay, f32 bx, f32 by, f32 px, f32 py) {
     return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
 }
@@ -91,8 +83,8 @@ void LiverpoolGpu::submitCommandBuffer(VAddr dcbAddr, u32 sizeInBytes, int depth
     u32 dwordsCount = sizeInBytes / 4u;
     if (dwordsCount > 65536u) dwordsCount = 65536u;
 
-    std::vector<u32> words(dwordsCount);
-    if (!mem_.readBytes(dcbAddr, words.data(), static_cast<std::size_t>(dwordsCount) * 4u)) {
+    pm4Scratch_.resize(dwordsCount);
+    if (!mem_.readBytes(dcbAddr, pm4Scratch_.data(), static_cast<std::size_t>(dwordsCount) * 4u)) {
         LOG_WARN("gpu", "Failed reading PM4 command buffer at %llx (%u bytes)",
                  static_cast<unsigned long long>(dcbAddr), sizeInBytes);
         return;
@@ -103,25 +95,22 @@ void LiverpoolGpu::submitCommandBuffer(VAddr dcbAddr, u32 sizeInBytes, int depth
         stats_.lastCommandBufferDwords = dwordsCount;
     }
 
+    const u32* words = pm4Scratch_.data();
     u32 i = 0;
     while (i < dwordsCount) {
         u32 header = words[i++];
         u32 type = (header >> 30) & 3u;
         if (type == 2u) {
-            // Type-2 NOP filler packet
             stats_.pm4PacketsProcessed++;
             continue;
         }
-        if (type != 3u) {
-            // Type-0/1 ignored gracefully
-            continue;
-        }
+        if (type != 3u) continue;
         u32 count = ((header >> 16) & 0x3FFFu) + 1u;
         u32 opcode = (header >> 8) & 0xFFu;
         if (i + count > dwordsCount) break;
         stats_.pm4PacketsProcessed++;
         stats_.lastPm4Op = pm4OpcodeName(opcode);
-        executePacket(opcode, words.data() + i, count, depth);
+        executePacket(opcode, words + i, count, depth);
         i += count;
     }
 }
@@ -317,10 +306,11 @@ void LiverpoolGpu::executeDrawAuto(u32 vertexCount, u32 primitiveType) {
                    (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_VS0 + 1]) << 32);
     if (vbAddr == 0) return;
 
-    std::vector<GpuVertex> verts(vertexCount);
-    if (!mem_.readBytes(vbAddr, verts.data(), static_cast<std::size_t>(vertexCount) * sizeof(GpuVertex))) {
+    vertexScratch_.resize(vertexCount);
+    if (!mem_.readBytes(vbAddr, vertexScratch_.data(), static_cast<std::size_t>(vertexCount) * sizeof(GpuVertex))) {
         return;
     }
+    const GpuVertex* verts = vertexScratch_.data();
 
     stats_.drawCalls++;
     if (primitiveType == 2u /* DI_PT_LINELIST */) {
@@ -391,32 +381,38 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     unpackRGBA(v1.colorRGBA, r1, g1, b1, a1);
     unpackRGBA(v2.colorRGBA, r2, g2, b2, a2);
 
-    bool positive = area > 0.0f;
+    // Incremental barycentric edge stepping (avoids recomputing edgeFunc per pixel)
+    const f32 dw0dx = (y2 - y1) * invArea, dw0dy = (x1 - x2) * invArea;
+    const f32 dw1dx = (y0 - y2) * invArea, dw1dy = (x2 - x0) * invArea;
+    const f32 dw2dx = (y1 - y0) * invArea, dw2dy = (x0 - x1) * invArea;
+    const f32 startX = static_cast<f32>(minX) + 0.5f;
+    const f32 startY = static_cast<f32>(minY) + 0.5f;
+    f32 w0Row = edgeFunc(x1, y1, x2, y2, startX, startY) * invArea;
+    f32 w1Row = edgeFunc(x2, y2, x0, y0, startX, startY) * invArea;
+    f32 w2Row = edgeFunc(x0, y0, x1, y1, startX, startY) * invArea;
+
     for (i32 y = minY; y <= maxY; ++y) {
-        f32 py = static_cast<f32>(y) + 0.5f;
         std::size_t row = static_cast<std::size_t>(y) * fbWidth_;
+        f32 w0 = w0Row, w1 = w1Row, w2 = w2Row;
         for (i32 x = minX; x <= maxX; ++x) {
-            f32 px = static_cast<f32>(x) + 0.5f;
-            f32 w0 = edgeFunc(x1, y1, x2, y2, px, py);
-            f32 w1 = edgeFunc(x2, y2, x0, y0, px, py);
-            f32 w2 = edgeFunc(x0, y0, x1, y1, px, py);
-            if (positive ? (w0 < 0 || w1 < 0 || w2 < 0) : (w0 > 0 || w1 > 0 || w2 > 0)) {
-                continue;
+            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                f32 z = w0 * z0 + w1 * z1 + w2 * z2;
+                std::size_t idx = row + static_cast<std::size_t>(x);
+                if ((!depthTest || z < depthBuffer_[idx]) && z >= 0.0f && z <= 1.0f) {
+                    depthBuffer_[idx] = z;
+                    u32 ri = std::min(255u, static_cast<u32>(w0 * r0 + w1 * r1 + w2 * r2));
+                    u32 gi = std::min(255u, static_cast<u32>(w0 * g0 + w1 * g1 + w2 * g2));
+                    u32 bi = std::min(255u, static_cast<u32>(w0 * b0 + w1 * b1 + w2 * b2));
+                    backBuffer_[idx] = ri | (gi << 8) | (bi << 16) | 0xFF000000u;
+                }
             }
-            w0 *= invArea;
-            w1 *= invArea;
-            w2 *= invArea;
-            f32 z = w0 * z0 + w1 * z1 + w2 * z2;
-            std::size_t idx = row + static_cast<std::size_t>(x);
-            if (depthTest && z >= depthBuffer_[idx]) continue;
-            if (z < 0.0f || z > 1.0f) continue;
-            depthBuffer_[idx] = z;
-            backBuffer_[idx] = packRGBA(
-                w0 * r0 + w1 * r1 + w2 * r2,
-                w0 * g0 + w1 * g1 + w2 * g2,
-                w0 * b0 + w1 * b1 + w2 * b2,
-                255.0f);
+            w0 += dw0dx;
+            w1 += dw1dx;
+            w2 += dw2dx;
         }
+        w0Row += dw0dy;
+        w1Row += dw1dy;
+        w2Row += dw2dy;
     }
 }
 
@@ -460,24 +456,22 @@ void LiverpoolGpu::presentVideoOutBuffer(i32 bufferIndex, bool preferGuestMemory
                 stats_.fbHeight = fbHeight_;
             }
             bool isBgra = (db.pixelFormat == 0x80000000u);
-            std::vector<u32> row(srcW);
+            rowScratch_.resize(srcW);
+            u32* rowPtr = rowScratch_.data();
             for (u32 y = 0; y < srcH; ++y) {
                 VAddr rowAddr = db.address + static_cast<u64>(y) * pitch * 4u;
-                if (!mem_.readBytes(rowAddr, row.data(), static_cast<std::size_t>(srcW) * 4u)) {
+                if (!mem_.readBytes(rowAddr, rowPtr, static_cast<std::size_t>(srcW) * 4u)) {
                     break;
                 }
-                std::size_t dstOff = static_cast<std::size_t>(y) * fbWidth_;
+                u32* dst = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
                 if (isBgra) {
                     for (u32 x = 0; x < srcW; ++x) {
-                        u32 px = row[x];
-                        u32 b = px & 0xFFu;
-                        u32 g = (px >> 8) & 0xFFu;
-                        u32 r = (px >> 16) & 0xFFu;
-                        backBuffer_[dstOff + x] = r | (g << 8) | (b << 16) | 0xFF000000u;
+                        u32 px = rowPtr[x];
+                        dst[x] = ((px >> 16) & 0xFFu) | (px & 0x0000FF00u) | ((px & 0xFFu) << 16) | 0xFF000000u;
                     }
                 } else {
                     for (u32 x = 0; x < srcW; ++x) {
-                        backBuffer_[dstOff + x] = row[x] | 0xFF000000u;
+                        dst[x] = rowPtr[x] | 0xFF000000u;
                     }
                 }
             }
