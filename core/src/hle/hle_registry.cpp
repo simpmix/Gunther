@@ -1,0 +1,168 @@
+#include "gunther/hle/hle_registry.h"
+#include "gunther/common/logger.h"
+#include "gunther/hle/hle_context.h"
+#include "gunther/loader/nid.h"
+#include "gunther/memory/memory_manager.h"
+
+#include <chrono>
+
+namespace gunther {
+
+u64 HleContext::elapsedUs() const {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    u64 cur = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+    return cur >= startTimeUs ? (cur - startTimeUs) : 0;
+}
+
+void HleContext::reset() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    startTimeUs = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+    videoOut = VideoOutHandle{};
+    audioPorts.clear();
+    nextAudioHandle = 1;
+    padInitialized = false;
+    padOpen = false;
+    loadedSysmodules.clear();
+    pthreadKeys.clear();
+    nextPthreadKey = 1;
+    mutexStates.clear();
+    equeues.clear();
+    equeuePendingEvents.clear();
+    nextEqueueHandle = 1;
+    saveDataInitialized = false;
+    appContentInitialized = false;
+    stopRequested.store(false);
+    exitCalled.store(false);
+    exitCode = 0;
+    pendingVblankFlips.store(0);
+    {
+        std::lock_guard<std::mutex> lock(ioMutex);
+        stdoutBuffer.clear();
+    }
+}
+
+HleRegistry::HleRegistry(MemoryManager& mem) : mem_(mem) {}
+
+void HleRegistry::reset() {
+    entries_.clear();
+    byName_.clear();
+    byNid_.clear();
+    byThunk_.clear();
+    callTrace_.clear();
+    nextSeq_ = 1;
+    totalCalls_ = 0;
+    nextThunkAddr_ = kHleTrampolineBase;
+}
+
+VAddr HleRegistry::allocateThunkLocked(std::size_t entryIdx) {
+    VAddr addr = nextThunkAddr_;
+    nextThunkAddr_ += 8;
+    // Write recognizable trap + ret bytes into trampoline page (if mapped)
+    u8 stub[8] = {kHleTrapOpcode, 0, 0, 0, 0, 0xC3, 0x90, 0x90};
+    u32 id = static_cast<u32>(entryIdx);
+    stub[1] = static_cast<u8>(id & 0xFF);
+    stub[2] = static_cast<u8>((id >> 8) & 0xFF);
+    stub[3] = static_cast<u8>((id >> 16) & 0xFF);
+    stub[4] = static_cast<u8>((id >> 24) & 0xFF);
+    mem_.writeBytes(addr, stub, sizeof(stub));
+    byThunk_[addr] = entryIdx;
+    return addr;
+}
+
+void HleRegistry::registerFunc(const std::string& moduleName, const std::string& symbolName, HleFunc fn) {
+    std::string nid = computeOrbisNid(symbolName);
+    registerNidAlias(moduleName, nid, symbolName, std::move(fn));
+}
+
+void HleRegistry::registerNidAlias(const std::string& moduleName, const std::string& nid,
+                                   const std::string& symbolName, HleFunc fn) {
+    std::size_t idx = entries_.size();
+    HleSymbolEntry entry;
+    entry.moduleName = moduleName;
+    entry.symbolName = symbolName;
+    entry.nid = nid;
+    entry.fn = std::move(fn);
+    entry.thunkAddr = allocateThunkLocked(idx);
+    entries_.push_back(std::move(entry));
+    byName_[symbolName] = idx;
+    byNid_[nid] = idx;
+}
+
+VAddr HleRegistry::resolve(const std::string& nameOrNid, const std::string& /*moduleHint*/) {
+    auto it = byName_.find(nameOrNid);
+    if (it != byName_.end()) return entries_[it->second].thunkAddr;
+    it = byNid_.find(nameOrNid);
+    if (it != byNid_.end()) return entries_[it->second].thunkAddr;
+    return 0;
+}
+
+VAddr HleRegistry::getOrCreateStub(const std::string& nameOrNid, const std::string& moduleHint) {
+    VAddr existing = resolve(nameOrNid, moduleHint);
+    if (existing != 0) return existing;
+
+    std::string mod = moduleHint.empty() ? "unknown" : moduleHint;
+    std::string nameCopy = nameOrNid;
+    std::size_t idx = entries_.size();
+    HleSymbolEntry entry;
+    entry.moduleName = mod;
+    entry.symbolName = "STUB:" + nameCopy;
+    entry.nid = (nameCopy.size() == 11) ? nameCopy : computeOrbisNid(nameCopy);
+    entry.fn = [mod, nameCopy](HleContext& /*ctx*/, CpuState& cpu) {
+        LOG_WARN("hle", "Unimplemented stub called: %s::%s (rdi=0x%llx rsi=0x%llx)",
+                 mod.c_str(), nameCopy.c_str(),
+                 static_cast<unsigned long long>(cpu.gpr[RDI]),
+                 static_cast<unsigned long long>(cpu.gpr[RSI]));
+        cpu.gpr[RAX] = 0; // Return SCE_OK to allow exploration past non-critical stubs
+    };
+    entry.thunkAddr = allocateThunkLocked(idx);
+    entries_.push_back(std::move(entry));
+    byName_[nameCopy] = idx;
+    return entries_.back().thunkAddr;
+}
+
+bool HleRegistry::isHleAddress(VAddr addr) const {
+    return addr >= kHleTrampolineBase && addr < kHleTrampolineBase + kHleTrampolineSize;
+}
+
+bool HleRegistry::dispatch(VAddr thunkAddr, HleContext& ctx, CpuState& cpu) {
+    auto it = byThunk_.find(thunkAddr);
+    if (it == byThunk_.end()) return false;
+    auto& e = entries_[it->second];
+    u64 a0 = cpu.gpr[RDI];
+    u64 a1 = cpu.gpr[RSI];
+    e.callCount++;
+    totalCalls_++;
+    if (e.fn) {
+        e.fn(ctx, cpu);
+    }
+    if (callTrace_.size() >= 256) {
+        callTrace_.erase(callTrace_.begin());
+    }
+    callTrace_.push_back(HleCallTrace{nextSeq_++, e.moduleName, e.symbolName, e.nid, a0, a1, cpu.gpr[RAX]});
+    return true;
+}
+
+std::vector<HleCallTrace> HleRegistry::recentCalls(std::size_t maxCount) const {
+    if (callTrace_.empty()) return {};
+    std::size_t n = callTrace_.size() < maxCount ? callTrace_.size() : maxCount;
+    return std::vector<HleCallTrace>(callTrace_.end() - static_cast<std::ptrdiff_t>(n), callTrace_.end());
+}
+
+void HleRegistry::registerAllOrbisModules() {
+    mem_.mapRegion(kHleTrampolineBase, kHleTrampolineSize, MemProt::RX, "hle_trampolines");
+    modules::registerLibKernel(*this);
+    modules::registerLibSceVideoOut(*this);
+    modules::registerLibSceGnmDriver(*this);
+    modules::registerLibScePad(*this);
+    modules::registerLibSceAudioOut(*this);
+    modules::registerLibSceSysmodule(*this);
+    modules::registerLibSceUserService(*this);
+    modules::registerLibSceSystemService(*this);
+    modules::registerLibSceRtc(*this);
+    modules::registerLibSceLibcInternal(*this);
+    modules::registerLibSceSaveData(*this);
+    modules::registerLibSceAppContent(*this);
+    LOG_INFO("hle", "Registered %zu Orbis HLE symbols across 12 modules", entries_.size());
+}
+
+} // namespace gunther

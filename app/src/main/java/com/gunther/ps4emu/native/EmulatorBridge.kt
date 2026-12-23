@@ -1,0 +1,61 @@
+package com.gunther.ps4emu.native
+
+object PadButton {
+    const val L3 = 1 shl 1
+    const val R3 = 1 shl 2
+    const val OPTIONS = 1 shl 3
+    const val UP = 1 shl 4
+    const val RIGHT = 1 shl 5
+    const val DOWN = 1 shl 6
+    const val LEFT = 1 shl 7
+    const val L2 = 1 shl 8
+    const val R2 = 1 shl 9
+    const val L1 = 1 shl 10
+    const val R1 = 1 shl 11
+    const val TRIANGLE = 1 shl 12
+    const val CIRCLE = 1 shl 13
+    const val CROSS = 1 shl 14
+    const val SQUARE = 1 shl 15
+    const val TOUCHPAD = 1 shl 20
+}
+
+object EmulatorBridge {
+    init {
+        System.loadLibrary("gunther")
+    }
+
+    external fun nativeConfigure(
+        width: Int,
+        height: Int,
+        targetFps: Int,
+        audioEnabled: Boolean,
+        volume: Float,
+        dataDir: String,
+        userName: String
+    )
+
+    external fun nativeLoadElfBytes(data: ByteArray, displayName: String, titleId: String): String
+    external fun nativeAttachSurface(surface: android.view.Surface)
+    external fun nativeDetachSurface()
+    external fun nativeStart()
+    external fun nativePause()
+    external fun nativeResume()
+    external fun nativeStop()
+    external fun nativeReset()
+    external fun nativeStepOnce()
+    external fun nativeSetButton(mask: Int, pressed: Boolean)
+    external fun nativeSetSticks(lx: Int, ly: Int, rx: Int, ry: Int)
+    external fun nativeSetTriggers(l2: Int, r2: Int)
+    external fun nativeGetTelemetryJson(): String
+    external fun nativeGetLogsText(maxLines: Int): String
+    external fun nativeGetHleTraceText(maxLines: Int): String
+    external fun nativeInspectBinaryBytes(data: ByteArray, fileName: String): String
+    external fun nativeComputeNid(symbolName: String): String
+    external fun nativeAnalyzeSampleGcn(): String
+    external fun nativeTranslateSampleGcnToGlsl(): String
+    external fun nativeGetMemoryMapText(): String
+    external fun nativeGetVulkanInfo(): String
+    external fun nativeSetFilterLinear(linear: Boolean)
+    external fun nativeSaveState(path: String): String
+    external fun nativeLoadState(path: String): String
+}

@@ -1,0 +1,534 @@
+#include "gunther/gpu/liverpool_gpu.h"
+#include "gunther/common/endian.h"
+#include "gunther/common/logger.h"
+#include "gunther/memory/memory_manager.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace gunther {
+
+namespace {
+
+inline void unpackRGBA(u32 c, f32& r, f32& g, f32& b, f32& a) {
+    r = static_cast<f32>(c & 0xFFu);
+    g = static_cast<f32>((c >> 8) & 0xFFu);
+    b = static_cast<f32>((c >> 16) & 0xFFu);
+    a = static_cast<f32>((c >> 24) & 0xFFu);
+}
+
+inline u32 packRGBA(f32 r, f32 g, f32 b, f32 a) {
+    u32 ri = static_cast<u32>(std::clamp(r, 0.0f, 255.0f));
+    u32 gi = static_cast<u32>(std::clamp(g, 0.0f, 255.0f));
+    u32 bi = static_cast<u32>(std::clamp(b, 0.0f, 255.0f));
+    u32 ai = static_cast<u32>(std::clamp(a, 0.0f, 255.0f));
+    return ri | (gi << 8) | (bi << 16) | (ai << 24);
+}
+
+inline f32 edgeFunc(f32 ax, f32 ay, f32 bx, f32 by, f32 px, f32 py) {
+    return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+}
+
+} // namespace
+
+LiverpoolGpu::LiverpoolGpu(MemoryManager& mem) : mem_(mem) {
+    resizeFramebuffer(kDefaultWidth, kDefaultHeight);
+}
+
+void LiverpoolGpu::reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    configRegs_.fill(0);
+    contextRegs_.fill(0);
+    shRegs_.fill(0);
+    uconfigRegs_.fill(0);
+    displayBuffers_ = {};
+    numInstances_ = 1;
+    indexType_ = 0;
+    stats_ = GpuStats{};
+    stats_.fbWidth = fbWidth_;
+    stats_.fbHeight = fbHeight_;
+    std::fill(backBuffer_.begin(), backBuffer_.end(), 0xFF1A120Bu);
+    std::fill(depthBuffer_.begin(), depthBuffer_.end(), 1.0f);
+    swapToFrontLocked();
+}
+
+void LiverpoolGpu::resizeFramebuffer(u32 width, u32 height) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    fbWidth_ = std::clamp(width, 64u, 1920u);
+    fbHeight_ = std::clamp(height, 64u, 1080u);
+    std::size_t pixels = static_cast<std::size_t>(fbWidth_) * static_cast<std::size_t>(fbHeight_);
+    backBuffer_.assign(pixels, 0xFF1A120Bu);
+    depthBuffer_.assign(pixels, 1.0f);
+    frontBuffer_.assign(pixels * 4u, 0);
+    frontWidth_ = fbWidth_;
+    frontHeight_ = fbHeight_;
+    stats_.fbWidth = fbWidth_;
+    stats_.fbHeight = fbHeight_;
+}
+
+i32 LiverpoolGpu::registerBuffer(i32 index, VAddr addr, u32 width, u32 height, u32 pitch, u32 pixelFormat) {
+    if (index < 0 || index >= static_cast<i32>(displayBuffers_.size())) {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    displayBuffers_[static_cast<std::size_t>(index)] = DisplayBuffer{addr, width, height, pitch, pixelFormat};
+    LOG_DEBUG("gpu", "Registered VideoOut buffer[%d] addr=%llx %ux%u pitch=%u fmt=%x",
+              index, static_cast<unsigned long long>(addr), width, height, pitch, pixelFormat);
+    return SCE_OK;
+}
+
+void LiverpoolGpu::clearFramebuffer(u32 rgbaColor) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::fill(backBuffer_.begin(), backBuffer_.end(), rgbaColor);
+    std::fill(depthBuffer_.begin(), depthBuffer_.end(), 1.0f);
+    stats_.clearOps++;
+    stats_.lastClearColor = rgbaColor;
+}
+
+void LiverpoolGpu::submitCommandBuffer(VAddr dcbAddr, u32 sizeInBytes, int depth) {
+    if (depth > 8 || dcbAddr == 0 || sizeInBytes < 4) return;
+    u32 dwordsCount = sizeInBytes / 4u;
+    if (dwordsCount > 65536u) dwordsCount = 65536u;
+
+    std::vector<u32> words(dwordsCount);
+    if (!mem_.readBytes(dcbAddr, words.data(), static_cast<std::size_t>(dwordsCount) * 4u)) {
+        LOG_WARN("gpu", "Failed reading PM4 command buffer at %llx (%u bytes)",
+                 static_cast<unsigned long long>(dcbAddr), sizeInBytes);
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (depth == 0) {
+        stats_.lastCommandBufferDwords = dwordsCount;
+    }
+
+    u32 i = 0;
+    while (i < dwordsCount) {
+        u32 header = words[i++];
+        u32 type = (header >> 30) & 3u;
+        if (type == 2u) {
+            // Type-2 NOP filler packet
+            stats_.pm4PacketsProcessed++;
+            continue;
+        }
+        if (type != 3u) {
+            // Type-0/1 ignored gracefully
+            continue;
+        }
+        u32 count = ((header >> 16) & 0x3FFFu) + 1u;
+        u32 opcode = (header >> 8) & 0xFFu;
+        if (i + count > dwordsCount) break;
+        stats_.pm4PacketsProcessed++;
+        stats_.lastPm4Op = pm4OpcodeName(opcode);
+        executePacket(opcode, words.data() + i, count, depth);
+        i += count;
+    }
+}
+
+void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int depth) {
+    switch (opcode) {
+        case Pm4Opcode::IT_NOP:
+        case Pm4Opcode::IT_CLEAR_STATE:
+            if (opcode == Pm4Opcode::IT_CLEAR_STATE) {
+                contextRegs_.fill(0);
+                shRegs_.fill(0);
+            }
+            break;
+
+        case Pm4Opcode::IT_SET_CONFIG_REG:
+            if (count >= 1) {
+                u32 reg = payload[0] & 0x3FFu;
+                for (u32 k = 1; k < count && (reg + k - 1) < configRegs_.size(); ++k) {
+                    configRegs_[reg + k - 1] = payload[k];
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_SET_CONTEXT_REG:
+            if (count >= 1) {
+                u32 reg = payload[0] & 0x3FFu;
+                for (u32 k = 1; k < count && (reg + k - 1) < contextRegs_.size(); ++k) {
+                    contextRegs_[reg + k - 1] = payload[k];
+                }
+                // Gunther fast-clear trigger: writing CB_COLOR0_CLEAR_WORD0 clears the backbuffer!
+                if (reg <= LiverpoolReg::CB_COLOR0_CLEAR_WORD0 &&
+                    (reg + count - 1) > LiverpoolReg::CB_COLOR0_CLEAR_WORD0) {
+                    u32 clearColor = contextRegs_[LiverpoolReg::CB_COLOR0_CLEAR_WORD0];
+                    if ((clearColor & 0xFF000000u) == 0) clearColor |= 0xFF000000u;
+                    std::fill(backBuffer_.begin(), backBuffer_.end(), clearColor);
+                    std::fill(depthBuffer_.begin(), depthBuffer_.end(), 1.0f);
+                    stats_.clearOps++;
+                    stats_.lastClearColor = clearColor;
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_SET_SH_REG:
+            if (count >= 1) {
+                u32 reg = payload[0] & 0x1FFu;
+                for (u32 k = 1; k < count && (reg + k - 1) < shRegs_.size(); ++k) {
+                    shRegs_[reg + k - 1] = payload[k];
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_SET_UCONFIG_REG:
+            if (count >= 1) {
+                u32 reg = payload[0] & 0x3FFu;
+                for (u32 k = 1; k < count && (reg + k - 1) < uconfigRegs_.size(); ++k) {
+                    uconfigRegs_[reg + k - 1] = payload[k];
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_NUM_INSTANCES:
+            if (count >= 1) numInstances_ = std::max(1u, payload[0]);
+            break;
+
+        case Pm4Opcode::IT_INDEX_TYPE:
+            if (count >= 1) indexType_ = payload[0];
+            break;
+
+        case Pm4Opcode::IT_DRAW_INDEX_AUTO:
+            if (count >= 1) {
+                u32 vertexCount = payload[0];
+                u32 prim = uconfigRegs_[LiverpoolReg::VGT_PRIMITIVE_TYPE_UC];
+                if (prim == 0) prim = contextRegs_[LiverpoolReg::VGT_PRIMITIVE_TYPE];
+                if (prim == 0) prim = 4; // DI_PT_TRILIST
+                executeDrawAuto(vertexCount, prim);
+            }
+            break;
+
+        case Pm4Opcode::IT_DRAW_INDEX_2:
+            if (count >= 4) {
+                u32 indexCount = payload[1];
+                VAddr indexAddr = static_cast<VAddr>(payload[2]) | (static_cast<VAddr>(payload[3]) << 32);
+                VAddr vbAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_VS0]) |
+                               (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_VS0 + 1]) << 32);
+                if (vbAddr != 0 && indexAddr != 0 && indexCount > 0 && indexCount <= 30000) {
+                    bool is32 = (indexType_ == 1);
+                    std::vector<GpuVertex> expanded;
+                    expanded.reserve(indexCount);
+                    for (u32 k = 0; k < indexCount; ++k) {
+                        u32 idx = 0;
+                        if (is32) mem_.read(indexAddr + k * 4u, idx);
+                        else {
+                            u16 idx16 = 0;
+                            mem_.read(indexAddr + k * 2u, idx16);
+                            idx = idx16;
+                        }
+                        GpuVertex v{};
+                        if (mem_.read(vbAddr + idx * sizeof(GpuVertex), v)) {
+                            expanded.push_back(v);
+                        }
+                    }
+                    u32 prim = uconfigRegs_[LiverpoolReg::VGT_PRIMITIVE_TYPE_UC];
+                    if (prim == 2) {
+                        for (std::size_t k = 0; k + 1 < expanded.size(); k += 2) {
+                            rasterizeLine(expanded[k], expanded[k + 1]);
+                        }
+                        stats_.primitivesDrawn += expanded.size() / 2;
+                    } else {
+                        for (std::size_t k = 0; k + 2 < expanded.size(); k += 3) {
+                            rasterizeTriangle(expanded[k], expanded[k + 1], expanded[k + 2], true);
+                        }
+                        stats_.primitivesDrawn += expanded.size() / 3;
+                    }
+                    stats_.drawCalls++;
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_DMA_DATA:
+            if (count >= 6) {
+                VAddr src = static_cast<VAddr>(payload[1]) | (static_cast<VAddr>(payload[2]) << 32);
+                VAddr dst = static_cast<VAddr>(payload[3]) | (static_cast<VAddr>(payload[4]) << 32);
+                u32 byteCount = payload[5] & 0x001FFFFFu;
+                if (src != 0 && dst != 0 && byteCount > 0 && byteCount <= 16u * 1024u * 1024u) {
+                    mem_.copyWithin(dst, src, byteCount);
+                    stats_.dmaTransfers++;
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_INDIRECT_BUFFER:
+            if (count >= 3) {
+                VAddr ibAddr = static_cast<VAddr>(payload[0]) | (static_cast<VAddr>(payload[1] & 0xFFFFu) << 32);
+                u32 ibDwords = payload[2] & 0xFFFFFu;
+                stats_.indirectBuffers++;
+                // Unlock? We're already holding mutex_, so parse recursively inline!
+                if (depth < 8 && ibAddr != 0 && ibDwords > 0 && ibDwords <= 32768) {
+                    std::vector<u32> words(ibDwords);
+                    if (mem_.readBytes(ibAddr, words.data(), static_cast<std::size_t>(ibDwords) * 4u)) {
+                        u32 p = 0;
+                        while (p < ibDwords) {
+                            u32 h = words[p++];
+                            if (((h >> 30) & 3u) != 3u) continue;
+                            u32 cnt = ((h >> 16) & 0x3FFFu) + 1u;
+                            u32 op = (h >> 8) & 0xFFu;
+                            if (p + cnt > ibDwords) break;
+                            stats_.pm4PacketsProcessed++;
+                            executePacket(op, words.data() + p, cnt, depth + 1);
+                            p += cnt;
+                        }
+                    }
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_EVENT_WRITE_EOP:
+            if (count >= 5) {
+                VAddr addr = static_cast<VAddr>(payload[1]) | (static_cast<VAddr>(payload[2] & 0xFFFFu) << 32);
+                u32 dataSel = (payload[2] >> 29) & 7u;
+                if (addr != 0) {
+                    if (dataSel == 1u) {
+                        u32 val = payload[3];
+                        mem_.write(addr, val);
+                    } else if (dataSel == 2u) {
+                        u64 val = static_cast<u64>(payload[3]) | (static_cast<u64>(payload[4]) << 32);
+                        mem_.write(addr, val);
+                    }
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_RELEASE_MEM:
+            if (count >= 6) {
+                VAddr addr = static_cast<VAddr>(payload[2]) | (static_cast<VAddr>(payload[3]) << 32);
+                u64 val = static_cast<u64>(payload[4]) | (static_cast<u64>(payload[5]) << 32);
+                if (addr != 0) mem_.write(addr, val);
+            }
+            break;
+
+        case Pm4Opcode::IT_EVENT_WRITE:
+        case Pm4Opcode::IT_WAIT_REG_MEM:
+        case Pm4Opcode::IT_SET_BASE:
+        case Pm4Opcode::IT_DISPATCH_DIRECT:
+        default:
+            break;
+    }
+}
+
+void LiverpoolGpu::executeDrawAuto(u32 vertexCount, u32 primitiveType) {
+    if (vertexCount == 0 || vertexCount > 60000) return;
+    // Fetch vertex stream pointer placed in SPI_SHADER_USER_DATA_VS0/1 (LO/HI)
+    VAddr vbAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_VS0]) |
+                   (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_VS0 + 1]) << 32);
+    if (vbAddr == 0) return;
+
+    std::vector<GpuVertex> verts(vertexCount);
+    if (!mem_.readBytes(vbAddr, verts.data(), static_cast<std::size_t>(vertexCount) * sizeof(GpuVertex))) {
+        return;
+    }
+
+    stats_.drawCalls++;
+    if (primitiveType == 2u /* DI_PT_LINELIST */) {
+        for (u32 i = 0; i + 1 < vertexCount; i += 2) {
+            rasterizeLine(verts[i], verts[i + 1]);
+            stats_.primitivesDrawn++;
+        }
+    } else if (primitiveType == 3u /* DI_PT_LINESTRIP */) {
+        for (u32 i = 0; i + 1 < vertexCount; ++i) {
+            rasterizeLine(verts[i], verts[i + 1]);
+            stats_.primitivesDrawn++;
+        }
+    } else if (primitiveType == 6u /* DI_PT_TRISTRIP */) {
+        for (u32 i = 0; i + 2 < vertexCount; ++i) {
+            if ((i & 1) == 0) rasterizeTriangle(verts[i], verts[i + 1], verts[i + 2], true);
+            else rasterizeTriangle(verts[i + 1], verts[i], verts[i + 2], true);
+            stats_.primitivesDrawn++;
+        }
+    } else {
+        // DI_PT_TRILIST (default = 4)
+        for (u32 i = 0; i + 2 < vertexCount; i += 3) {
+            rasterizeTriangle(verts[i], verts[i + 1], verts[i + 2], true);
+            stats_.primitivesDrawn++;
+        }
+    }
+}
+
+void LiverpoolGpu::drawTriangleList(const GpuVertex* verts, u32 vertexCount, bool depthTest) {
+    if (!verts || vertexCount < 3) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (u32 i = 0; i + 2 < vertexCount; i += 3) {
+        rasterizeTriangle(verts[i], verts[i + 1], verts[i + 2], depthTest);
+        stats_.primitivesDrawn++;
+    }
+    stats_.drawCalls++;
+}
+
+void LiverpoolGpu::drawLineList(const GpuVertex* verts, u32 vertexCount) {
+    if (!verts || vertexCount < 2) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (u32 i = 0; i + 1 < vertexCount; i += 2) {
+        rasterizeLine(verts[i], verts[i + 1]);
+        stats_.primitivesDrawn++;
+    }
+    stats_.drawCalls++;
+}
+
+void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, const GpuVertex& v2, bool depthTest) {
+    // Vertices are in NDC [-1, +1] for X, Y and [0, 1] for Z
+    f32 hw = static_cast<f32>(fbWidth_) * 0.5f;
+    f32 hh = static_cast<f32>(fbHeight_) * 0.5f;
+
+    f32 x0 = (v0.x + 1.0f) * hw, y0 = (1.0f - v0.y) * hh, z0 = v0.z;
+    f32 x1 = (v1.x + 1.0f) * hw, y1 = (1.0f - v1.y) * hh, z1 = v1.z;
+    f32 x2 = (v2.x + 1.0f) * hw, y2 = (1.0f - v2.y) * hh, z2 = v2.z;
+
+    f32 area = edgeFunc(x0, y0, x1, y1, x2, y2);
+    if (std::fabs(area) < 1e-4f) return;
+    f32 invArea = 1.0f / area;
+
+    i32 minX = std::max(0, static_cast<i32>(std::floor(std::min({x0, x1, x2}))));
+    i32 maxX = std::min(static_cast<i32>(fbWidth_) - 1, static_cast<i32>(std::ceil(std::max({x0, x1, x2}))));
+    i32 minY = std::max(0, static_cast<i32>(std::floor(std::min({y0, y1, y2}))));
+    i32 maxY = std::min(static_cast<i32>(fbHeight_) - 1, static_cast<i32>(std::ceil(std::max({y0, y1, y2}))));
+
+    f32 r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2;
+    unpackRGBA(v0.colorRGBA, r0, g0, b0, a0);
+    unpackRGBA(v1.colorRGBA, r1, g1, b1, a1);
+    unpackRGBA(v2.colorRGBA, r2, g2, b2, a2);
+
+    bool positive = area > 0.0f;
+    for (i32 y = minY; y <= maxY; ++y) {
+        f32 py = static_cast<f32>(y) + 0.5f;
+        std::size_t row = static_cast<std::size_t>(y) * fbWidth_;
+        for (i32 x = minX; x <= maxX; ++x) {
+            f32 px = static_cast<f32>(x) + 0.5f;
+            f32 w0 = edgeFunc(x1, y1, x2, y2, px, py);
+            f32 w1 = edgeFunc(x2, y2, x0, y0, px, py);
+            f32 w2 = edgeFunc(x0, y0, x1, y1, px, py);
+            if (positive ? (w0 < 0 || w1 < 0 || w2 < 0) : (w0 > 0 || w1 > 0 || w2 > 0)) {
+                continue;
+            }
+            w0 *= invArea;
+            w1 *= invArea;
+            w2 *= invArea;
+            f32 z = w0 * z0 + w1 * z1 + w2 * z2;
+            std::size_t idx = row + static_cast<std::size_t>(x);
+            if (depthTest && z >= depthBuffer_[idx]) continue;
+            if (z < 0.0f || z > 1.0f) continue;
+            depthBuffer_[idx] = z;
+            backBuffer_[idx] = packRGBA(
+                w0 * r0 + w1 * r1 + w2 * r2,
+                w0 * g0 + w1 * g1 + w2 * g2,
+                w0 * b0 + w1 * b1 + w2 * b2,
+                255.0f);
+        }
+    }
+}
+
+void LiverpoolGpu::rasterizeLine(const GpuVertex& v0, const GpuVertex& v1) {
+    f32 hw = static_cast<f32>(fbWidth_) * 0.5f;
+    f32 hh = static_cast<f32>(fbHeight_) * 0.5f;
+    i32 x0 = static_cast<i32>((v0.x + 1.0f) * hw);
+    i32 y0 = static_cast<i32>((1.0f - v0.y) * hh);
+    i32 x1 = static_cast<i32>((v1.x + 1.0f) * hw);
+    i32 y1 = static_cast<i32>((1.0f - v1.y) * hh);
+    i32 dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    i32 dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    i32 err = dx + dy;
+    u32 col = v0.colorRGBA | 0xFF000000u;
+    for (int step = 0; step < 4096; ++step) {
+        if (x0 >= 0 && x0 < static_cast<i32>(fbWidth_) && y0 >= 0 && y0 < static_cast<i32>(fbHeight_)) {
+            backBuffer_[static_cast<std::size_t>(y0) * fbWidth_ + static_cast<std::size_t>(x0)] = col;
+        }
+        if (x0 == x1 && y0 == y1) break;
+        i32 e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+void LiverpoolGpu::presentVideoOutBuffer(i32 bufferIndex, bool preferGuestMemory) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (preferGuestMemory && bufferIndex >= 0 && bufferIndex < static_cast<i32>(displayBuffers_.size())) {
+        const auto& db = displayBuffers_[static_cast<std::size_t>(bufferIndex)];
+        if (db.address != 0 && db.width > 0 && db.height > 0) {
+            u32 srcW = std::min(db.width, 1920u);
+            u32 srcH = std::min(db.height, 1080u);
+            u32 pitch = db.pitch >= srcW ? db.pitch : srcW;
+            if (srcW != fbWidth_ || srcH != fbHeight_) {
+                fbWidth_ = srcW;
+                fbHeight_ = srcH;
+                std::size_t px = static_cast<std::size_t>(fbWidth_) * fbHeight_;
+                backBuffer_.assign(px, 0xFF000000u);
+                depthBuffer_.assign(px, 1.0f);
+                stats_.fbWidth = fbWidth_;
+                stats_.fbHeight = fbHeight_;
+            }
+            bool isBgra = (db.pixelFormat == 0x80000000u);
+            std::vector<u32> row(srcW);
+            for (u32 y = 0; y < srcH; ++y) {
+                VAddr rowAddr = db.address + static_cast<u64>(y) * pitch * 4u;
+                if (!mem_.readBytes(rowAddr, row.data(), static_cast<std::size_t>(srcW) * 4u)) {
+                    break;
+                }
+                std::size_t dstOff = static_cast<std::size_t>(y) * fbWidth_;
+                if (isBgra) {
+                    for (u32 x = 0; x < srcW; ++x) {
+                        u32 px = row[x];
+                        u32 b = px & 0xFFu;
+                        u32 g = (px >> 8) & 0xFFu;
+                        u32 r = (px >> 16) & 0xFFu;
+                        backBuffer_[dstOff + x] = r | (g << 8) | (b << 16) | 0xFF000000u;
+                    }
+                } else {
+                    for (u32 x = 0; x < srcW; ++x) {
+                        backBuffer_[dstOff + x] = row[x] | 0xFF000000u;
+                    }
+                }
+            }
+        }
+    }
+    swapToFrontLocked();
+}
+
+void LiverpoolGpu::presentDirect() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    swapToFrontLocked();
+}
+
+void LiverpoolGpu::swapToFrontLocked() {
+    std::size_t bytes = backBuffer_.size() * 4u;
+    if (frontBuffer_.size() != bytes) {
+        frontBuffer_.resize(bytes);
+    }
+    std::memcpy(frontBuffer_.data(), backBuffer_.data(), bytes);
+    frontWidth_ = fbWidth_;
+    frontHeight_ = fbHeight_;
+    frontFrameId_++;
+    stats_.framesPresented++;
+}
+
+void LiverpoolGpu::copyFrontBuffer(std::vector<u8>& outRgba, u32& outWidth, u32& outHeight, u64& outFrameId) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    outRgba = frontBuffer_;
+    outWidth = frontWidth_;
+    outHeight = frontHeight_;
+    outFrameId = frontFrameId_;
+}
+
+u64 LiverpoolGpu::frameId() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return frontFrameId_;
+}
+
+GpuStats LiverpoolGpu::stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+u32 LiverpoolGpu::contextReg(u32 offset) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return offset < contextRegs_.size() ? contextRegs_[offset] : 0;
+}
+
+u32 LiverpoolGpu::shReg(u32 offset) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return offset < shRegs_.size() ? shRegs_[offset] : 0;
+}
+
+} // namespace gunther

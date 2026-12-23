@@ -1,0 +1,102 @@
+#pragma once
+
+#include "gunther/common/types.h"
+#include "gunther/cpu/x86_64_state.h"
+
+#include <functional>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace gunther {
+
+class MemoryManager;
+
+enum class StepOutcome : u8 {
+    Ok = 0,
+    HleCall = 1,
+    Syscall = 2,
+    Halted = 3,
+    Breakpoint = 4,
+    Fault = 5,
+};
+
+using HleDispatchFn = std::function<bool(VAddr thunkAddr, CpuState& state)>;
+using SyscallDispatchFn = std::function<bool(u64 syscallNum, CpuState& state)>;
+
+class X86_64Cpu {
+public:
+    explicit X86_64Cpu(MemoryManager& mem);
+
+    void reset();
+    CpuState& state() { return state_; }
+    const CpuState& state() const { return state_; }
+
+    void setHleDispatcher(HleDispatchFn fn);
+    void setSyscallDispatcher(SyscallDispatchFn fn);
+
+    void addBreakpoint(VAddr addr);
+    void removeBreakpoint(VAddr addr);
+    void clearBreakpoints();
+    bool hasBreakpoint(VAddr addr) const;
+
+    // Execute one instruction at state_.rip
+    StepOutcome step();
+
+    // Execute up to maxInstructions; returns number actually executed
+    u64 run(u64 maxInstructions, StepOutcome* outStopReason = nullptr);
+
+    // Invoke a guest function synchronously from host (saves/restores return sentinel)
+    bool callGuest(VAddr entry, u64 arg0 = 0, u64 arg1 = 0, u64 arg2 = 0, u64 arg3 = 0, u64 maxInstructions = 1000000);
+
+    // Clean disassembler for debugger UI (reads up to 15 bytes from memory)
+    std::string disassembleAt(VAddr addr, std::size_t* outLen = nullptr) const;
+    std::vector<std::pair<VAddr, std::string>> disassembleRange(VAddr startAddr, std::size_t count) const;
+
+private:
+    u64 readReg(int reg, int size) const;
+    void writeReg(int reg, int size, u64 val);
+    u64 readRm(int mod, int rm, u64 ea, int size, bool& ok) const;
+    bool writeRm(int mod, int rm, u64 ea, int size, u64 val);
+
+    bool push64(u64 val);
+    bool pop64(u64& out);
+
+    bool evalCondition(u8 cc) const;
+    void updateFlagsLogic(u64 result, int size);
+    void updateFlagsAdd(u64 a, u64 b, u64 carryIn, u64 res, int size);
+    void updateFlagsSub(u64 a, u64 b, u64 borrowIn, u64 res, int size);
+    void updateFlagsParity(u8 lowByte);
+
+    struct ModRM {
+        u8 mod = 0;
+        u8 reg = 0;
+        u8 rm = 0;
+        bool hasEa = false;
+        u64 ea = 0;
+        bool ripRelative = false;
+        i64 ripDisp = 0;
+        std::size_t bytesConsumed = 0;
+    };
+
+    bool decodeModRM(const u8* code, std::size_t avail, std::size_t& pos,
+                     bool rexB, bool rexX, bool addr32, u8 segOverride,
+                     ModRM& out, VAddr nextRipAfterModrmIfNoImm = 0, std::size_t immSize = 0) const;
+
+    bool execAlu(u8 op, u64 dst, u64 src, int size, u64& out, bool& writeBack);
+    StepOutcome execTwoByte(const u8* code, std::size_t avail, std::size_t& pos,
+                            bool rex, bool rexR, bool rexX, bool rexB, bool rexW,
+                            bool op66, bool repF3, bool repF2, bool addr32, u8 segOverride, VAddr ripStart);
+    StepOutcome execX87(const u8* code, std::size_t avail, std::size_t& pos,
+                        u8 escOpcode, bool rexB, bool rexX, bool addr32, u8 segOverride);
+
+    void fault(const std::string& msg);
+
+    MemoryManager& mem_;
+    CpuState state_{};
+    HleDispatchFn hleDispatcher_;
+    SyscallDispatchFn syscallDispatcher_;
+    std::set<VAddr> breakpoints_;
+};
+
+} // namespace gunther

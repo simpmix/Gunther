@@ -1,0 +1,438 @@
+#include "aaudio_sink.h"
+#include "gunther/common/logger.h"
+#include "gunther/emulator.h"
+#include "gunther/gpu/gcn_decoder.h"
+#include "gunther/loader/elf_loader.h"
+#include "gunther/loader/nid.h"
+#include "gunther/loader/pkg_parser.h"
+#include "gunther/loader/sfo_parser.h"
+#include "vulkan_renderer.h"
+
+#include <android/log.h>
+#include <android/native_window_jni.h>
+#include <atomic>
+#include <chrono>
+#include <jni.h>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define JTAG "GuntherJNI"
+
+namespace {
+
+struct EngineHolder {
+    gunther::Emulator emulator;
+    gunther::android::VulkanRenderer renderer;
+    gunther::android::AAudioSink audioSink;
+    std::atomic<bool> presentThreadRunning{false};
+    std::thread presentThread;
+    gunther::u64 lastPresentedFrameId = 0;
+
+    EngineHolder() : audioSink(emulator.audio()) {
+        gunther::Logger::instance().setCallback([](const gunther::LogEntry& e) {
+            int prio = ANDROID_LOG_INFO;
+            switch (e.level) {
+                case gunther::LogLevel::Trace: prio = ANDROID_LOG_VERBOSE; break;
+                case gunther::LogLevel::Debug: prio = ANDROID_LOG_DEBUG; break;
+                case gunther::LogLevel::Info:  prio = ANDROID_LOG_INFO; break;
+                case gunther::LogLevel::Warn:  prio = ANDROID_LOG_WARN; break;
+                case gunther::LogLevel::Error: prio = ANDROID_LOG_ERROR; break;
+            }
+            __android_log_print(prio, JTAG, "[%s] %s", e.category.c_str(), e.message.c_str());
+        });
+    }
+
+    ~EngineHolder() {
+        stopPresenter();
+        audioSink.stop();
+        emulator.stop();
+    }
+
+    void startPresenter() {
+        if (presentThreadRunning.exchange(true)) return;
+        presentThread = std::thread([this] {
+            std::vector<gunther::u8> frameBuf;
+            while (presentThreadRunning.load()) {
+                gunther::u32 w = 0, h = 0;
+                gunther::u64 fid = 0;
+                emulator.copyFrameRGBA(frameBuf, w, h, fid);
+                if (fid != lastPresentedFrameId && !frameBuf.empty() && w > 0 && h > 0) {
+                    renderer.presentFrame(frameBuf.data(), w, h);
+                    lastPresentedFrameId = fid;
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                }
+            }
+        });
+    }
+
+    void stopPresenter() {
+        if (!presentThreadRunning.exchange(false)) return;
+        if (presentThread.joinable()) presentThread.join();
+    }
+};
+
+EngineHolder& engine() {
+    static EngineHolder holder;
+    return holder;
+}
+
+std::string jstrToStd(JNIEnv* env, jstring s) {
+    if (!s) return {};
+    const char* c = env->GetStringUTFChars(s, nullptr);
+    std::string out(c ? c : "");
+    if (c) env->ReleaseStringUTFChars(s, c);
+    return out;
+}
+
+std::string escapeJson(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (char c : in) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (static_cast<unsigned char>(c) < 0x20) out += ' ';
+        else out += c;
+    }
+    return out;
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeConfigure(
+    JNIEnv* env, jobject, jint width, jint height, jint targetFps,
+    jboolean audioEnabled, jfloat volume, jstring dataDir, jstring userName) {
+    gunther::EmulatorConfig cfg;
+    cfg.renderWidth = static_cast<gunther::u32>(width);
+    cfg.renderHeight = static_cast<gunther::u32>(height);
+    cfg.targetFps = static_cast<gunther::u32>(targetFps);
+    cfg.audioEnabled = (audioEnabled == JNI_TRUE);
+    cfg.masterVolume = volume;
+    cfg.dataRootDir = jstrToStd(env, dataDir);
+    cfg.userName = jstrToStd(env, userName);
+    if (cfg.userName.empty()) cfg.userName = "GuntherPlayer";
+    engine().emulator.configure(cfg);
+    if (cfg.audioEnabled) engine().audioSink.start();
+    else engine().audioSink.stop();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeLoadElfBytes(
+    JNIEnv* env, jobject, jbyteArray data, jstring displayName, jstring titleId) {
+    if (!data) return env->NewStringUTF("Empty byte array");
+    jsize len = env->GetArrayLength(data);
+    std::vector<gunther::u8> buf(static_cast<std::size_t>(len));
+    env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+    auto res = engine().emulator.loadElfMemory(
+        buf.data(), buf.size(), jstrToStd(env, displayName), jstrToStd(env, titleId));
+    if (!res) return env->NewStringUTF(res.error.c_str());
+    return env->NewStringUTF("");
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeAttachSurface(
+    JNIEnv* env, jobject, jobject surface) {
+    if (!surface) return;
+    ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
+    if (win) {
+        engine().renderer.attachSurface(win);
+        ANativeWindow_release(win); // attachSurface holds its own ref
+        engine().lastPresentedFrameId = 0;
+        engine().startPresenter();
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeDetachSurface(JNIEnv*, jobject) {
+    engine().stopPresenter();
+    engine().renderer.detachSurface();
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeStart(JNIEnv*, jobject) {
+    if (engine().emulator.config().audioEnabled) {
+        engine().audioSink.start();
+    }
+    engine().emulator.start();
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativePause(JNIEnv*, jobject) {
+    engine().emulator.pause();
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeResume(JNIEnv*, jobject) {
+    engine().emulator.resume();
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeStop(JNIEnv*, jobject) {
+    engine().emulator.stop();
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeReset(JNIEnv*, jobject) {
+    engine().emulator.reset();
+    engine().lastPresentedFrameId = 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeStepOnce(JNIEnv*, jobject) {
+    engine().emulator.stepOnce();
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetButton(JNIEnv*, jobject, jint mask, jboolean pressed) {
+    engine().emulator.pad().setButton(static_cast<gunther::u32>(mask), pressed == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetSticks(
+    JNIEnv*, jobject, jint lx, jint ly, jint rx, jint ry) {
+    auto clampU8 = [](jint v) -> gunther::u8 {
+        if (v < 0) return 0;
+        if (v > 255) return 255;
+        return static_cast<gunther::u8>(v);
+    };
+    engine().emulator.pad().setLeftStick(clampU8(lx), clampU8(ly));
+    engine().emulator.pad().setRightStick(clampU8(rx), clampU8(ry));
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetTriggers(JNIEnv*, jobject, jint l2, jint r2) {
+    auto clampU8 = [](jint v) -> gunther::u8 {
+        if (v < 0) return 0;
+        if (v > 255) return 255;
+        return static_cast<gunther::u8>(v);
+    };
+    engine().emulator.pad().setTriggers(clampU8(l2), clampU8(r2));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env, jobject) {
+    auto t = engine().emulator.telemetry();
+    auto vi = engine().renderer.deviceInfo();
+    std::ostringstream ss;
+    ss << "{"
+       << "\"state\":" << static_cast<int>(t.state) << ","
+       << "\"appName\":\"" << escapeJson(t.appName) << "\","
+       << "\"titleId\":\"" << escapeJson(t.titleId) << "\","
+       << "\"fps\":" << t.fps << ","
+       << "\"mips\":" << t.mips << ","
+       << "\"instrs\":" << t.instructionsExecuted << ","
+       << "\"frames\":" << t.framesPresented << ","
+       << "\"hleCalls\":" << t.hleCalls << ","
+       << "\"pm4Packets\":" << t.pm4Packets << ","
+       << "\"drawCalls\":" << t.drawCalls << ","
+       << "\"primitives\":" << t.primitivesDrawn << ","
+       << "\"clearOps\":" << t.clearOps << ","
+       << "\"lastPm4Op\":\"" << escapeJson(t.lastPm4Op) << "\","
+       << "\"rip\":\"" << gunther::toHex(t.rip) << "\","
+       << "\"rsp\":\"" << gunther::toHex(t.rsp) << "\","
+       << "\"rax\":\"" << gunther::toHex(t.rax) << "\","
+       << "\"rbx\":\"" << gunther::toHex(t.rbx) << "\","
+       << "\"rcx\":\"" << gunther::toHex(t.rcx) << "\","
+       << "\"rdx\":\"" << gunther::toHex(t.rdx) << "\","
+       << "\"rsi\":\"" << gunther::toHex(t.rsi) << "\","
+       << "\"rdi\":\"" << gunther::toHex(t.rdi) << "\","
+       << "\"memKB\":" << (t.memoryUsedBytes / 1024) << ","
+       << "\"audioPeak\":" << t.audioPeak << ","
+       << "\"lbR\":" << static_cast<int>(t.lightBar.r) << ","
+       << "\"lbG\":" << static_cast<int>(t.lightBar.g) << ","
+       << "\"lbB\":" << static_cast<int>(t.lightBar.b) << ","
+       << "\"fault\":\"" << escapeJson(t.faultReason) << "\","
+       << "\"disasm\":\"" << escapeJson(t.currentDisasm) << "\","
+       << "\"vkDevice\":\"" << escapeJson(vi.deviceName) << "\","
+       << "\"vkApi\":\"" << escapeJson(vi.apiVersion) << "\","
+       << "\"vkFallback\":" << (vi.usingFallback ? "true" : "false")
+       << "}";
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetLogsText(JNIEnv* env, jobject, jint maxLines) {
+    auto logs = gunther::Logger::instance().recent(static_cast<std::size_t>(std::max(1, maxLines)));
+    std::ostringstream ss;
+    for (const auto& e : logs) {
+        ss << "[" << gunther::logLevelName(e.level) << "][" << e.category << "] " << e.message << "\n";
+    }
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetHleTraceText(JNIEnv* env, jobject, jint maxLines) {
+    auto calls = engine().emulator.recentHleCalls(static_cast<std::size_t>(std::max(1, maxLines)));
+    std::ostringstream ss;
+    for (const auto& c : calls) {
+        ss << c.moduleName << "::" << c.symbolName << " [" << c.nid << "]"
+           << " -> " << gunther::toHex(c.returnValue, 8) << "\n";
+    }
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeInspectBinaryBytes(
+    JNIEnv* env, jobject, jbyteArray data, jstring fileName) {
+    if (!data) return env->NewStringUTF("Empty buffer");
+    jsize len = env->GetArrayLength(data);
+    std::vector<gunther::u8> buf(static_cast<std::size_t>(len));
+    env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+    std::string fname = jstrToStd(env, fileName);
+    std::ostringstream ss;
+
+    // Auto-detect PKG / SFO / ELF / SELF by magic bytes
+    if (buf.size() >= 4) {
+        gunther::u32 magicBE = (gunther::u32(buf[0]) << 24) | (gunther::u32(buf[1]) << 16) | (gunther::u32(buf[2]) << 8) | gunther::u32(buf[3]);
+        gunther::u32 magicLE = gunther::u32(buf[0]) | (gunther::u32(buf[1]) << 8) | (gunther::u32(buf[2]) << 16) | (gunther::u32(buf[3]) << 24);
+        if (magicBE == 0x7F434E54u) {
+            auto pkg = gunther::parsePkgHeader(buf.data(), buf.size(), buf.size());
+            if (!pkg) return env->NewStringUTF(("PKG parse error: " + pkg.error).c_str());
+            ss << "Format: PlayStation 4 PKG (\\x7FCNT)\n";
+            ss << "File: " << fname << " (" << buf.size() << " bytes)\n";
+            ss << "Content ID: " << pkg.value.contentId << "\n";
+            ss << "Type: " << (pkg.value.isFakePkg ? "Fake PKG (unencrypted/homebrew)" : "Retail Encrypted PKG") << "\n";
+            ss << "Entries: " << pkg.value.entries.size() << " (total header count " << pkg.value.entryCount << ")\n\n";
+            if (pkg.value.hasSfo) {
+                ss << "--- Embedded PARAM.SFO ---\n";
+                for (const auto& e : pkg.value.sfo.entries) {
+                    ss << "  " << e.key << " = " << e.strValue << "\n";
+                }
+                ss << "\n";
+            }
+            ss << "--- PKG Table ---\n";
+            for (const auto& e : pkg.value.entries) {
+                ss << "  [0x" << std::hex << e.id << std::dec << "] " << e.name
+                   << "  size=" << e.size << (e.encrypted ? " (ENC)" : " (PLAIN)") << "\n";
+            }
+            return env->NewStringUTF(ss.str().c_str());
+        }
+        if (magicLE == 0x46535000u) {
+            auto sfo = gunther::parseSfo(buf.data(), buf.size());
+            if (!sfo) return env->NewStringUTF(("SFO error: " + sfo.error).c_str());
+            ss << "Format: Orbis PARAM.SFO\nFile: " << fname << "\nVersion: " << gunther::toHex(sfo.value.version, 8) << "\n\n";
+            for (const auto& e : sfo.value.entries) {
+                ss << "  " << e.key << " = " << e.strValue << "\n";
+            }
+            return env->NewStringUTF(ss.str().c_str());
+        }
+    }
+
+    auto insp = gunther::inspectElfOrSelf(buf.data(), buf.size());
+    ss << "Format: " << (insp.isSelf ? "Orbis SELF" : "ELF64") << "\n";
+    ss << "File: " << fname << " (" << insp.fileSize << " bytes)\n";
+    if (!insp.valid) {
+        ss << "Status: INVALID / UNSUPPORTED\nReason: " << insp.error << "\n";
+        return env->NewStringUTF(ss.str().c_str());
+    }
+    ss << "Status: VALID\n";
+    ss << "Machine: " << insp.machine << (insp.machine == 62 ? " (AMD x86-64 / Jaguar)" : "") << "\n";
+    ss << "Entry Point: " << gunther::toHex(insp.entry) << "\n";
+    ss << "Program Headers: " << insp.phCount << "\n\n";
+    if (!insp.neededLibs.empty()) {
+        ss << "--- Needed Modules ---\n";
+        for (const auto& l : insp.neededLibs) ss << "  " << l << "\n";
+        ss << "\n";
+    }
+    if (!insp.imports.empty()) {
+        ss << "--- Imported Symbols / NIDs (" << insp.imports.size() << ") ---\n";
+        for (std::size_t i = 0; i < insp.imports.size() && i < 64; ++i) {
+            ss << "  " << insp.imports[i] << "\n";
+        }
+    }
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeComputeNid(JNIEnv* env, jobject, jstring symName) {
+    std::string s = jstrToStd(env, symName);
+    if (s.empty()) return env->NewStringUTF("");
+    return env->NewStringUTF(gunther::computeOrbisNid(s).c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeAnalyzeSampleGcn(JNIEnv* env, jobject) {
+    // Authentic GCN 1.1 fragment shader sample bytecode
+    const gunther::u32 sample[] = {
+        0xBE800380u, // s_mov_b32 s0, 0
+        0xBE8103FFu, 0x3F800000u, // s_mov_b32 s1, 1.0f
+        0x06000301u, // v_add_f32 v0, v1, v1
+        0x10020300u, // v_mul_f32 v1, v0, v1
+        0xF800080Fu, 0x00000000u, // exp mrt0 en=0xf v0 done
+        0xBF810000u, // s_endpgm
+    };
+    auto summary = gunther::analyzeGcnShader(reinterpret_cast<const gunther::u8*>(sample), sizeof(sample));
+    std::ostringstream ss;
+    ss << "AMD GCN 1.1 (Sea Islands / Liverpool) Analyzer\n";
+    ss << "Bytes: " << summary.totalBytes << " | Instructions: " << summary.instructionCount
+       << " | SGPRs: " << (summary.maxSgpr + 1) << " | VGPRs: " << (summary.maxVgpr + 1)
+       << " | Exports: " << summary.exportCount << "\n\n";
+    for (const auto& ins : summary.instructions) {
+        ss << gunther::toHex(ins.offsetBytes, 4) << " [" << ins.encoding << "] " << ins.disassembly << "\n";
+    }
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetVulkanInfo(JNIEnv* env, jobject) {
+    auto vi = engine().renderer.deviceInfo();
+    std::ostringstream ss;
+    ss << vi.deviceName << " | API " << vi.apiVersion << " | Driver " << vi.driverVersion;
+    if (vi.usingFallback) ss << " (SW Fallback)";
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetFilterLinear(JNIEnv*, jobject, jboolean linear) {
+    engine().renderer.setFilterLinear(linear == JNI_TRUE);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSaveState(JNIEnv* env, jobject, jstring path) {
+    auto res = engine().emulator.saveStateToFile(jstrToStd(env, path));
+    return env->NewStringUTF(res ? "" : res.error.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeLoadState(JNIEnv* env, jobject, jstring path) {
+    auto res = engine().emulator.loadStateFromFile(jstrToStd(env, path));
+    if (res) engine().lastPresentedFrameId = 0;
+    return env->NewStringUTF(res ? "" : res.error.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeTranslateSampleGcnToGlsl(JNIEnv* env, jobject) {
+    const gunther::u32 sample[] = {
+        0xBE800380u, // s_mov_b32 s0, 0
+        0xBE8103FFu, 0x3F800000u, // s_mov_b32 s1, 1.0f
+        0x06000301u, // v_add_f32 v0, v1, v1
+        0x10020300u, // v_mul_f32 v1, v0, v1
+        0x7E045101u, // v_sqrt_f32 v2, v1
+        0xF800080Fu, 0x00000000u, // exp mrt0 en=0xf v0 done
+        0xBF810000u, // s_endpgm
+    };
+    return env->NewStringUTF(gunther::translateGcnToGlsl(reinterpret_cast<const gunther::u8*>(sample), sizeof(sample)).c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetMemoryMapText(JNIEnv* env, jobject) {
+    auto regs = engine().emulator.memoryRegions();
+    if (regs.empty()) return env->NewStringUTF("No guest binary loaded yet. Launch a homebrew title first.");
+    std::ostringstream ss;
+    ss << "Mapped Guest Regions (" << regs.size() << "):\n";
+    for (const auto& r : regs) {
+        ss << "  " << gunther::toHex(r.start, 12) << " .. " << gunther::toHex(r.start + r.size, 12)
+           << "  (" << (r.size / 1024) << " KiB)  " << r.name << "\n";
+    }
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+} // extern "C"

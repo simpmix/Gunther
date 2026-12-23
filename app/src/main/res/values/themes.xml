@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.Gunther" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#090C16</item>
+        <item name="android:statusBarColor">#090C16</item>
+        <item name="android:navigationBarColor">#090C16</item>
+    </style>
+</resources>
