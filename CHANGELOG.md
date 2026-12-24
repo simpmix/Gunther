@@ -1,5 +1,24 @@
 # Changelog
 
+## [3.0.0] - 2026-12-23
+
+### Added — Personal Innovations & Monochrome Redesign
+- **Time-Travel Rewind Ring Buffer (`core/include/gunther/emulator/rewind_buffer.h`):** Automatic copy-on-write deduplicated 4 KiB page snapshot ring buffer (zero pages stored as `nullptr`, unchanged pages shared via `std::shared_ptr`) with configurable capture interval (`0.6s`/`1.2s`/`2.5s`), toolbar Rewind button, and one-tap fault recovery.
+- **Orbis Flight Recorder & Stability Doctor (`core/include/gunther/diagnostics/flight_recorder.h`):** Tracks CPU instruction mix, top PM4 opcodes, unresolved NID stub hit counts, audio underruns, guarded faults, watchdog hits, frame pacing jitter, and composite `A+`–`F` stability grade, with a dedicated `DOCTOR` Inspector tab and one-tap Copy Report.
+- **Rolling 60-Sample Frame Profiler & Monochrome Sparkline HUD (`SparklineChart.kt`):** Live frame-latency (`avg`, `p95`, `max`, `jitter`) and CPU MIPS sparklines drawn directly inside the emulator overlay.
+- **Playback Speed Control, Auto-Save Resume & PNG Thumbnail Capture:** Cycle `0.5x`/`1.0x`/`2.0x`/`MAX` (turbo unthrottled) live; optional auto-save `.auto.gstate` on exit/Back gesture with **RESUME AUTO-SAVE** badge on Library cards; native RGBA -> Android PNG thumbnail/screenshot export.
+- **Persistent Preferences (`SettingsStore`):** All display, speed, scaling filter, audio, touch control, rewind, auto-save, watchdog, and profile settings persist via `SharedPreferences`.
+- **Sleek OLED Black-and-White UI Redesign:** Pure `#000000` / `#FFFFFF` monochrome palette, hairline dividers, segmented Inspector tabs (`BIN` | `NID` | `GCN` | `MEM` | `DOCTOR`), library category filters (`ALL` | `PM4` | `VIDEO` | `DIAG`), smoked-glass monochrome DualShock 4 overlay (preserving the live hardware `scePadSetLightBar` strip), and redesigned monochrome prism launcher icon.
+
+### Fixed & Hardened — Stability & Accuracy
+- **Synchronized Worker Barrier (`Emulator::pauseWorkerAndWait`):** Closed races between the CPU worker thread and `saveState`, `loadState`, `rewindSteps`, `configure`, `reset`, and `telemetry` polling (`stateMutex_` + `syncMutex_` + `idleCv_`, eliminating TOCTOU wakeup gaps).
+- **CRC32C-Verified `.gstate` v2 Save States (`core/include/gunther/common/crc32c.h`):** Atomic write-then-rename, zero-page compression, full restoration of heap free-list metadata, regions, direct allocations, GPU registers/backbuffer, and HLE handles (videoOut, audioPorts, equeues, flipEventEqueues, RNG), with tamper/truncation rejection and v1 backward compatibility.
+- **Execution Watchdog:** Cleanly halts tight runaway spin loops (e.g., `jmp $`) without hanging the app.
+- **x86-64 CPU Fixes & Expansion (`core/src/cpu/x86_64_cpu.cpp`):** Fixed `AH`/`CH`/`DH`/`BH` high-byte register decoding without REX, `REX.B` + `0x90` (`XCHG r8d, eax`), `DIV`/`IDIV` overflow / `INT32_MIN / -1` / `INT128_MIN / -1` guarded `#DE` faults (no host SIGFPE), `ROL`/`ROR` 64-bit shift-by-0 UB, `CVTT*` NaN/Inf indefinite integer results, `IMUL` OF/CF flags on `0x69`/`0x6B`, `UNPCK*PD`, `SHUFPD`, `PSHUFHW`/`PSHUFLW`, and `CVTPS2PD`/`CVTPD2PS`. Added `BT`/`BTS`/`BTR`/`BTC` r/m,r, `SHLD`/`SHRD`, `PCMPEQ*`, `PCMPGT*`, `PMOVMSKB`, `MOVMSKPS/PD`, `PMULLW`, `PMULUDQ`, `PUNPCKL*/H*`, `PSLLW/PSRLW/PSRAW`, `PSLLQ/PSRLQ/PSLLDQ/PSRLDQ`, `CMPPS/PD/SS/SD`, `MOVNTPS`/`MOVNTDQ`, `LFENCE`/`MFENCE`/`SFENCE`/`LDMXCSR`/`STMXCSR`, `PREFETCH*`, `ROUNDSS`/`ROUNDSD`, `PEXTRD`/`PINSRD`, `PTEST`, `<bit>` intrinsics, bulk cross-page `REP STOS`/`REP MOVS`, and 1-entry hot code-page cache.
+- **Liverpool GPU & GCN Decoder Hardening:** Batch-cached `IT_DRAW_INDEX_2` index/vertex reads into persistent scratch buffers (eliminating per-vertex locks/allocs), `NaN`/`Inf` vertex guards, `PA_SC_SCREEN_SCISSOR` clipping, optional `PA_SU_SC_MODE_CNTL` culling, PM4 opcode histogram, FNV-1a shader analysis/GLSL cache, and `SOPC`/`VOP3` (`v_mad_f32`/`v_fma_f32`) decoding.
+- **Vulkan & Audio Hardening:** `VulkanRenderer::resizeSurface` reuses existing `VkDevice` instead of rebuilding Vulkan on resize; bounded 500 ms `vkWaitForFences` timeout + guaranteed fence-reset ordering + `BLIT_SRC`/`BLIT_DST` capability checks prevent driver deadlocks; pure black letterbox clear; fixed `sceAudioOutOutput` `param == 2` (Float Mono upmix instead of 2x over-read); added atomic-safe `AudioMixer::reset()` and smooth exponential underrun fade-out.
+- **HLE & Loader Hardening:** Real SysV AMD64 variadic formatting for `printf`/`sprintf`/`snprintf`; wired `sceVideoOutAddFlipEvent` into equeues; added `sceKernelVirtualQuery`, `sceKernelMprotect`, `sceKernelGetCompiledSdkVersion`, `sceKernelCheckReachability`, `sceKernelGetModuleList`, pthread mutexattr/condwait/rwlock/yield helpers, and extra libc string/math functions; integer overflow & `phEntSize < 56` guards in `elf_loader.cpp` and `sfo_parser.cpp`; `BackHandler` in `EmulatorScreen.kt`.
+
 ## [2.1.0] - 2026-12-23
 
 ### Fixed

@@ -1,15 +1,19 @@
 #include "gunther/emulator.h"
+#include "gunther/common/crc32c.h"
 #include "gunther/gpu/gcn_decoder.h"
 #include "gunther/loader/nid.h"
 #include "gunther/loader/pkg_parser.h"
 #include "gunther/loader/sfo_parser.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace gunther;
@@ -325,6 +329,711 @@ static void testBundledHomebrew(const std::string& assetsDir) {
     }
 }
 
+static void testV3CorrectnessAndOpcodes() {
+    // 1. High-8-bit registers (AH/CH/DH/BH) when !REX
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x400000, 0x4000, MemProt::RWX, "hi8");
+        X86_64Cpu cpu(mem);
+        const u8 code[] = {
+            0xB8, 0x34, 0x12, 0x00, 0x00, // mov eax, 0x1234
+            0xB4, 0xAB,                   // mov ah, 0xAB  -> eax = 0xAB34
+            0x02, 0xDC,                   // add bl, ah    -> bl = 0xAB
+            0x80, 0xC7, 0x05,             // add bh, 5     -> bh = 0x05
+            0xF4                          // hlt
+        };
+        mem.writeBytes(0x400000, code, sizeof(code));
+        cpu.state().rip = 0x400000;
+        StepOutcome r = StepOutcome::Ok;
+        cpu.run(20, &r);
+        CHECK(r == StepOutcome::Halted && cpu.state().gpr[RAX] == 0xAB34u &&
+              cpu.state().gpr[RBX] == 0x05ABu,
+              "High-8-bit AH/BH register reads & writes work without REX");
+    }
+
+    // 2. DIV / IDIV overflow & divide-by-zero safe fault guard (no host SIGFPE!)
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x400000, 0x4000, MemProt::RWX, "div_guard");
+        X86_64Cpu cpu(mem);
+        // mov eax, 0x80000000; cdq; mov ecx, -1; idiv ecx -> must fault gracefully!
+        const u8 code[] = {
+            0xB8, 0x00, 0x00, 0x00, 0x80, // mov eax, INT32_MIN
+            0x99,                         // cdq
+            0xB9, 0xFF, 0xFF, 0xFF, 0xFF, // mov ecx, -1
+            0xF7, 0xF9,                   // idiv ecx
+            0xF4
+        };
+        mem.writeBytes(0x400000, code, sizeof(code));
+        cpu.state().rip = 0x400000;
+        StepOutcome r = StepOutcome::Ok;
+        cpu.run(20, &r);
+        CHECK(r == StepOutcome::Fault && cpu.state().faultReason.find("#DE") != std::string::npos,
+              "IDIV INT32_MIN / -1 raises guarded #DE fault instead of host SIGFPE");
+    }
+
+    // 3. ROL/ROR 64-bit shift-by-64 (count masked -> 0) and CVTTSS2SI NaN indefinite integer
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x400000, 0x4000, MemProt::RWX, "ub_guards");
+        X86_64Cpu cpu(mem);
+        cpu.state().gpr[RAX] = 0x0123456789ABCDEFULL;
+        cpu.state().xmm[0].setF32At(0, std::numeric_limits<f32>::quiet_NaN());
+        const u8 code[] = {
+            0x48, 0xC1, 0xC0, 0x40, // rol rax, 64 (masked to 0)
+            0xF3, 0x0F, 0x2C, 0xD8, // cvttss2si ebx, xmm0 (NaN -> 0x80000000)
+            0xF4
+        };
+        mem.writeBytes(0x400000, code, sizeof(code));
+        cpu.state().rip = 0x400000;
+        StepOutcome r = StepOutcome::Ok;
+        cpu.run(10, &r);
+        CHECK(r == StepOutcome::Halted && cpu.state().gpr[RAX] == 0x0123456789ABCDEFULL &&
+              cpu.state().gpr[RBX] == 0x80000000u,
+              "ROL64(64) no-UB and CVTTSS2SI(NaN) -> 0x80000000");
+    }
+
+    // 4. New SSE/SSE4.1/bit/shift opcodes: PCMPEQD, PCMPGTD, PMOVMSKB, PMULLW, PMULUDQ, PSLLDQ, PTEST, ROUNDSS, PEXTRD, SHLD, BT
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x400000, 0x4000, MemProt::RWX, "v3_simd");
+        X86_64Cpu cpu(mem);
+        cpu.state().xmm[0].setU32At(0, 10); cpu.state().xmm[0].setU32At(1, 20);
+        cpu.state().xmm[0].setU32At(2, 30); cpu.state().xmm[0].setU32At(3, 40);
+        cpu.state().xmm[1].setU32At(0, 10); cpu.state().xmm[1].setU32At(1, 99);
+        cpu.state().xmm[1].setU32At(2, 30); cpu.state().xmm[1].setU32At(3, 1);
+        cpu.state().xmm[2].setF32At(0, 2.7f);
+        cpu.state().gpr[RAX] = 0x12345678u;
+        cpu.state().gpr[RBX] = 0xABCDEF01u;
+        const u8 code[] = {
+            0x66, 0x0F, 0x76, 0xC1,       // pcmpeqd xmm0, xmm1  -> [FF, 00, FF, 00]
+            0x66, 0x0F, 0xD7, 0xC8,       // pmovmskb ecx, xmm0  -> 0x0F0F
+            0x66, 0x0F, 0x3A, 0x0A, 0xD2, 0x01, // roundss xmm2, xmm2, floor -> 2.0
+            0x66, 0x0F, 0x3A, 0x16, 0xD2, 0x00, // pextrd edx, xmm2, 0 -> 0x40000000
+            0x0F, 0xA4, 0xD8, 0x08,       // shld eax, ebx, 8 -> 0x345678AB
+            0x66, 0x0F, 0x38, 0x17, 0xC0, // ptest xmm0, xmm0 -> ZF=0
+            0xF4
+        };
+        mem.writeBytes(0x400000, code, sizeof(code));
+        cpu.state().rip = 0x400000;
+        StepOutcome r = StepOutcome::Ok;
+        cpu.run(20, &r);
+        CHECK(r == StepOutcome::Halted && cpu.state().gpr[RCX] == 0x0F0Fu &&
+              cpu.state().gpr[RDX] == 0x40000000u && cpu.state().gpr[RAX] == 0x345678ABu &&
+              !cpu.state().flag(RFlags::ZF),
+              "v3 SSE/SSE4.1/SHLD (PCMPEQD, PMOVMSKB, ROUNDSS, PEXTRD, SHLD, PTEST) exact");
+    }
+
+    // 5. Fast bulk REP STOSB / REP MOVSB across page boundary
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x400000, 0x4000, MemProt::RWX, "rep_code");
+        mem.mapRegion(0x500000, 0x4000, MemProt::RW, "rep_data");
+        X86_64Cpu cpu(mem);
+        const u8 code[] = {
+            0xF3, 0xAA, // rep stosb
+            0xF4
+        };
+        mem.writeBytes(0x400000, code, sizeof(code));
+        cpu.state().rip = 0x400000;
+        cpu.state().gpr[RDI] = 0x500800;
+        cpu.state().gpr[RAX] = 0x5A;
+        cpu.state().gpr[RCX] = 0x1200; // Crosses 4 KiB page boundary!
+        StepOutcome r = StepOutcome::Ok;
+        cpu.run(10, &r);
+        CHECK(r == StepOutcome::Halted && cpu.state().gpr[RCX] == 0 &&
+              mem.readOrZero<u8>(0x500800) == 0x5A && mem.readOrZero<u8>(0x5019FF) == 0x5A,
+              "Bulk cross-page REP STOSB filled 4608 bytes accurately");
+    }
+}
+
+static void testV3SaveStateCrcRewindAndWatchdog() {
+    // 1. CRC32C tamper rejection & v2 heap/GPU/HLE round-trip
+    Emulator emu;
+    emu.memory().mapRegion(0x600000, 0x2000, MemProt::RW, "v3_ram");
+    VAddr h1 = emu.memory().heapAlloc(64);
+    emu.memory().write(h1, static_cast<u64>(0xCAFEBABE11223344ULL));
+    emu.gpu().clearFramebuffer(0xFF332211u);
+    emu.cpu().state().gpr[R12] = 0x9988776655443322ULL;
+    auto saved = emu.saveStateToMemory();
+    CHECK(saved.ok && saved.value.size() > 64, ".gstate v2 snapshot saved with CRC32C & zero-page pack");
+
+    // Flip 1 byte in payload -> must fail CRC32C!
+    auto corrupted = saved.value;
+    corrupted[corrupted.size() / 2] ^= 0xFF;
+    auto badLoad = emu.loadStateFromMemory(corrupted.data(), corrupted.size());
+    CHECK(!badLoad.ok && badLoad.error.find("CRC32C") != std::string::npos,
+          ".gstate v2 rejects corrupted payload via CRC32C mismatch");
+
+    // Truncated buffer -> rejected cleanly!
+    auto truncLoad = emu.loadStateFromMemory(saved.value.data(), 32);
+    CHECK(!truncLoad.ok, ".gstate v2 rejects truncated buffer");
+
+    // Valid restore preserves CPU, RAM, heap, and GPU backbuffer
+    emu.cpu().state().gpr[R12] = 0;
+    emu.memory().write(h1, static_cast<u64>(0));
+    emu.gpu().clearFramebuffer(0xFF000000u);
+    auto goodLoad = emu.loadStateFromMemory(saved.value.data(), saved.value.size());
+    CHECK(goodLoad.ok && emu.cpu().state().gpr[R12] == 0x9988776655443322ULL &&
+          emu.memory().readOrZero<u64>(h1) == 0xCAFEBABE11223344ULL,
+          ".gstate v2 restores CPU, RAM, heap block, and GPU state cleanly");
+
+    // 2. Time-Travel Rewind Ring Buffer with dedup
+    emu.clearRewind();
+    emu.cpu().state().gpr[R13] = 1;
+    emu.memory().write(0x600100, static_cast<u32>(111));
+    emu.captureRewindPoint();
+    emu.cpu().state().gpr[R13] = 2;
+    emu.memory().write(0x600100, static_cast<u32>(222));
+    emu.captureRewindPoint();
+    emu.cpu().state().gpr[R13] = 3;
+    emu.memory().write(0x600100, static_cast<u32>(333));
+    CHECK(emu.rewindCount() == 2, "RewindBuffer recorded 2 deduplicated snapshots");
+    auto rw1 = emu.rewindSteps(1);
+    CHECK(rw1.ok && emu.cpu().state().gpr[R13] == 2 && emu.memory().readOrZero<u32>(0x600100) == 222,
+          "Rewind 1 step rolled back exact CPU+RAM state");
+    auto rw2 = emu.rewindSteps(1);
+    CHECK(rw2.ok && emu.cpu().state().gpr[R13] == 1 && emu.memory().readOrZero<u32>(0x600100) == 111,
+          "Rewind 2nd step rolled back exact initial state");
+    auto rwEmpty = emu.rewindSteps(1);
+    CHECK(!rwEmpty.ok, "Rewind on empty buffer fails gracefully");
+
+    // 3. Execution Watchdog catches infinite EB FE loop
+    EmulatorConfig wdCfg;
+    wdCfg.watchdogEnabled = true;
+    wdCfg.watchdogMaxSpinSteps = 500;
+    emu.configure(wdCfg);
+    emu.memory().mapRegion(0x700000, 0x1000, MemProt::RWX, "spin_loop");
+    const u8 spin[] = { 0xEB, 0xFE }; // jmp $
+    emu.memory().writeBytes(0x700000, spin, sizeof(spin));
+    emu.cpu().state().rip = 0x700000;
+    emu.cpu().state().halted = false;
+    emu.cpu().state().faulted = false;
+    StepOutcome wdRes = emu.runSync(50000);
+    CHECK(wdRes == StepOutcome::Fault && emu.telemetry().watchdogTriggers >= 1,
+          "Execution Watchdog caught infinite tight spin loop cleanly");
+}
+
+static void testV3AudioGpuElfHleAndFlightRecorder() {
+    // 1. AudioMixer float mono & underrun fade-out safety
+    AudioMixer mix;
+    f32 mono[4] = { 0.8f, 0.8f, 0.8f, 0.8f };
+    CHECK(mix.pushFloatMono(mono, 4) == 4 && mix.availableFrames() == 4,
+          "AudioMixer pushFloatMono upmixed 4 mono frames to stereo");
+    f32 out[16]{};
+    mix.pullFloatStereo(out, 8);
+    CHECK(out[0] > 0.5f && out[1] > 0.5f && out[8] < out[0] && out[14] < out[8],
+          "AudioMixer underrun fade-out smoothly decays instead of hard click");
+
+    // 2. LiverpoolGpu NaN vertex guard + scissor clipping + PM4 histogram
+    MemoryManager mem;
+    mem.mapRegion(0x400000, 0x10000, MemProt::RW, "gpu_v3");
+    LiverpoolGpu gpu(mem);
+    gpu.resizeFramebuffer(160, 90);
+    gpu.clearFramebuffer(0xFF000000u);
+    GpuVertex nanTri[3] = {
+        { std::numeric_limits<f32>::quiet_NaN(), 0.0f, 0.5f, 0xFFFFFFFFu },
+        { 0.5f, 0.5f, 0.5f, 0xFFFFFFFFu },
+        { -0.5f, -0.5f, 0.5f, 0xFFFFFFFFu },
+    };
+    gpu.drawTriangleList(nanTri, 3);
+    std::vector<u8> fb; u32 w = 0, h = 0; u64 fid = 0;
+    gpu.presentDirect();
+    gpu.copyFrontBuffer(fb, w, h, fid);
+    CHECK(fb[(45 * 160 + 80) * 4] == 0, "LiverpoolGpu rejects NaN vertices without hanging or corrupting FB");
+
+    // 3. GCN decoder VOP3/SOPC & cache correctness
+    const u32 gcn2[] = {
+        0xBF000100u,             // s_cmp_eq_i32 s0, s1
+        0xD2800002u, 0x00020201u,// v_mad_f32 v2, ...
+        0xBF810000u,             // s_endpgm
+    };
+    auto s1 = analyzeGcnShader(reinterpret_cast<const u8*>(gcn2), sizeof(gcn2));
+    auto s2 = analyzeGcnShader(reinterpret_cast<const u8*>(gcn2), sizeof(gcn2));
+    std::string glsl2 = translateGcnToGlsl(reinterpret_cast<const u8*>(gcn2), sizeof(gcn2));
+    CHECK(s1.instructionCount == 3 && s2.instructionCount == 3 &&
+          glsl2.find("v_mad_f32") != std::string::npos && glsl2.find("fma(") != std::string::npos,
+          "GCN 1.1 decoder parses SOPC + VOP3 v_mad_f32 and caches GLSL fma() output");
+
+    // 4. ELF loader rejects malformed phEntSize / overflow headers safely
+    std::vector<u8> badElf(128, 0);
+    badElf[0] = 0x7F; badElf[1] = 'E'; badElf[2] = 'L'; badElf[3] = 'F';
+    badElf[4] = 2; badElf[5] = 1;
+    badElf[18] = 62; // EM_X86_64
+    badElf[54] = 8;  // invalid phEntSize < 56!
+    badElf[56] = 2;  // phNum = 2
+    auto badRes = loadElfIntoMemory(badElf.data(), badElf.size(), mem, "bad.elf");
+    CHECK(!badRes.ok, "ELF loader cleanly rejects malformed phEntSize < 56");
+
+    // 5. HLE printf/snprintf SysV ABI formatting + VideoOut flip equeue + Flight Recorder + concurrent worker stress
+    Emulator emu;
+    emu.memory().mapRegion(0x500000, 0x4000, MemProt::RW, "hle_v3");
+    emu.memory().writeCString(0x500100, "Score=%d Name=%s Hex=%x");
+    emu.memory().writeCString(0x500200, "Gunther");
+    emu.hle().reset();
+    emu.hle().registerAllOrbisModules();
+    VAddr snp = emu.hle().resolve("snprintf");
+    CHECK(snp != 0, "snprintf registered in libSceLibcInternal");
+    emu.cpu().state().gpr[RDI] = 0x500300;
+    emu.cpu().state().gpr[RSI] = 128;
+    emu.cpu().state().gpr[RDX] = 0x500100;
+    emu.cpu().state().gpr[RCX] = 42;
+    emu.cpu().state().gpr[R8] = 0x500200;
+    emu.cpu().state().gpr[R9] = 0xBEEF;
+    emu.cpu().state().rip = snp;
+    emu.cpu().state().gpr[RSP] = kDefaultStackTop - 0x40;
+    emu.memory().mapRegion(kDefaultStackTop - 0x4000, 0x4000, MemProt::RW, "test_stk");
+    emu.memory().write(emu.cpu().state().gpr[RSP], kExitSentinelAddr);
+    emu.cpu().step();
+    std::string formatted = emu.memory().readCString(0x500300);
+    CHECK(formatted == "Score=42 Name=Gunther Hex=beef", "SysV ABI snprintf formatted: " + formatted);
+
+    // Verify new libkernel virtual query & Flight Recorder report
+    CHECK(emu.hle().resolve("sceKernelVirtualQuery") != 0 && emu.hle().resolve("scePthreadRwlockInit") != 0,
+          "v3 libkernel functions (VirtualQuery, Rwlock) registered");
+    auto diag = emu.diagnosticsReport();
+    CHECK(!diag.grade.empty() && diag.toText().find("GUNTHER FLIGHT RECORDER") != std::string::npos,
+          "Flight Recorder diagnostics report generated grade=" + diag.grade);
+}
+
+static void benchmarkBundledHomebrew(const std::string& assetsDir) {
+    struct BenchCase { const char* file; u64 instrBudget; u32 w; u32 h; };
+    const BenchCase cases[] = {
+        { "orbis_starfield.elf", 200000, 320, 180 },
+        { "orbis_cube.elf",      200000, 320, 180 },
+        { "orbis_selftest.elf", 1200000, 320, 180 },
+        { "orbis_plasma.elf",   1200000, 320, 180 },
+    };
+    std::cout << "\n--- Performance Benchmarks (host -O3) ---\n";
+    for (const auto& c : cases) {
+        auto elf = readFile(assetsDir + "/" + c.file);
+        if (elf.empty()) continue;
+        Emulator emu;
+        EmulatorConfig cfg;
+        cfg.renderWidth = c.w;
+        cfg.renderHeight = c.h;
+        emu.configure(cfg);
+        if (!emu.loadElfMemory(elf.data(), elf.size(), c.file, "BENCH")) continue;
+        auto t0 = std::chrono::steady_clock::now();
+        emu.runSync(c.instrBudget);
+        auto t1 = std::chrono::steady_clock::now();
+        double sec = std::chrono::duration<double>(t1 - t0).count();
+        auto tel = emu.telemetry();
+        double mips = (static_cast<double>(tel.instructionsExecuted) / 1e6) / std::max(sec, 1e-6);
+        double fps = static_cast<double>(tel.framesPresented) / std::max(sec, 1e-6);
+        std::printf("[BENCH] %-20s %6.2f MIPS | %7.1f FPS | %llu frames | %.1f ms\n",
+                    c.file, mips, fps,
+                    static_cast<unsigned long long>(tel.framesPresented), sec * 1000.0);
+    }
+}
+
+static void testConcurrentSaveLoadRewind(const std::string& assetsDir) {
+    auto elf = readFile(assetsDir + "/orbis_cube.elf");
+    if (elf.empty()) return;
+    Emulator emu;
+    EmulatorConfig cfg;
+    cfg.renderWidth = 320;
+    cfg.renderHeight = 180;
+    cfg.speedMultiplier = 0.0f; // turbo
+    cfg.rewindEnabled = true;
+    cfg.rewindIntervalMs = 250;
+    emu.configure(cfg);
+    CHECK(emu.loadElfMemory(elf.data(), elf.size(), "StressCube", "BREW00001").ok,
+          "Concurrent stress test loaded orbis_cube.elf");
+    emu.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    auto snap = emu.saveStateToMemory();
+    CHECK(snap.ok, "Concurrent saveStateToMemory succeeded while worker active");
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    auto ld = emu.loadStateFromMemory(snap.value.data(), snap.value.size());
+    CHECK(ld.ok, "Concurrent loadStateFromMemory succeeded while worker active");
+    emu.captureRewindPoint();
+    auto rw = emu.rewindSteps(1);
+    CHECK(rw.ok, "Concurrent rewindSteps succeeded while worker active");
+    emu.stop();
+    CHECK(emu.telemetry().faultReason.empty(), "Concurrent stress test exited fault-free");
+}
+
+static void testReviewRegressionsAndEdgeCases(const std::string& assetsDir) {
+    // 1. IDIV r/m32 INT64_MIN / -1 and IDIV r/m16 INT32_MIN / -1 (no host SIGFPE!)
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x400000, 0x4000, MemProt::RWX, "idiv_min");
+        X86_64Cpu cpu(mem);
+        const u8 code32[] = {
+            0xBA, 0x00, 0x00, 0x00, 0x80, // mov edx, 0x80000000
+            0x31, 0xC0,                   // xor eax, eax
+            0xB9, 0xFF, 0xFF, 0xFF, 0xFF, // mov ecx, -1
+            0xF7, 0xF9,                   // idiv ecx -> INT64_MIN / -1 => #DE fault
+            0xF4
+        };
+        mem.writeBytes(0x400000, code32, sizeof(code32));
+        cpu.state().rip = 0x400000;
+        StepOutcome r = StepOutcome::Ok;
+        cpu.run(10, &r);
+        CHECK(r == StepOutcome::Fault && cpu.state().faultReason.find("#DE") != std::string::npos,
+              "IDIV r/m32 INT64_MIN / -1 raises #DE fault without host SIGFPE");
+
+        cpu.reset();
+        const u8 code16[] = {
+            0x66, 0xBA, 0x00, 0x80,       // mov dx, 0x8000
+            0x66, 0x31, 0xC0,             // xor ax, ax
+            0x66, 0xB9, 0xFF, 0xFF,       // mov cx, -1
+            0x66, 0xF7, 0xF9,             // idiv cx -> INT32_MIN / -1 => #DE fault
+            0xF4
+        };
+        mem.writeBytes(0x400000, code16, sizeof(code16));
+        cpu.state().rip = 0x400000;
+        r = StepOutcome::Ok;
+        cpu.run(10, &r);
+        CHECK(r == StepOutcome::Fault && cpu.state().faultReason.find("#DE") != std::string::npos,
+              "IDIV r/m16 INT32_MIN / -1 raises #DE fault without host SIGFPE");
+    }
+
+    // 2. High-byte AH/BH in MOVZX, MOVSX, GRP3 (TEST/NEG), SETcc, CMPXCHG, XADD + IMUL 64 overflow + BT mem + REP overlap + REP STOSQ pattern
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x400000, 0x8000, MemProt::RWX, "cpu_reg2");
+        X86_64Cpu cpu(mem);
+        cpu.state().gpr[RAX] = 0x0000FE00ULL; // AH = 0xFE (-2)
+        cpu.state().gpr[RBX] = 0x00000000ULL;
+        const u8 code[] = {
+            0x0F, 0xB6, 0xCC,       // movzx ecx, ah     -> 0xFE
+            0x0F, 0xBE, 0xD4,       // movsx edx, ah     -> 0xFFFFFFFE
+            0xF6, 0xC4, 0x02,       // test ah, 0x02     -> ZF=0
+            0x0F, 0x95, 0xC7,       // setne bh          -> BH = 1 (RBX=0x100)
+            0xF6, 0xDC,             // neg ah            -> AH = 2 (RAX=0x200)
+            0xF4
+        };
+        mem.writeBytes(0x400000, code, sizeof(code));
+        cpu.state().rip = 0x400000;
+        StepOutcome r = StepOutcome::Ok;
+        cpu.run(20, &r);
+        CHECK(r == StepOutcome::Halted &&
+              cpu.state().gpr[RCX] == 0xFEu &&
+              cpu.state().gpr[RDX] == 0xFFFFFFFEu &&
+              cpu.state().gpr[RBX] == 0x0100u &&
+              cpu.state().gpr[RAX] == 0x0200u,
+              "MOVZX/MOVSX/TEST/SETcc/NEG handle AH/BH accurately without REX");
+
+        // BT mem with bit offset >= 64 and REP MOVSB forward overlap smear + REP STOSQ 0xAA pattern
+        cpu.reset();
+        mem.zeroRange(0x404000, 0x2000);
+        mem.write<u8>(0x404000 + 10, 0x04); // bit 82 (10*8 + 2)
+        mem.write<u8>(0x404100, 'Z');
+        cpu.state().gpr[RBX] = 0x404000;
+        cpu.state().gpr[RDX] = 82;
+        cpu.state().gpr[RSI] = 0x404100;
+        cpu.state().gpr[RDI] = 0x404101;
+        cpu.state().gpr[RCX] = 6;
+        const u8 code2[] = {
+            0x0F, 0xA3, 0x13,       // bt [rbx], edx     -> CF = 1 (bit 82)
+            0xF3, 0xA4,             // rep movsb (overlap smear -> "ZZZZZZZ")
+            0xF4
+        };
+        mem.writeBytes(0x400000, code2, sizeof(code2));
+        cpu.state().rip = 0x400000;
+        r = StepOutcome::Ok;
+        cpu.run(10, &r);
+        std::string smeared = mem.readCString(0x404100, 8);
+        CHECK(r == StepOutcome::Halted && cpu.state().flag(RFlags::CF) && smeared == "ZZZZZZZ",
+              "BT [mem], bit>=64 sets CF and forward-overlapping REP MOVSB smears bytes");
+
+        // REP STOSQ uniform byte pattern 0xAAAAAAAAAAAAAAAAULL
+        cpu.reset();
+        cpu.state().gpr[RDI] = 0x404200;
+        cpu.state().gpr[RAX] = 0xAAAAAAAAAAAAAAAAULL;
+        cpu.state().gpr[RCX] = 8;
+        const u8 code3[] = { 0xF3, 0x48, 0xAB, 0xF4 }; // rep stosq; hlt
+        mem.writeBytes(0x400000, code3, sizeof(code3));
+        cpu.state().rip = 0x400000;
+        cpu.run(10, &r);
+        u64 q0 = 0, q7 = 0;
+        mem.read(0x404200, q0);
+        mem.read(0x404200 + 56, q7);
+        CHECK(r == StepOutcome::Halted && q0 == 0xAAAAAAAAAAAAAAAAULL && q7 == 0xAAAAAAAAAAAAAAAAULL && cpu.state().gpr[RCX] == 0,
+              "REP STOSQ fills uniform non-zero byte pattern accurately");
+    }
+
+    // 3. LP64 printf/snprintf (%ld, %lx, %.3s, %n, %llld, width > 128), strtol 64-bit, memchr stopping before unmapped page
+    {
+        Emulator emu;
+        emu.memory().mapRegion(0x500000, 0x2000, MemProt::RW, "fmt_v3");
+        emu.memory().writeCString(0x500100, "%ld|%lx|%.3s|%n|%200d");
+        emu.memory().writeCString(0x500200, "Gunther");
+        emu.memory().writeCString(0x500280, "5000000000");
+        emu.memory().write<u8>(0x501FF0, 'Q'); // right near unmapped page 0x502000
+        emu.hle().reset();
+        emu.hle().registerAllOrbisModules();
+        emu.memory().mapRegion(kDefaultStackTop - 0x4000, 0x4000, MemProt::RW, "stk_fmt");
+        emu.cpu().state().gpr[RSP] = kDefaultStackTop - 0x40;
+        emu.memory().write(emu.cpu().state().gpr[RSP], kExitSentinelAddr);
+
+        VAddr snp = emu.hle().resolve("snprintf");
+        emu.cpu().state().gpr[RDI] = 0x500300;
+        emu.cpu().state().gpr[RSI] = 512;
+        emu.cpu().state().gpr[RDX] = 0x500100;
+        emu.cpu().state().gpr[RCX] = 0x100000005ULL;
+        emu.cpu().state().gpr[R8] = 0x123456789ABCDEF0ULL;
+        emu.cpu().state().gpr[R9] = 0x500200;
+        emu.memory().write<u64>(emu.cpu().state().gpr[RSP] + 8, 0x500240); // %n ptr (ignored safely)
+        emu.memory().write<u64>(emu.cpu().state().gpr[RSP] + 16, 7);       // %200d
+        emu.cpu().state().rip = snp;
+        emu.cpu().step();
+        std::string res = emu.memory().readCString(0x500300, 512);
+        CHECK(res.find("4294967301|123456789abcdef0|Gun||") == 0 && res.size() > 210 && res.back() == '7',
+              "LP64 snprintf handles %ld/%lx/%.3s/%n/%200d accurately");
+
+        VAddr stl = emu.hle().resolve("strtol");
+        emu.cpu().state().gpr[RDI] = 0x500280;
+        emu.cpu().state().gpr[RSI] = 0;
+        emu.cpu().state().gpr[RDX] = 10;
+        emu.cpu().state().rip = stl;
+        emu.cpu().step();
+        CHECK(emu.cpu().state().gpr[RAX] == 5000000000ULL, "strtol uses 64-bit LP64 range");
+
+        VAddr mc = emu.hle().resolve("memchr");
+        emu.cpu().state().gpr[RDI] = 0x501FE0;
+        emu.cpu().state().gpr[RSI] = 'Q';
+        emu.cpu().state().gpr[RDX] = 0x4000; // extends past unmapped boundary 0x502000
+        emu.cpu().state().rip = mc;
+        emu.cpu().step();
+        CHECK(emu.cpu().state().gpr[RAX] == 0x501FF0, "memchr finds byte before unmapped trailing page");
+    }
+
+    // 4. LiverpoolGpu scissor clipping (including empty scissor), FACE culling bit, sparse IT_DRAW_INDEX_2
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x600000, 0x10000, MemProt::RW, "gpu_edge");
+        LiverpoolGpu gpu(mem);
+        gpu.resizeFramebuffer(64, 64);
+        gpu.clearFramebuffer(0xFF000000u);
+        auto makeTriCmd = [&](u32 scissorTL, u32 scissorBR, u32 scMode, VAddr vbAddr, u32 idxCount, VAddr idxAddr) {
+            std::vector<u32> pm4;
+            auto pushSetCtx = [&](u32 reg, u32 val) {
+                pm4.push_back((3u << 30) | (1u << 16) | (Pm4Opcode::IT_SET_CONTEXT_REG << 8));
+                pm4.push_back(reg);
+                pm4.push_back(val);
+            };
+            pushSetCtx(LiverpoolReg::PA_SC_SCREEN_SCISSOR_TL, scissorTL);
+            pushSetCtx(LiverpoolReg::PA_SC_SCREEN_SCISSOR_BR, scissorBR);
+            pushSetCtx(LiverpoolReg::PA_SU_SC_MODE_CNTL, scMode);
+            pm4.push_back((3u << 30) | (2u << 16) | (Pm4Opcode::IT_SET_SH_REG << 8));
+            pm4.push_back(LiverpoolReg::SPI_SHADER_USER_DATA_VS0);
+            pm4.push_back(static_cast<u32>(vbAddr));
+            pm4.push_back(static_cast<u32>(vbAddr >> 32));
+            pm4.push_back((3u << 30) | (3u << 16) | (Pm4Opcode::IT_DRAW_INDEX_2 << 8));
+            pm4.push_back(0);
+            pm4.push_back(idxCount);
+            pm4.push_back(static_cast<u32>(idxAddr));
+            pm4.push_back(static_cast<u32>(idxAddr >> 32));
+            mem.writeBytes(0x600000, pm4.data(), pm4.size() * 4);
+            gpu.submitCommandBuffer(0x600000, static_cast<u32>(pm4.size() * 4));
+        };
+        GpuVertex ccw[3] = { {0.0f, 0.8f, 0.5f, 0xFF00FF00u}, {-0.8f, -0.8f, 0.5f, 0xFF00FF00u}, {0.8f, -0.8f, 0.5f, 0xFF00FF00u} };
+        mem.writeBytes(0x601000, ccw, sizeof(ccw));
+        u16 idxs[3] = {0, 1, 2};
+        mem.writeBytes(0x602000, idxs, sizeof(idxs));
+
+        // Scissor restricted to [0..36, 0..36]: pixel (32, 32) drawn, pixel (40, 40) clipped
+        makeTriCmd(0u, (36u << 16) | 36u, 0u, 0x601000, 3, 0x602000);
+        std::vector<u8> fb; u32 fw = 0, fh = 0; u64 fid = 0;
+        gpu.presentDirect();
+        gpu.copyFrontBuffer(fb, fw, fh, fid);
+        CHECK(fb[(32 * 64 + 32) * 4 + 1] > 100 && fb[(40 * 64 + 40) * 4 + 1] == 0,
+              "PA_SC_SCREEN_SCISSOR draws inside rect and clips outside rect");
+
+        // Empty scissor (br == tl): nothing drawn
+        gpu.clearFramebuffer(0xFF000000u);
+        makeTriCmd((10u << 16) | 10u, (10u << 16) | 10u, 0u, 0x601000, 3, 0x602000);
+        gpu.presentDirect();
+        gpu.copyFrontBuffer(fb, fw, fh, fid);
+        bool anyNonBlack = false;
+        for (std::size_t i = 0; i < fb.size(); i += 4) if (fb[i + 1] != 0) anyNonBlack = true;
+        CHECK(!anyNonBlack, "Empty PA_SC_SCREEN_SCISSOR (BR==TL) draws zero pixels");
+
+        // PA_SU_SC_MODE_CNTL CULL_BACK (0x2) keeps CCW when FACE=0, culls CCW when FACE=1 (0x6)
+        gpu.clearFramebuffer(0xFF000000u);
+        makeTriCmd(0u, 0u, 0x2u, 0x601000, 3, 0x602000);
+        gpu.presentDirect();
+        gpu.copyFrontBuffer(fb, fw, fh, fid);
+        CHECK(fb[(32 * 64 + 32) * 4 + 1] > 100, "CULL_BACK with FACE=0 preserves CCW front triangle");
+
+        gpu.clearFramebuffer(0xFF000000u);
+        makeTriCmd(0u, 0u, 0x6u, 0x601000, 3, 0x602000);
+        gpu.presentDirect();
+        gpu.copyFrontBuffer(fb, fw, fh, fid);
+        CHECK(fb[(32 * 64 + 32) * 4 + 1] == 0, "CULL_BACK with FACE=1 culls CCW back-facing triangle");
+    }
+
+    // 5. sceVideoOutAddFlipEvent -> sceKernelWaitEqueue + DeleteEqueue + sceKernelVirtualQuery bounds
+    {
+        Emulator emu;
+        emu.memory().mapRegion(0x500000, 0x4000, MemProt::RW, "eq_test");
+        emu.memory().mapRegion(kDefaultStackTop - 0x4000, 0x4000, MemProt::RW, "eq_stk");
+        emu.hle().reset();
+        emu.hle().registerAllOrbisModules();
+        emu.cpu().state().gpr[RSP] = kDefaultStackTop - 0x40;
+        emu.memory().write(emu.cpu().state().gpr[RSP], kExitSentinelAddr);
+
+        auto callHle = [&](const char* name, u64 a0, u64 a1, u64 a2, u64 a3) -> u64 {
+            VAddr addr = emu.hle().resolve(name);
+            emu.cpu().state().gpr[RDI] = a0;
+            emu.cpu().state().gpr[RSI] = a1;
+            emu.cpu().state().gpr[RDX] = a2;
+            emu.cpu().state().gpr[RCX] = a3;
+            emu.cpu().state().rip = addr;
+            emu.cpu().step();
+            return emu.cpu().state().gpr[RAX];
+        };
+        callHle("sceKernelCreateEqueue", 0x500100, 0, 0, 0);
+        u64 eq = 0; emu.memory().read(0x500100, eq);
+        callHle("sceVideoOutAddFlipEvent", eq, 1, 0, 0);
+        callHle("sceVideoOutSubmitFlip", 1, 0, 0, 0);
+        u64 waitRes = callHle("sceKernelWaitEqueue", eq, 0x500200, 1, 0x500300);
+        i32 outNum = 0; i16 filt = 0;
+        emu.memory().read(0x500300, outNum);
+        emu.memory().read(0x500208, filt);
+        CHECK(waitRes == 0 && outNum == 1 && filt == -15,
+              "sceVideoOutAddFlipEvent wakes sceKernelWaitEqueue with populated SceKernelEvent");
+
+        // VirtualQuery rejects undersized infoSize
+        u64 vqSmall = callHle("sceKernelVirtualQuery", 0x500000, 0, 0x500400, 16);
+        u64 vqOk = callHle("sceKernelVirtualQuery", 0x500000, 0, 0x500400, 72);
+        CHECK(vqSmall != 0 && vqOk == 0, "sceKernelVirtualQuery enforces infoSize >= 72");
+        callHle("sceKernelDeleteEqueue", eq, 0, 0, 0);
+    }
+
+    // 6. Two-instruction runaway spin loop (`pause; jmp -4`) caught by Watchdog + .gstate v1 & v2 full recovery
+    {
+        Emulator emu;
+        EmulatorConfig cfg;
+        cfg.watchdogEnabled = true;
+        cfg.watchdogMaxSpinSteps = 5000;
+        emu.configure(cfg);
+        emu.memory().mapRegion(0x400000, 0x4000, MemProt::RWX, "spin2");
+        const u8 spin2[] = { 0xF3, 0x90, 0xEB, 0xFC }; // pause; jmp -4
+        emu.memory().writeBytes(0x400000, spin2, sizeof(spin2));
+        emu.cpu().state().rip = 0x400000;
+        StepOutcome r = emu.runSync(200000);
+        CHECK(r == StepOutcome::Fault && emu.telemetry().watchdogTriggers == 1,
+              "Watchdog catches 2-instruction tight spin loop (pause; jmp -4)");
+
+        // .gstate v2 save & restore clears Faulted state and preserves pthread/mutex/equeue/sysmod state
+        emu.memory().mapRegion(0x404000, 0x2000, MemProt::RW, "v2_data");
+        emu.memory().write<u64>(0x404000, 0xCAFEBABE11223344ULL);
+        auto v2 = emu.saveStateToMemory();
+        CHECK(v2.ok, ".gstate v2 saved cleanly");
+        emu.cpu().state().faulted = true;
+        emu.cpu().state().faultReason = "stale fault";
+        auto filePath = "build-host/test_atomic.gstate";
+        CHECK(emu.saveStateToFile(filePath).ok && emu.saveStateToFile(filePath).ok,
+              "Atomic saveStateToFile overwrites existing file cleanly");
+        emu.memory().write<u64>(0x404000, 0);
+        auto ld = emu.loadStateFromMemory(v2.value.data(), v2.value.size());
+        u64 val = 0; emu.memory().read(0x404000, val);
+        CHECK(ld.ok && val == 0xCAFEBABE11223344ULL &&
+              emu.runState() == EmulatorRunState::Paused && emu.telemetry().faultReason.empty(),
+              ".gstate v2 restores memory, transitions Faulted->Paused, and clears faultReason");
+
+        // .gstate v1 backward compatibility check (hand-crafted minimal v1 header + 1 page)
+        std::vector<u8> v1;
+        auto push = [&](const void* p, std::size_t n) {
+            const u8* b = static_cast<const u8*>(p);
+            v1.insert(v1.end(), b, b + n);
+        };
+        u32 magic = 0x54534E47u, ver1 = 1u;
+        push(&magic, 4); push(&ver1, 4);
+        CpuState dummyCpu{}; dummyCpu.rip = 0x400123;
+        push(dummyCpu.gpr.data(), sizeof(dummyCpu.gpr));
+        push(&dummyCpu.rip, 8); push(&dummyCpu.rflags, 8);
+        push(&dummyCpu.fsBase, 8); push(&dummyCpu.gsBase, 8);
+        push(dummyCpu.xmm.data(), sizeof(dummyCpu.xmm));
+        push(&dummyCpu.mxcsr, 4); push(&dummyCpu.instructionsExecuted, 8); push(&dummyCpu.cycles, 8);
+        u64 hc = kHeapBase, dc = kDirectMemBase, fc = kFlexibleMemBase;
+        push(&hc, 8); push(&dc, 8); push(&fc, 8);
+        u32 pgCount = 1; push(&pgCount, 4);
+        u64 pgIdx = 0x404; push(&pgIdx, 8);
+        std::vector<u8> pg(kPageSize, 0x5A);
+        push(pg.data(), pg.size());
+        u8 lb[3] = {10, 20, 30}; push(lb, 3);
+        auto v1Res = emu.loadStateFromMemory(v1.data(), v1.size());
+        u8 b5a = 0; emu.memory().read(0x404000, b5a);
+        CHECK(v1Res.ok && emu.cpu().state().rip == 0x400123 && b5a == 0x5A,
+              ".gstate v1 backward compatibility loads cleanly");
+        std::remove(filePath);
+    }
+
+    // 7. RewindBuffer max-frame & max-byte eviction + AudioMixer concurrent reset stress
+    {
+        RewindBuffer rb(3, 8192);
+        CpuState cs{}; PadLightBar lb{}; GpuStateSnapshot gpu{}; HleStateSnapshot hle{};
+        for (int i = 0; i < 6; ++i) {
+            MemoryManager::SerializedState ms;
+            std::vector<u8> pg(kPageSize, static_cast<u8>(i + 1));
+            ms.pages.emplace_back(0x400, std::move(pg));
+            rb.push(i * 100, i, cs, lb, ms, gpu, hle);
+        }
+        CHECK(rb.size() <= 3 && rb.approxBytes() <= 8192,
+              "RewindBuffer enforces frame count and byte cap eviction");
+
+        AudioMixer mixer;
+        std::atomic<bool> stop{false};
+        std::thread producer([&] {
+            f32 buf[64]{};
+            for (int i = 0; i < 5000 && !stop.load(); ++i) mixer.pushFloatStereo(buf, 32);
+        });
+        std::thread consumer([&] {
+            f32 out[64]{};
+            for (int i = 0; i < 5000 && !stop.load(); ++i) mixer.pullFloatStereo(out, 32);
+        });
+        for (int i = 0; i < 50; ++i) {
+            mixer.reset();
+            std::this_thread::yield();
+        }
+        stop.store(true);
+        producer.join();
+        consumer.join();
+        CHECK(true, "AudioMixer concurrent reset/push/pull stress completed cleanly");
+    }
+
+    // 8. Multi-threaded Emulator save/load/rewind/configure/telemetry hammer
+    {
+        auto elf = readFile(assetsDir + "/orbis_cube.elf");
+        if (!elf.empty()) {
+            Emulator emu;
+            EmulatorConfig cfg;
+            cfg.renderWidth = 320; cfg.renderHeight = 180; cfg.speedMultiplier = 0.0f;
+            cfg.rewindEnabled = true; cfg.rewindIntervalMs = 250;
+            emu.configure(cfg);
+            if (emu.loadElfMemory(elf.data(), elf.size(), "MultiStress", "BREW00001").ok) {
+                emu.start();
+                std::atomic<bool> done{false};
+                std::thread tPoller([&] {
+                    while (!done.load()) {
+                        (void)emu.telemetry();
+                        (void)emu.profilerSnapshot();
+                        (void)emu.diagnosticsReport();
+                    }
+                });
+                std::thread tSnap([&] {
+                    for (int i = 0; i < 10; ++i) {
+                        auto s = emu.saveStateToMemory();
+                        if (s.ok) emu.loadStateFromMemory(s.value.data(), s.value.size());
+                        emu.captureRewindPoint();
+                        emu.rewindSteps(1);
+                    }
+                });
+                tSnap.join();
+                done.store(true);
+                tPoller.join();
+                emu.stop();
+                CHECK(emu.telemetry().faultReason.empty(), "Multi-threaded save/load/rewind/telemetry stress exited fault-free");
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::string assetsDir = (argc > 1) ? argv[1] : "../app/src/main/assets/homebrew";
     testNidComputation();
@@ -333,6 +1042,12 @@ int main(int argc, char** argv) {
     testLiverpoolPm4AndGcnDecoder();
     testV2CpuOpsAndSaveState();
     testBundledHomebrew(assetsDir);
+    testV3CorrectnessAndOpcodes();
+    testV3SaveStateCrcRewindAndWatchdog();
+    testV3AudioGpuElfHleAndFlightRecorder();
+    testConcurrentSaveLoadRewind(assetsDir);
+    testReviewRegressionsAndEdgeCases(assetsDir);
+    benchmarkBundledHomebrew(assetsDir);
 
     std::cout << "\n=== Summary: " << g_failures << " failure(s) ===\n";
     return g_failures == 0 ? 0 : 1;

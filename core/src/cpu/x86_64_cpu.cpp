@@ -4,9 +4,11 @@
 #include "gunther/memory/memory_manager.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace gunther {
 
@@ -60,12 +62,33 @@ inline u64 readImm(const u8* code, std::size_t avail, std::size_t& pos, int size
     return v;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define GUNTHER_ALWAYS_INLINE __attribute__((always_inline)) inline
+#define GUNTHER_NOINLINE __attribute__((noinline))
+#define GUNTHER_COLD __attribute__((cold, noinline))
+#else
+#define GUNTHER_ALWAYS_INLINE inline
+#define GUNTHER_NOINLINE
+#define GUNTHER_COLD
+#endif
+
+GUNTHER_NOINLINE u64 readMemSlow(const MemoryManager& mem, u64 ea, int size, bool& ok) {
+    u64 val = 0;
+    ok = mem.fastReadBytes(ea, &val, static_cast<std::size_t>(size));
+    return val & sizeMask(size);
+}
+
+GUNTHER_NOINLINE bool writeMemSlow(MemoryManager& mem, u64 ea, int size, u64 val) {
+    return mem.fastWriteBytes(ea, &val, static_cast<std::size_t>(size));
+}
+
 } // namespace
 
 X86_64Cpu::X86_64Cpu(MemoryManager& mem) : mem_(mem) {}
 
 void X86_64Cpu::reset() {
     state_.reset();
+    mix_ = CpuMixStats{};
 }
 
 void X86_64Cpu::setHleDispatcher(HleDispatchFn fn) {
@@ -78,36 +101,43 @@ void X86_64Cpu::setSyscallDispatcher(SyscallDispatchFn fn) {
 
 void X86_64Cpu::addBreakpoint(VAddr addr) {
     breakpoints_.insert(addr);
+    hasBreakpoints_ = true;
 }
 
 void X86_64Cpu::removeBreakpoint(VAddr addr) {
     breakpoints_.erase(addr);
+    hasBreakpoints_ = !breakpoints_.empty();
 }
 
 void X86_64Cpu::clearBreakpoints() {
     breakpoints_.clear();
+    hasBreakpoints_ = false;
 }
 
 bool X86_64Cpu::hasBreakpoint(VAddr addr) const {
-    return breakpoints_.find(addr) != breakpoints_.end();
+    return hasBreakpoints_ && breakpoints_.find(addr) != breakpoints_.end();
 }
 
 void X86_64Cpu::fault(const std::string& msg) {
     state_.faulted = true;
     state_.faultReason = msg;
+    mix_.guardedFaults++;
     LOG_ERROR("cpu", "CPU fault at RIP=%s: %s", toHex(state_.rip).c_str(), msg.c_str());
 }
 
-u64 X86_64Cpu::readReg(int reg, int size) const {
+GUNTHER_COLD void X86_64Cpu::fault(const char* msg) {
+    fault(std::string(msg ? msg : "CPU fault"));
+}
+
+GUNTHER_ALWAYS_INLINE u64 X86_64Cpu::readReg(int reg, int size, bool highByte) const {
     int idx = reg & 15;
-    if (size == 1 && idx >= 4 && idx <= 7) {
-        // Without REX handled at call site by passing idx+16? We keep helper clean:
-        // Caller uses readRegHigh8 if needed.
+    if (size == 1 && highByte && idx >= 4 && idx <= 7) {
+        return (state_.gpr[idx - 4] >> 8) & 0xFFULL;
     }
     return state_.gpr[idx] & sizeMask(size);
 }
 
-void X86_64Cpu::writeReg(int reg, int size, u64 val) {
+GUNTHER_ALWAYS_INLINE void X86_64Cpu::writeReg(int reg, int size, u64 val, bool highByte) {
     int idx = reg & 15;
     if (size == 8) {
         state_.gpr[idx] = val;
@@ -117,40 +147,43 @@ void X86_64Cpu::writeReg(int reg, int size, u64 val) {
     } else if (size == 2) {
         state_.gpr[idx] = (state_.gpr[idx] & ~0xFFFFULL) | (val & 0xFFFFULL);
     } else if (size == 1) {
-        state_.gpr[idx] = (state_.gpr[idx] & ~0xFFULL) | (val & 0xFFULL);
+        if (highByte && idx >= 4 && idx <= 7) {
+            int base = idx - 4;
+            state_.gpr[base] = (state_.gpr[base] & ~0xFF00ULL) | ((val & 0xFFULL) << 8);
+        } else {
+            state_.gpr[idx] = (state_.gpr[idx] & ~0xFFULL) | (val & 0xFFULL);
+        }
     }
 }
 
-u64 X86_64Cpu::readRm(int mod, int rm, u64 ea, int size, bool& ok) const {
+GUNTHER_ALWAYS_INLINE u64 X86_64Cpu::readRm(int mod, int rm, u64 ea, int size, bool& ok, bool highByte) const {
     if (mod == 3) {
         ok = true;
-        return readReg(rm, size);
+        return readReg(rm, size, highByte);
     }
-    u64 val = 0;
-    ok = mem_.readBytes(ea, &val, static_cast<std::size_t>(size));
-    return val & sizeMask(size);
+    return readMemSlow(mem_, ea, size, ok);
 }
 
-bool X86_64Cpu::writeRm(int mod, int rm, u64 ea, int size, u64 val) {
+GUNTHER_ALWAYS_INLINE bool X86_64Cpu::writeRm(int mod, int rm, u64 ea, int size, u64 val, bool highByte) {
     if (mod == 3) {
-        writeReg(rm, size, val);
+        writeReg(rm, size, val, highByte);
         return true;
     }
-    return mem_.writeBytes(ea, &val, static_cast<std::size_t>(size));
+    return writeMemSlow(mem_, ea, size, val);
 }
 
-bool X86_64Cpu::push64(u64 val) {
+inline bool X86_64Cpu::push64(u64 val) {
     state_.gpr[RSP] -= 8;
-    return mem_.write(state_.gpr[RSP], val);
+    return mem_.fastWriteBytes(state_.gpr[RSP], &val, 8);
 }
 
-bool X86_64Cpu::pop64(u64& out) {
-    if (!mem_.read(state_.gpr[RSP], out)) return false;
+inline bool X86_64Cpu::pop64(u64& out) {
+    if (!mem_.fastReadBytes(state_.gpr[RSP], &out, 8)) return false;
     state_.gpr[RSP] += 8;
     return true;
 }
 
-bool X86_64Cpu::evalCondition(u8 cc) const {
+GUNTHER_ALWAYS_INLINE bool X86_64Cpu::evalCondition(u8 cc) const {
     bool cf = state_.flag(RFlags::CF);
     bool pf = state_.flag(RFlags::PF);
     bool zf = state_.flag(RFlags::ZF);
@@ -355,6 +388,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
 
     // SYSCALL (0F 05)
     if (op2 == 0x05) {
+        mix_.syscalls++;
         state_.rip = ripStart + pos;
         if (syscallDispatcher_) {
             if (!syscallDispatcher_(state_.gpr[RAX], state_)) {
@@ -373,11 +407,33 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         return StepOutcome::Fault;
     }
 
-    // Multi-byte NOP (0F 1F /r)
-    if (op2 == 0x1F) {
+    // PREFETCH* (0F 18) & Multi-byte NOP (0F 1F /r)
+    if (op2 == 0x1F || op2 == 0x18) {
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
-            fault("Bad NOP ModRM"); return StepOutcome::Fault;
+            fault("Bad NOP/PREFETCH ModRM"); return StepOutcome::Fault;
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // Group 15 (0F AE): LFENCE, MFENCE, SFENCE, LDMXCSR, STMXCSR, CLFLUSH
+    if (op2 == 0xAE) {
+        if (pos >= avail) { fault("Truncated 0F AE"); return StepOutcome::Fault; }
+        u8 nextB = code[pos];
+        if (nextB >= 0xE8 && nextB <= 0xFF) {
+            ++pos; // LFENCE/MFENCE/SFENCE are serializing NOPs in our interpreter
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
+            fault("Bad 0F AE ModRM"); return StepOutcome::Fault;
+        }
+        if (m.reg == 2 && m.mod != 3) {
+            if (!mem_.fastReadBytes(m.ea, &state_.mxcsr, 4)) { fault("LDMXCSR read fault"); return StepOutcome::Fault; }
+        } else if (m.reg == 3 && m.mod != 3) {
+            if (!mem_.fastWriteBytes(m.ea, &state_.mxcsr, 4)) { fault("STMXCSR write fault"); return StepOutcome::Fault; }
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -414,6 +470,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
 
     // Jcc rel32 (0F 80..8F)
     if (op2 >= 0x80 && op2 <= 0x8F) {
+        mix_.branchOps++;
         bool ok = false;
         i32 disp = static_cast<i32>(readImm(code, avail, pos, 4, ok));
         if (!ok) { fault("Truncated Jcc rel32"); return StepOutcome::Fault; }
@@ -428,7 +485,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
             fault("Bad SETcc ModRM"); return StepOutcome::Fault;
         }
-        if (!writeRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, 1, evalCondition(op2 & 0xF) ? 1 : 0)) {
+        if (!writeRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, 1, evalCondition(op2 & 0xF) ? 1 : 0, !rex)) {
             fault("SETcc write fault"); return StepOutcome::Fault;
         }
         state_.rip = ripStart + pos;
@@ -461,11 +518,23 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         u64 src = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, opSize, ok);
         if (!ok) { fault("IMUL read fault"); return StepOutcome::Fault; }
         int dstReg = m.reg | (rexR ? 8 : 0);
-        i64 a = signExtend(readReg(dstReg, opSize), opSize);
-        i64 b = signExtend(src, opSize);
-        i64 res = a * b;
-        writeReg(dstReg, opSize, static_cast<u64>(res));
-        bool overflow = (signExtend(static_cast<u64>(res), opSize) != res);
+        u64 a = readReg(dstReg, opSize);
+        u64 truncated = 0;
+        bool overflow = false;
+        if (opSize == 8) {
+            i64 prod = 0;
+            overflow = __builtin_mul_overflow(static_cast<i64>(a), static_cast<i64>(src), &prod);
+            truncated = static_cast<u64>(prod);
+        } else if (opSize == 4) {
+            i64 prod = static_cast<i64>(static_cast<i32>(a)) * static_cast<i64>(static_cast<i32>(src));
+            truncated = static_cast<u32>(prod);
+            overflow = (static_cast<i64>(static_cast<i32>(truncated)) != prod);
+        } else {
+            i32 prod = static_cast<i32>(static_cast<i16>(a)) * static_cast<i32>(static_cast<i16>(src));
+            truncated = static_cast<u16>(prod);
+            overflow = (static_cast<i32>(static_cast<i16>(truncated)) != prod);
+        }
+        writeReg(dstReg, opSize, truncated);
         state_.setFlag(RFlags::CF, overflow);
         state_.setFlag(RFlags::OF, overflow);
         state_.rip = ripStart + pos;
@@ -479,8 +548,9 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
             fault("Bad MOVZX ModRM"); return StepOutcome::Fault;
         }
         int srcSz = (op2 == 0xB6) ? 1 : 2;
+        bool hiByte = (!rex && srcSz == 1);
         bool ok = false;
-        u64 src = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, srcSz, ok);
+        u64 src = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, srcSz, ok, hiByte);
         if (!ok) { fault("MOVZX read fault"); return StepOutcome::Fault; }
         writeReg(m.reg | (rexR ? 8 : 0), opSize, src);
         state_.rip = ripStart + pos;
@@ -494,8 +564,9 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
             fault("Bad MOVSX ModRM"); return StepOutcome::Fault;
         }
         int srcSz = (op2 == 0xBE) ? 1 : 2;
+        bool hiByte = (!rex && srcSz == 1);
         bool ok = false;
-        u64 src = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, srcSz, ok);
+        u64 src = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, srcSz, ok, hiByte);
         if (!ok) { fault("MOVSX read fault"); return StepOutcome::Fault; }
         writeReg(m.reg | (rexR ? 8 : 0), opSize, static_cast<u64>(signExtend(src, srcSz)));
         state_.rip = ripStart + pos;
@@ -531,42 +602,125 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         if (!ok) { fault("Bitscan read fault"); return StepOutcome::Fault; }
         int dstReg = m.reg | (rexR ? 8 : 0);
         if (op2 == 0xB8) {
-            u64 cnt = 0;
-            u64 tmp = src;
-            while (tmp) { cnt += (tmp & 1); tmp >>= 1; }
+            u64 cnt = static_cast<u64>(std::popcount(src & sizeMask(opSize)));
             writeReg(dstReg, opSize, cnt);
-            state_.setFlag(RFlags::ZF, src == 0);
+            state_.setFlag(RFlags::ZF, (src & sizeMask(opSize)) == 0);
+            state_.setFlag(RFlags::CF, false);
+            state_.setFlag(RFlags::OF, false);
+            state_.setFlag(RFlags::SF, false);
+            state_.setFlag(RFlags::AF, false);
+            state_.setFlag(RFlags::PF, false);
         } else if (repF3 && (op2 == 0xBC || op2 == 0xBD)) {
-            // TZCNT (F3 0F BC) / LZCNT (F3 0F BD)
             u64 bits = static_cast<u64>(opSize * 8);
-            if (src == 0) {
+            u64 masked = src & sizeMask(opSize);
+            if (masked == 0) {
                 writeReg(dstReg, opSize, bits);
                 state_.setFlag(RFlags::CF, true);
                 state_.setFlag(RFlags::ZF, false);
             } else {
                 u64 idx = 0;
                 if (op2 == 0xBC) {
-                    while (((src >> idx) & 1) == 0) ++idx;
+                    idx = static_cast<u64>(std::countr_zero(masked));
                 } else {
-                    u64 msb = bits - 1;
-                    while (((src >> (msb - idx)) & 1) == 0) ++idx;
+                    idx = static_cast<u64>(std::countl_zero(masked) - (64 - static_cast<int>(bits)));
                 }
                 writeReg(dstReg, opSize, idx);
                 state_.setFlag(RFlags::CF, false);
                 state_.setFlag(RFlags::ZF, idx == 0);
             }
-        } else if (src == 0) {
+        } else if ((src & sizeMask(opSize)) == 0) {
             state_.setFlag(RFlags::ZF, true);
         } else {
+            u64 masked = src & sizeMask(opSize);
             state_.setFlag(RFlags::ZF, false);
-            u64 idx = 0;
-            if (op2 == 0xBC) {
-                while (((src >> idx) & 1) == 0) ++idx;
-            } else {
-                idx = static_cast<u64>(opSize * 8 - 1);
-                while (((src >> idx) & 1) == 0) --idx;
-            }
+            u64 idx = (op2 == 0xBC)
+                          ? static_cast<u64>(std::countr_zero(masked))
+                          : static_cast<u64>(63 - std::countl_zero(masked));
             writeReg(dstReg, opSize, idx);
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // BT/BTS/BTR/BTC r/m, r (0F A3 / AB / B3 / BB)
+    if (op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB) {
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
+            fault("Bad BT reg ModRM"); return StepOutcome::Fault;
+        }
+        int rmIdx = m.rm | (rexB ? 8 : 0);
+        int rIdx = m.reg | (rexR ? 8 : 0);
+        if (m.mod == 3) {
+            u64 bit = readReg(rIdx, opSize) & static_cast<u64>(opSize * 8 - 1);
+            bool ok = false;
+            u64 v = readRm(m.mod, rmIdx, m.ea, opSize, ok);
+            if (!ok) { fault("BT reg read fault"); return StepOutcome::Fault; }
+            u64 mask = 1ULL << bit;
+            state_.setFlag(RFlags::CF, (v & mask) != 0);
+            if (op2 == 0xAB) writeReg(rmIdx, opSize, v | mask);
+            else if (op2 == 0xB3) writeReg(rmIdx, opSize, v & ~mask);
+            else if (op2 == 0xBB) writeReg(rmIdx, opSize, v ^ mask);
+        } else {
+            // Architectural x86-64 memory operand uses a signed bit offset across memory (UB-safe for INT64_MIN)
+            i64 bitOffset = signExtend(readReg(rIdx, opSize), opSize);
+            i64 byteOffset = 0;
+            u8 bitInByte = 0;
+            if (bitOffset >= 0) {
+                byteOffset = bitOffset >> 3;
+                bitInByte = static_cast<u8>(bitOffset & 7);
+            } else {
+                u64 mag = static_cast<u64>(-(bitOffset + 1));
+                byteOffset = -static_cast<i64>((mag >> 3) + 1);
+                bitInByte = static_cast<u8>(7u - (mag & 7u));
+            }
+            VAddr bitAddr = static_cast<VAddr>(static_cast<i64>(m.ea) + byteOffset);
+            u8 bv = 0;
+            if (!mem_.fastReadBytes(bitAddr, &bv, 1)) { fault("BT mem read fault"); return StepOutcome::Fault; }
+            u8 mask = static_cast<u8>(1u << bitInByte);
+            state_.setFlag(RFlags::CF, (bv & mask) != 0);
+            if (op2 == 0xAB) bv |= mask;
+            else if (op2 == 0xB3) bv &= static_cast<u8>(~mask);
+            else if (op2 == 0xBB) bv ^= mask;
+            if (op2 != 0xA3 && !mem_.fastWriteBytes(bitAddr, &bv, 1)) {
+                fault("BT mem write fault"); return StepOutcome::Fault;
+            }
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // SHLD (0F A4 imm8 / A5 cl) & SHRD (0F AC imm8 / AD cl)
+    if (op2 == 0xA4 || op2 == 0xA5 || op2 == 0xAC || op2 == 0xAD) {
+        bool hasImm = (op2 == 0xA4 || op2 == 0xAC);
+        bool isLeft = (op2 == 0xA4 || op2 == 0xA5);
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, hasImm ? 1 : 0)) {
+            fault("Bad SHLD/SHRD ModRM"); return StepOutcome::Fault;
+        }
+        bool ok = false;
+        u64 cnt = hasImm ? readImm(code, avail, pos, 1, ok) : (state_.gpr[RCX] & 0xFFu);
+        if (hasImm && !ok) { fault("Truncated SHLD/SHRD imm8"); return StepOutcome::Fault; }
+        int bits = opSize * 8;
+        cnt &= (opSize == 8 ? 63u : 31u);
+        int rmIdx = m.rm | (rexB ? 8 : 0);
+        int rIdx = m.reg | (rexR ? 8 : 0);
+        u64 dst = readRm(m.mod, rmIdx, m.ea, opSize, ok);
+        if (!ok) { fault("SHLD/SHRD read fault"); return StepOutcome::Fault; }
+        u64 src = readReg(rIdx, opSize);
+        if (cnt > 0 && static_cast<int>(cnt) < bits) {
+            u64 mask = sizeMask(opSize);
+            u64 res = 0;
+            if (isLeft) {
+                state_.setFlag(RFlags::CF, ((dst >> (bits - cnt)) & 1) != 0);
+                res = ((dst << cnt) | (src >> (bits - cnt))) & mask;
+            } else {
+                state_.setFlag(RFlags::CF, ((dst >> (cnt - 1)) & 1) != 0);
+                res = ((dst >> cnt) | (src << (bits - cnt))) & mask;
+            }
+            bool cfSaved = state_.flag(RFlags::CF);
+            updateFlagsLogic(res, opSize);
+            state_.setFlag(RFlags::CF, cfSaved);
+            if (!writeRm(m.mod, rmIdx, m.ea, opSize, res)) { fault("SHLD/SHRD write fault"); return StepOutcome::Fault; }
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -575,6 +729,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
     // CMPXCHG r/m, r (0F B0 / B1)
     if (op2 == 0xB0 || op2 == 0xB1) {
         int sz = (op2 == 0xB1) ? opSize : 1;
+        bool hiByte = (!rex && sz == 1);
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
             fault("Bad CMPXCHG ModRM"); return StepOutcome::Fault;
@@ -582,14 +737,14 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         int rmIdx = m.rm | (rexB ? 8 : 0);
         int rIdx = m.reg | (rexR ? 8 : 0);
         bool ok = false;
-        u64 dst = readRm(m.mod, rmIdx, m.ea, sz, ok);
+        u64 dst = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
         if (!ok) { fault("CMPXCHG read fault"); return StepOutcome::Fault; }
         u64 acc = readReg(RAX, sz);
         u64 diff = (acc - dst) & sizeMask(sz);
         updateFlagsSub(acc, dst, 0, diff, sz);
         if (acc == dst) {
             state_.setFlag(RFlags::ZF, true);
-            if (!writeRm(m.mod, rmIdx, m.ea, sz, readReg(rIdx, sz))) { fault("CMPXCHG write fault"); return StepOutcome::Fault; }
+            if (!writeRm(m.mod, rmIdx, m.ea, sz, readReg(rIdx, sz, hiByte), hiByte)) { fault("CMPXCHG write fault"); return StepOutcome::Fault; }
         } else {
             state_.setFlag(RFlags::ZF, false);
             writeReg(RAX, sz, dst);
@@ -601,6 +756,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
     // XADD r/m, r (0F C0 / C1)
     if (op2 == 0xC0 || op2 == 0xC1) {
         int sz = (op2 == 0xC1) ? opSize : 1;
+        bool hiByte = (!rex && sz == 1);
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
             fault("Bad XADD ModRM"); return StepOutcome::Fault;
@@ -608,13 +764,13 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         int rmIdx = m.rm | (rexB ? 8 : 0);
         int rIdx = m.reg | (rexR ? 8 : 0);
         bool ok = false;
-        u64 dst = readRm(m.mod, rmIdx, m.ea, sz, ok);
+        u64 dst = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
         if (!ok) { fault("XADD read fault"); return StepOutcome::Fault; }
-        u64 src = readReg(rIdx, sz);
+        u64 src = readReg(rIdx, sz, hiByte);
         u64 sum = (dst + src) & sizeMask(sz);
         updateFlagsAdd(dst, src, 0, sum, sz);
-        writeReg(rIdx, sz, dst);
-        if (!writeRm(m.mod, rmIdx, m.ea, sz, sum)) { fault("XADD write fault"); return StepOutcome::Fault; }
+        writeReg(rIdx, sz, dst, hiByte);
+        if (!writeRm(m.mod, rmIdx, m.ea, sz, sum, hiByte)) { fault("XADD write fault"); return StepOutcome::Fault; }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
     }
@@ -663,7 +819,26 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         }
         int dstX = m.reg | (rexR ? 8 : 0);
         int srcX = m.rm | (rexB ? 8 : 0);
+        if (op66 && op3 == 0x17) { // PTEST (66 0F 38 17)
+            mix_.simdOps++;
+            XmmReg s{};
+            if (m.mod == 3) s = state_.xmm[srcX];
+            else if (!mem_.fastReadBytes(m.ea, s.bytes, 16)) { fault("PTEST read fault"); return StepOutcome::Fault; }
+            u64 andLo = state_.xmm[dstX].lo64() & s.lo64();
+            u64 andHi = state_.xmm[dstX].hi64() & s.hi64();
+            u64 andnLo = (~state_.xmm[dstX].lo64()) & s.lo64();
+            u64 andnHi = (~state_.xmm[dstX].hi64()) & s.hi64();
+            state_.setFlag(RFlags::ZF, (andLo | andHi) == 0);
+            state_.setFlag(RFlags::CF, (andnLo | andnHi) == 0);
+            state_.setFlag(RFlags::AF, false);
+            state_.setFlag(RFlags::OF, false);
+            state_.setFlag(RFlags::PF, false);
+            state_.setFlag(RFlags::SF, false);
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
         if (op66 && op3 == 0x40) { // PMULLD
+            mix_.simdOps++;
             XmmReg s{};
             if (m.mod == 3) s = state_.xmm[srcX];
             else if (!mem_.read(m.ea, s)) { fault("PMULLD read fault"); return StepOutcome::Fault; }
@@ -728,12 +903,114 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         return StepOutcome::Fault;
     }
 
+    // Three-byte SSE4.1 escape (0F 3A): ROUNDSS(0A), ROUNDSD(0B), PEXTRD(16), PINSRD(22)
+    if (op2 == 0x3A) {
+        mix_.simdOps++;
+        if (pos >= avail) { fault("Truncated 0F 3A"); return StepOutcome::Fault; }
+        u8 op3 = code[pos++];
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, 1)) {
+            fault("Bad 0F 3A ModRM"); return StepOutcome::Fault;
+        }
+        bool ok = false;
+        u8 imm = static_cast<u8>(readImm(code, avail, pos, 1, ok));
+        if (!ok) { fault("Truncated 0F 3A imm8"); return StepOutcome::Fault; }
+        int rx = m.reg | (rexR ? 8 : 0);
+        int rmIdx = m.rm | (rexB ? 8 : 0);
+        if (op66 && (op3 == 0x0A || op3 == 0x0B)) {
+            auto roundMode = [&](f64 v) -> f64 {
+                switch (imm & 3u) {
+                    case 0: return std::rint(v);
+                    case 1: return std::floor(v);
+                    case 2: return std::ceil(v);
+                    default: return std::trunc(v);
+                }
+            };
+            if (op3 == 0x0A) {
+                f32 v = (m.mod == 3) ? state_.xmm[rmIdx].f32At(0) : 0.0f;
+                if (m.mod != 3 && !mem_.fastReadBytes(m.ea, &v, 4)) { fault("ROUNDSS read fault"); return StepOutcome::Fault; }
+                state_.xmm[rx].setF32At(0, static_cast<f32>(roundMode(v)));
+            } else {
+                f64 v = (m.mod == 3) ? state_.xmm[rmIdx].f64At(0) : 0.0;
+                if (m.mod != 3 && !mem_.fastReadBytes(m.ea, &v, 8)) { fault("ROUNDSD read fault"); return StepOutcome::Fault; }
+                state_.xmm[rx].setF64At(0, roundMode(v));
+            }
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
+        if (op66 && op3 == 0x16) { // PEXTRD / PEXTRQ
+            int sz = rexW ? 8 : 4;
+            u64 v = rexW ? (imm & 1 ? state_.xmm[rx].hi64() : state_.xmm[rx].lo64())
+                         : static_cast<u64>(state_.xmm[rx].u32At(imm & 3));
+            if (!writeRm(m.mod, rmIdx, m.ea, sz, v)) { fault("PEXTRD write fault"); return StepOutcome::Fault; }
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
+        if (op66 && op3 == 0x22) { // PINSRD / PINSRQ
+            int sz = rexW ? 8 : 4;
+            u64 v = readRm(m.mod, rmIdx, m.ea, sz, ok);
+            if (!ok) { fault("PINSRD read fault"); return StepOutcome::Fault; }
+            if (rexW) {
+                if (imm & 1) state_.xmm[rx].setHi64(v);
+                else state_.xmm[rx].setLo64(v);
+            } else {
+                state_.xmm[rx].setU32At(imm & 3, static_cast<u32>(v));
+            }
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
+        fault("Unsupported 0F 3A op " + toHex(op3, 2));
+        return StepOutcome::Fault;
+    }
+
     // ---- SSE / SSE2 instructions ----
     auto loadXmmRm = [&](const ModRM& m, int srcX, int bytes, XmmReg& out) -> bool {
         if (m.mod == 3) { out = state_.xmm[srcX]; return true; }
         out = XmmReg{};
-        return mem_.readBytes(m.ea, out.bytes, static_cast<std::size_t>(bytes));
+        return mem_.fastReadBytes(m.ea, out.bytes, static_cast<std::size_t>(bytes));
     };
+
+    // MOVNTPS/PD (0F 2B) & MOVNTDQ (66 0F E7)
+    if (op2 == 0x2B || (op66 && op2 == 0xE7)) {
+        mix_.simdOps++;
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
+            fault("Bad MOVNT ModRM"); return StepOutcome::Fault;
+        }
+        int rx = m.reg | (rexR ? 8 : 0);
+        if (m.mod != 3 && !mem_.fastWriteBytes(m.ea, state_.xmm[rx].bytes, 16)) {
+            fault("MOVNT write fault"); return StepOutcome::Fault;
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // MOVMSKPS/PD (0F 50) & PMOVMSKB (66 0F D7)
+    if (op2 == 0x50 || (op66 && op2 == 0xD7)) {
+        mix_.simdOps++;
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
+            fault("Bad MOVMSK ModRM"); return StepOutcome::Fault;
+        }
+        int rIdx = m.reg | (rexR ? 8 : 0);
+        int rmX = m.rm | (rexB ? 8 : 0);
+        u32 mask = 0;
+        if (op2 == 0xD7) {
+            for (int i = 0; i < 16; ++i) {
+                if (state_.xmm[rmX].bytes[i] & 0x80u) mask |= (1u << i);
+            }
+        } else if (op66) {
+            if (state_.xmm[rmX].u32At(1) & 0x80000000u) mask |= 1u;
+            if (state_.xmm[rmX].u32At(3) & 0x80000000u) mask |= 2u;
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                if (state_.xmm[rmX].u32At(i) & 0x80000000u) mask |= (1u << i);
+            }
+        }
+        writeReg(rIdx, rexW ? 8 : 4, mask);
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
 
     // MOVSS / MOVSD / MOVUPS / MOVUPD (0F 10 load, 0F 11 store)
     if (op2 == 0x10 || op2 == 0x11) {
@@ -974,15 +1251,23 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         } else {
             XmmReg s{};
             if (!loadXmmRm(m, rmIdx, repF2 ? 8 : 4, s)) { fault("CVTS2SI read fault"); return StepOutcome::Fault; }
+            f64 v = repF2 ? s.f64At(0) : static_cast<f64>(s.f32At(0));
+            bool is64 = rexW;
             i64 iv = 0;
-            if (repF2) {
-                f64 v = s.f64At(0);
-                iv = (op2 == 0x2C) ? static_cast<i64>(v) : static_cast<i64>(std::llrint(v));
+            // x86-64 indefinite integer result for NaN / Inf / out-of-range (avoids host UB)
+            if (std::isnan(v) || std::isinf(v)) {
+                iv = is64 ? std::numeric_limits<i64>::min() : static_cast<i64>(std::numeric_limits<i32>::min());
             } else {
-                f32 v = s.f32At(0);
-                iv = (op2 == 0x2C) ? static_cast<i64>(v) : static_cast<i64>(std::llrint(v));
+                f64 rv = (op2 == 0x2C) ? std::trunc(v) : std::rint(v);
+                if (is64) {
+                    if (rv < -9223372036854775808.0 || rv >= 9223372036854775808.0) iv = std::numeric_limits<i64>::min();
+                    else iv = static_cast<i64>(rv);
+                } else {
+                    if (rv < -2147483648.0 || rv > 2147483647.0) iv = static_cast<i64>(std::numeric_limits<i32>::min());
+                    else iv = static_cast<i32>(rv);
+                }
             }
-            writeReg(rIdx, rexW ? 8 : 4, static_cast<u64>(iv));
+            writeReg(rIdx, is64 ? 8 : 4, static_cast<u64>(iv));
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -995,9 +1280,19 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         int rx = m.reg | (rexR ? 8 : 0);
         int rmX = m.rm | (rexB ? 8 : 0);
         XmmReg s{};
-        if (!loadXmmRm(m, rmX, repF2 ? 8 : 4, s)) { fault("CVTSS2SD read fault"); return StepOutcome::Fault; }
+        int sz = repF3 ? 4 : (repF2 ? 8 : (op66 ? 16 : 8));
+        if (!loadXmmRm(m, rmX, sz, s)) { fault("CVTSS2SD read fault"); return StepOutcome::Fault; }
         if (repF3) state_.xmm[rx].setF64At(0, static_cast<f64>(s.f32At(0)));
         else if (repF2) state_.xmm[rx].setF32At(0, static_cast<f32>(s.f64At(0)));
+        else if (op66) { // CVTPD2PS
+            state_.xmm[rx].setF32At(0, static_cast<f32>(s.f64At(0)));
+            state_.xmm[rx].setF32At(1, static_cast<f32>(s.f64At(1)));
+            state_.xmm[rx].setHi64(0);
+        } else { // CVTPS2PD
+            f32 a = s.f32At(0), b = s.f32At(1);
+            state_.xmm[rx].setF64At(0, static_cast<f64>(a));
+            state_.xmm[rx].setF64At(1, static_cast<f64>(b));
+        }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
     }
@@ -1021,15 +1316,25 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
             }
             XmmReg d = state_.xmm[rx];
             if (op2 == 0x14) {
-                state_.xmm[rx].setU32At(0, d.u32At(0));
-                state_.xmm[rx].setU32At(1, s.u32At(0));
-                state_.xmm[rx].setU32At(2, d.u32At(1));
-                state_.xmm[rx].setU32At(3, s.u32At(1));
+                if (op66) { // UNPCKLPD
+                    state_.xmm[rx].setLo64(d.lo64());
+                    state_.xmm[rx].setHi64(s.lo64());
+                } else { // UNPCKLPS
+                    state_.xmm[rx].setU32At(0, d.u32At(0));
+                    state_.xmm[rx].setU32At(1, s.u32At(0));
+                    state_.xmm[rx].setU32At(2, d.u32At(1));
+                    state_.xmm[rx].setU32At(3, s.u32At(1));
+                }
             } else if (op2 == 0x15) {
-                state_.xmm[rx].setU32At(0, d.u32At(2));
-                state_.xmm[rx].setU32At(1, s.u32At(2));
-                state_.xmm[rx].setU32At(2, d.u32At(3));
-                state_.xmm[rx].setU32At(3, s.u32At(3));
+                if (op66) { // UNPCKHPD
+                    state_.xmm[rx].setLo64(d.hi64());
+                    state_.xmm[rx].setHi64(s.hi64());
+                } else { // UNPCKHPS
+                    state_.xmm[rx].setU32At(0, d.u32At(2));
+                    state_.xmm[rx].setU32At(1, s.u32At(2));
+                    state_.xmm[rx].setU32At(2, d.u32At(3));
+                    state_.xmm[rx].setU32At(3, s.u32At(3));
+                }
             } else if (op2 == 0x12) {
                 if (m.mod == 3) state_.xmm[rx].setLo64(s.hi64());
                 else state_.xmm[rx].setLo64(s.lo64());
@@ -1052,9 +1357,167 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         XmmReg s{};
         if (!loadXmmRm(m, rmX, 16, s)) { fault("CVT5B read fault"); return StepOutcome::Fault; }
         for (int i = 0; i < 4; ++i) {
-            if (repF3) state_.xmm[rx].setU32At(i, static_cast<u32>(static_cast<i32>(s.f32At(i))));
-            else if (op66) state_.xmm[rx].setU32At(i, static_cast<u32>(static_cast<i32>(std::lrint(s.f32At(i)))));
-            else state_.xmm[rx].setF32At(i, static_cast<f32>(static_cast<i32>(s.u32At(i))));
+            if (repF3 || op66) {
+                f32 v = s.f32At(i);
+                f32 rv = repF3 ? std::trunc(v) : std::rint(v);
+                i32 iv = (!std::isfinite(rv) || rv < -2147483648.0f || rv >= 2147483648.0f)
+                             ? std::numeric_limits<i32>::min()
+                             : static_cast<i32>(rv);
+                state_.xmm[rx].setU32At(i, static_cast<u32>(iv));
+            } else {
+                state_.xmm[rx].setF32At(i, static_cast<f32>(static_cast<i32>(s.u32At(i))));
+            }
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // Packed int compare: PCMPEQB/W/D (66 0F 74/75/76), PCMPGTB/W/D (66 0F 64/65/66)
+    if (op66 && (op2 == 0x74 || op2 == 0x75 || op2 == 0x76 || op2 == 0x64 || op2 == 0x65 || op2 == 0x66)) {
+        mix_.simdOps++;
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
+            fault("Bad PCMP ModRM"); return StepOutcome::Fault;
+        }
+        int rx = m.reg | (rexR ? 8 : 0);
+        int rmX = m.rm | (rexB ? 8 : 0);
+        XmmReg s{};
+        if (!loadXmmRm(m, rmX, 16, s)) { fault("PCMP read fault"); return StepOutcome::Fault; }
+        if (op2 == 0x74 || op2 == 0x64) {
+            for (int i = 0; i < 16; ++i) {
+                bool t = (op2 == 0x74) ? (state_.xmm[rx].bytes[i] == s.bytes[i])
+                                       : (static_cast<i8>(state_.xmm[rx].bytes[i]) > static_cast<i8>(s.bytes[i]));
+                state_.xmm[rx].bytes[i] = t ? 0xFFu : 0x00u;
+            }
+        } else if (op2 == 0x75 || op2 == 0x65) {
+            for (int i = 0; i < 8; ++i) {
+                i16 a = static_cast<i16>(readLE16(state_.xmm[rx].bytes + i * 2));
+                i16 b = static_cast<i16>(readLE16(s.bytes + i * 2));
+                bool t = (op2 == 0x75) ? (a == b) : (a > b);
+                writeLE16(state_.xmm[rx].bytes + i * 2, t ? 0xFFFFu : 0x0000u);
+            }
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                i32 a = static_cast<i32>(state_.xmm[rx].u32At(i));
+                i32 b = static_cast<i32>(s.u32At(i));
+                bool t = (op2 == 0x76) ? (a == b) : (a > b);
+                state_.xmm[rx].setU32At(i, t ? 0xFFFFFFFFu : 0x00000000u);
+            }
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // PMULLW (66 0F D5) & PMULUDQ (66 0F F4)
+    if (op66 && (op2 == 0xD5 || op2 == 0xF4)) {
+        mix_.simdOps++;
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
+            fault("Bad PMUL ModRM"); return StepOutcome::Fault;
+        }
+        int rx = m.reg | (rexR ? 8 : 0);
+        int rmX = m.rm | (rexB ? 8 : 0);
+        XmmReg s{};
+        if (!loadXmmRm(m, rmX, 16, s)) { fault("PMUL read fault"); return StepOutcome::Fault; }
+        if (op2 == 0xD5) {
+            for (int i = 0; i < 8; ++i) {
+                u16 a = readLE16(state_.xmm[rx].bytes + i * 2);
+                u16 b = readLE16(s.bytes + i * 2);
+                writeLE16(state_.xmm[rx].bytes + i * 2, static_cast<u16>(a * b));
+            }
+        } else {
+            u64 r0 = static_cast<u64>(state_.xmm[rx].u32At(0)) * static_cast<u64>(s.u32At(0));
+            u64 r1 = static_cast<u64>(state_.xmm[rx].u32At(2)) * static_cast<u64>(s.u32At(2));
+            state_.xmm[rx].setLo64(r0);
+            state_.xmm[rx].setHi64(r1);
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // PUNPCKLWD(61), PUNPCKLDQ(62), PUNPCKLQDQ(6C), PUNPCKHWD(69), PUNPCKHDQ(6A), PUNPCKHQDQ(6D)
+    if (op66 && (op2 == 0x61 || op2 == 0x62 || op2 == 0x6C || op2 == 0x69 || op2 == 0x6A || op2 == 0x6D)) {
+        mix_.simdOps++;
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
+            fault("Bad PUNPCK ModRM"); return StepOutcome::Fault;
+        }
+        int rx = m.reg | (rexR ? 8 : 0);
+        int rmX = m.rm | (rexB ? 8 : 0);
+        XmmReg s{};
+        if (!loadXmmRm(m, rmX, 16, s)) { fault("PUNPCK read fault"); return StepOutcome::Fault; }
+        XmmReg d = state_.xmm[rx];
+        if (op2 == 0x61) {
+            for (int i = 0; i < 4; ++i) {
+                writeLE16(state_.xmm[rx].bytes + i * 4, readLE16(d.bytes + i * 2));
+                writeLE16(state_.xmm[rx].bytes + i * 4 + 2, readLE16(s.bytes + i * 2));
+            }
+        } else if (op2 == 0x69) {
+            for (int i = 0; i < 4; ++i) {
+                writeLE16(state_.xmm[rx].bytes + i * 4, readLE16(d.bytes + 8 + i * 2));
+                writeLE16(state_.xmm[rx].bytes + i * 4 + 2, readLE16(s.bytes + 8 + i * 2));
+            }
+        } else if (op2 == 0x62) {
+            state_.xmm[rx].setU32At(0, d.u32At(0));
+            state_.xmm[rx].setU32At(1, s.u32At(0));
+            state_.xmm[rx].setU32At(2, d.u32At(1));
+            state_.xmm[rx].setU32At(3, s.u32At(1));
+        } else if (op2 == 0x6A) {
+            state_.xmm[rx].setU32At(0, d.u32At(2));
+            state_.xmm[rx].setU32At(1, s.u32At(2));
+            state_.xmm[rx].setU32At(2, d.u32At(3));
+            state_.xmm[rx].setU32At(3, s.u32At(3));
+        } else if (op2 == 0x6C) {
+            state_.xmm[rx].setLo64(d.lo64());
+            state_.xmm[rx].setHi64(s.lo64());
+        } else {
+            state_.xmm[rx].setLo64(d.hi64());
+            state_.xmm[rx].setHi64(s.hi64());
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // CMPPS/PD/SS/SD (0F C2 imm8)
+    if (op2 == 0xC2) {
+        mix_.simdOps++;
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, 1)) {
+            fault("Bad CMPPS ModRM"); return StepOutcome::Fault;
+        }
+        bool ok = false;
+        u8 imm = static_cast<u8>(readImm(code, avail, pos, 1, ok)) & 7u;
+        if (!ok) { fault("Truncated CMPPS imm8"); return StepOutcome::Fault; }
+        int rx = m.reg | (rexR ? 8 : 0);
+        int rmX = m.rm | (rexB ? 8 : 0);
+        XmmReg s{};
+        if (!loadXmmRm(m, rmX, repF3 ? 4 : (repF2 ? 8 : 16), s)) { fault("CMPPS read fault"); return StepOutcome::Fault; }
+        auto cmp = [&](f64 a, f64 b) -> bool {
+            switch (imm) {
+                case 0: return a == b;
+                case 1: return a < b;
+                case 2: return a <= b;
+                case 3: return std::isnan(a) || std::isnan(b);
+                case 4: return !(a == b);
+                case 5: return !(a < b);
+                case 6: return !(a <= b);
+                default: return !std::isnan(a) && !std::isnan(b);
+            }
+        };
+        if (repF3) {
+            state_.xmm[rx].setU32At(0, cmp(state_.xmm[rx].f32At(0), s.f32At(0)) ? 0xFFFFFFFFu : 0u);
+        } else if (repF2) {
+            state_.xmm[rx].setLo64(cmp(state_.xmm[rx].f64At(0), s.f64At(0)) ? ~0ULL : 0ULL);
+        } else if (op66) {
+            for (int i = 0; i < 2; ++i) {
+                u64 res = cmp(state_.xmm[rx].f64At(i), s.f64At(i)) ? ~0ULL : 0ULL;
+                if (i == 0) state_.xmm[rx].setLo64(res);
+                else state_.xmm[rx].setHi64(res);
+            }
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                state_.xmm[rx].setU32At(i, cmp(state_.xmm[rx].f32At(i), s.f32At(i)) ? 0xFFFFFFFFu : 0u);
+            }
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -1095,8 +1558,9 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         return StepOutcome::Ok;
     }
 
-    // PSHUFD (66 0F 70) / SHUFPS (0F C6)
-    if ((op66 && op2 == 0x70) || op2 == 0xC6) {
+    // PSHUFD (66 0F 70) / PSHUFHW (F3 0F 70) / PSHUFLW (F2 0F 70) / SHUFPS (0F C6) / SHUFPD (66 0F C6)
+    if (((op66 || repF3 || repF2) && op2 == 0x70) || op2 == 0xC6) {
+        mix_.simdOps++;
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, 1)) {
             fault("Bad SHUF ModRM"); return StepOutcome::Fault;
@@ -1110,8 +1574,25 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         if (!loadXmmRm(m, rmX, 16, s)) { fault("SHUF read fault"); return StepOutcome::Fault; }
         XmmReg dst = state_.xmm[rx];
         if (op2 == 0x70) {
-            for (int i = 0; i < 4; ++i) state_.xmm[rx].setU32At(i, s.u32At((imm >> (i * 2)) & 3));
-        } else {
+            if (repF3) { // PSHUFHW
+                state_.xmm[rx].setLo64(s.lo64());
+                for (int i = 0; i < 4; ++i) {
+                    u16 w = readLE16(s.bytes + 8 + ((imm >> (i * 2)) & 3) * 2);
+                    writeLE16(state_.xmm[rx].bytes + 8 + i * 2, w);
+                }
+            } else if (repF2) { // PSHUFLW
+                state_.xmm[rx].setHi64(s.hi64());
+                for (int i = 0; i < 4; ++i) {
+                    u16 w = readLE16(s.bytes + ((imm >> (i * 2)) & 3) * 2);
+                    writeLE16(state_.xmm[rx].bytes + i * 2, w);
+                }
+            } else { // PSHUFD
+                for (int i = 0; i < 4; ++i) state_.xmm[rx].setU32At(i, s.u32At((imm >> (i * 2)) & 3));
+            }
+        } else if (op66) { // SHUFPD
+            state_.xmm[rx].setLo64((imm & 1) ? dst.hi64() : dst.lo64());
+            state_.xmm[rx].setHi64((imm & 2) ? s.hi64() : s.lo64());
+        } else { // SHUFPS
             state_.xmm[rx].setU32At(0, dst.u32At(imm & 3));
             state_.xmm[rx].setU32At(1, dst.u32At((imm >> 2) & 3));
             state_.xmm[rx].setU32At(2, s.u32At((imm >> 4) & 3));
@@ -1121,8 +1602,9 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         return StepOutcome::Ok;
     }
 
-    // PSLLD/PSRLD/PSRAD imm8 (66 0F 72)
-    if (op66 && op2 == 0x72) {
+    // PSLLW/PSRLW/PSRAW (66 0F 71), PSLLD/PSRLD/PSRAD (66 0F 72), PSLLQ/PSRLQ/PSLLDQ/PSRLDQ (66 0F 73) imm8
+    if (op66 && (op2 == 0x71 || op2 == 0x72 || op2 == 0x73)) {
+        mix_.simdOps++;
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, 1)) {
             fault("Bad PSHIFT ModRM"); return StepOutcome::Fault;
@@ -1131,11 +1613,38 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         u8 imm = static_cast<u8>(readImm(code, avail, pos, 1, ok));
         if (!ok) { fault("Truncated PSHIFT imm8"); return StepOutcome::Fault; }
         int rmX = m.rm | (rexB ? 8 : 0);
-        for (int i = 0; i < 4; ++i) {
-            u32 v = state_.xmm[rmX].u32At(i);
-            if (m.reg == 2) state_.xmm[rmX].setU32At(i, imm < 32 ? (v >> imm) : 0);
-            else if (m.reg == 4) state_.xmm[rmX].setU32At(i, imm < 32 ? static_cast<u32>(static_cast<i32>(v) >> imm) : (v & 0x80000000u ? 0xFFFFFFFFu : 0));
-            else if (m.reg == 6) state_.xmm[rmX].setU32At(i, imm < 32 ? (v << imm) : 0);
+        if (op2 == 0x71) {
+            for (int i = 0; i < 8; ++i) {
+                u16 v = readLE16(state_.xmm[rmX].bytes + i * 2);
+                u16 r = 0;
+                if (m.reg == 2) r = imm < 16 ? static_cast<u16>(v >> imm) : 0;
+                else if (m.reg == 4) r = imm < 16 ? static_cast<u16>(static_cast<i16>(v) >> imm) : ((v & 0x8000u) ? 0xFFFFu : 0);
+                else if (m.reg == 6) r = imm < 16 ? static_cast<u16>(v << imm) : 0;
+                writeLE16(state_.xmm[rmX].bytes + i * 2, r);
+            }
+        } else if (op2 == 0x72) {
+            for (int i = 0; i < 4; ++i) {
+                u32 v = state_.xmm[rmX].u32At(i);
+                if (m.reg == 2) state_.xmm[rmX].setU32At(i, imm < 32 ? (v >> imm) : 0);
+                else if (m.reg == 4) state_.xmm[rmX].setU32At(i, imm < 32 ? static_cast<u32>(static_cast<i32>(v) >> imm) : (v & 0x80000000u ? 0xFFFFFFFFu : 0));
+                else if (m.reg == 6) state_.xmm[rmX].setU32At(i, imm < 32 ? (v << imm) : 0);
+            }
+        } else {
+            if (m.reg == 3) { // PSRLDQ
+                u8 tmp[16]{};
+                if (imm < 16) std::memcpy(tmp, state_.xmm[rmX].bytes + imm, 16u - imm);
+                std::memcpy(state_.xmm[rmX].bytes, tmp, 16);
+            } else if (m.reg == 7) { // PSLLDQ
+                u8 tmp[16]{};
+                if (imm < 16) std::memcpy(tmp + imm, state_.xmm[rmX].bytes, 16u - imm);
+                std::memcpy(state_.xmm[rmX].bytes, tmp, 16);
+            } else if (m.reg == 2) { // PSRLQ
+                state_.xmm[rmX].setLo64(imm < 64 ? (state_.xmm[rmX].lo64() >> imm) : 0);
+                state_.xmm[rmX].setHi64(imm < 64 ? (state_.xmm[rmX].hi64() >> imm) : 0);
+            } else if (m.reg == 6) { // PSLLQ
+                state_.xmm[rmX].setLo64(imm < 64 ? (state_.xmm[rmX].lo64() << imm) : 0);
+                state_.xmm[rmX].setHi64(imm < 64 ? (state_.xmm[rmX].hi64() << imm) : 0);
+            }
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -1171,11 +1680,12 @@ StepOutcome X86_64Cpu::step() {
             state_.rip = retAddr;
             state_.instructionsExecuted++;
             state_.cycles += 4;
+            mix_.hleCalls++;
             return StepOutcome::HleCall;
         }
     }
 
-    if (!breakpoints_.empty() && breakpoints_.find(ripStart) != breakpoints_.end()) {
+    if (hasBreakpoints_ && breakpoints_.find(ripStart) != breakpoints_.end()) {
         return StepOutcome::Breakpoint;
     }
 
@@ -1255,7 +1765,12 @@ StepOutcome X86_64Cpu::step() {
 
     // ---- Fast single-byte ops ----
     switch (op) {
-        case 0x90: // NOP (or xchg r8d, eax if rexB)
+        case 0x90: // NOP (or xchg r8d, eax if REX.B without F3 PAUSE)
+            if (rexB && !repF3) {
+                u32 tmp = static_cast<u32>(state_.gpr[RAX]);
+                state_.gpr[RAX] = static_cast<u32>(state_.gpr[R8]);
+                state_.gpr[R8] = tmp;
+            }
             state_.rip = ripStart + pos;
             return StepOutcome::Ok;
         case 0xF4: // HLT
@@ -1343,7 +1858,7 @@ StepOutcome X86_64Cpu::step() {
         bool ok = false;
         u64 imm = readImm(code, avail, pos, 1, ok);
         if (!ok) { fault("Truncated MOV r8, imm8"); return StepOutcome::Fault; }
-        writeReg((op - 0xB0) | (rexB ? 8 : 0), 1, imm);
+        writeReg((op - 0xB0) | (rexB ? 8 : 0), 1, imm, !rex);
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
     }
@@ -1370,6 +1885,7 @@ StepOutcome X86_64Cpu::step() {
 
     // Short Jcc (0x70..0x7F)
     if (op >= 0x70 && op <= 0x7F) {
+        mix_.branchOps++;
         bool ok = false;
         i8 disp = static_cast<i8>(readImm(code, avail, pos, 1, ok));
         if (!ok) { fault("Truncated Jcc rel8"); return StepOutcome::Fault; }
@@ -1380,6 +1896,7 @@ StepOutcome X86_64Cpu::step() {
 
     // JMP rel8 (0xEB), JMP rel32 (0xE9), CALL rel32 (0xE8)
     if (op == 0xEB) {
+        mix_.branchOps++;
         bool ok = false;
         i8 disp = static_cast<i8>(readImm(code, avail, pos, 1, ok));
         if (!ok) { fault("Truncated JMP rel8"); return StepOutcome::Fault; }
@@ -1387,6 +1904,7 @@ StepOutcome X86_64Cpu::step() {
         return StepOutcome::Ok;
     }
     if (op == 0xE9 || op == 0xE8) {
+        mix_.branchOps++;
         bool ok = false;
         i32 disp = static_cast<i32>(readImm(code, avail, pos, 4, ok));
         if (!ok) { fault("Truncated JMP/CALL rel32"); return StepOutcome::Fault; }
@@ -1420,30 +1938,33 @@ StepOutcome X86_64Cpu::step() {
 
     // ALU r/m, r and r, r/m and AL/rAX, imm (0x00..0x3D)
     if (op <= 0x3D && (op & 0x07) <= 5) {
+        mix_.aluOps++;
         u8 aluOp = (op >> 3) & 7;
         u8 sub = op & 7;
         if (sub <= 3) {
             int sz = (sub & 1) ? opSize : 1;
+            bool hiByte = (!rex && sz == 1);
             ModRM m{};
             if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
                 fault("Bad ALU ModRM"); return StepOutcome::Fault;
             }
+            if (m.hasEa) mix_.memOps++;
             int rIdx = m.reg | (rexR ? 8 : 0);
             int rmIdx = m.rm | (rexB ? 8 : 0);
             bool ok = false;
             u64 out = 0; bool wb = false;
             if (sub < 2) {
-                u64 dst = readRm(m.mod, rmIdx, m.ea, sz, ok);
+                u64 dst = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
                 if (!ok) { fault("ALU read fault"); return StepOutcome::Fault; }
-                u64 src = readReg(rIdx, sz);
+                u64 src = readReg(rIdx, sz, hiByte);
                 execAlu(aluOp, dst, src, sz, out, wb);
-                if (wb && !writeRm(m.mod, rmIdx, m.ea, sz, out)) { fault("ALU write fault"); return StepOutcome::Fault; }
+                if (wb && !writeRm(m.mod, rmIdx, m.ea, sz, out, hiByte)) { fault("ALU write fault"); return StepOutcome::Fault; }
             } else {
-                u64 src = readRm(m.mod, rmIdx, m.ea, sz, ok);
+                u64 src = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
                 if (!ok) { fault("ALU read fault"); return StepOutcome::Fault; }
-                u64 dst = readReg(rIdx, sz);
+                u64 dst = readReg(rIdx, sz, hiByte);
                 execAlu(aluOp, dst, src, sz, out, wb);
-                if (wb) writeReg(rIdx, sz, out);
+                if (wb) writeReg(rIdx, sz, out, hiByte);
             }
         } else {
             int sz = (sub == 5) ? opSize : 1;
@@ -1462,7 +1983,9 @@ StepOutcome X86_64Cpu::step() {
 
     // Immediate ALU group 1 (0x80, 0x81, 0x83)
     if (op == 0x80 || op == 0x81 || op == 0x83) {
+        mix_.aluOps++;
         int sz = (op == 0x80) ? 1 : opSize;
+        bool hiByte = (!rex && sz == 1);
         int immSz = (op == 0x81) ? (opSize == 8 ? 4 : opSize) : 1;
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, immSz)) {
@@ -1473,26 +1996,28 @@ StepOutcome X86_64Cpu::step() {
         if (!ok) { fault("Truncated GRP1 imm"); return StepOutcome::Fault; }
         if (immSz < sz) imm = static_cast<u64>(signExtend(imm, immSz));
         int rmIdx = m.rm | (rexB ? 8 : 0);
-        u64 dst = readRm(m.mod, rmIdx, m.ea, sz, ok);
+        u64 dst = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
         if (!ok) { fault("GRP1 read fault"); return StepOutcome::Fault; }
         u64 out = 0; bool wb = false;
         execAlu(m.reg, dst, imm, sz, out, wb);
-        if (wb && !writeRm(m.mod, rmIdx, m.ea, sz, out)) { fault("GRP1 write fault"); return StepOutcome::Fault; }
+        if (wb && !writeRm(m.mod, rmIdx, m.ea, sz, out, hiByte)) { fault("GRP1 write fault"); return StepOutcome::Fault; }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
     }
 
     // TEST (0x84/0x85/0xA8/0xA9)
     if (op == 0x84 || op == 0x85) {
+        mix_.aluOps++;
         int sz = (op == 0x85) ? opSize : 1;
+        bool hiByte = (!rex && sz == 1);
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
             fault("Bad TEST ModRM"); return StepOutcome::Fault;
         }
         bool ok = false;
-        u64 a = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, sz, ok);
+        u64 a = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, sz, ok, hiByte);
         if (!ok) { fault("TEST read fault"); return StepOutcome::Fault; }
-        updateFlagsLogic(a & readReg(m.reg | (rexR ? 8 : 0), sz), sz);
+        updateFlagsLogic(a & readReg(m.reg | (rexR ? 8 : 0), sz, hiByte), sz);
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
     }
@@ -1511,6 +2036,7 @@ StepOutcome X86_64Cpu::step() {
     // XCHG r/m, r (0x86/0x87)
     if (op == 0x86 || op == 0x87) {
         int sz = (op == 0x87) ? opSize : 1;
+        bool hiByte = (!rex && sz == 1);
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
             fault("Bad XCHG ModRM"); return StepOutcome::Fault;
@@ -1518,11 +2044,11 @@ StepOutcome X86_64Cpu::step() {
         int rIdx = m.reg | (rexR ? 8 : 0);
         int rmIdx = m.rm | (rexB ? 8 : 0);
         bool ok = false;
-        u64 a = readRm(m.mod, rmIdx, m.ea, sz, ok);
+        u64 a = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
         if (!ok) { fault("XCHG read fault"); return StepOutcome::Fault; }
-        u64 b = readReg(rIdx, sz);
-        if (!writeRm(m.mod, rmIdx, m.ea, sz, b)) { fault("XCHG write fault"); return StepOutcome::Fault; }
-        writeReg(rIdx, sz, a);
+        u64 b = readReg(rIdx, sz, hiByte);
+        if (!writeRm(m.mod, rmIdx, m.ea, sz, b, hiByte)) { fault("XCHG write fault"); return StepOutcome::Fault; }
+        writeReg(rIdx, sz, a, hiByte);
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
     }
@@ -1530,19 +2056,21 @@ StepOutcome X86_64Cpu::step() {
     // MOV r/m, r and r, r/m (0x88..0x8B)
     if (op >= 0x88 && op <= 0x8B) {
         int sz = (op & 1) ? opSize : 1;
+        bool hiByte = (!rex && sz == 1);
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
             fault("Bad MOV ModRM"); return StepOutcome::Fault;
         }
+        if (m.hasEa) mix_.memOps++;
         int rIdx = m.reg | (rexR ? 8 : 0);
         int rmIdx = m.rm | (rexB ? 8 : 0);
         if (op < 0x8A) {
-            if (!writeRm(m.mod, rmIdx, m.ea, sz, readReg(rIdx, sz))) { fault("MOV write fault"); return StepOutcome::Fault; }
+            if (!writeRm(m.mod, rmIdx, m.ea, sz, readReg(rIdx, sz, hiByte), hiByte)) { fault("MOV write fault"); return StepOutcome::Fault; }
         } else {
             bool ok = false;
-            u64 v = readRm(m.mod, rmIdx, m.ea, sz, ok);
+            u64 v = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
             if (!ok) { fault("MOV read fault"); return StepOutcome::Fault; }
-            writeReg(rIdx, sz, v);
+            writeReg(rIdx, sz, v, hiByte);
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -1551,6 +2079,7 @@ StepOutcome X86_64Cpu::step() {
     // MOV r/m, imm (0xC6 / 0xC7)
     if (op == 0xC6 || op == 0xC7) {
         int sz = (op == 0xC7) ? opSize : 1;
+        bool hiByte = (!rex && sz == 1);
         int immSz = (sz == 8) ? 4 : sz;
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, immSz)) {
@@ -1560,7 +2089,7 @@ StepOutcome X86_64Cpu::step() {
         u64 imm = readImm(code, avail, pos, immSz, ok);
         if (!ok) { fault("Truncated MOV imm"); return StepOutcome::Fault; }
         if (sz == 8) imm = static_cast<u64>(signExtend(imm, 4));
-        if (!writeRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, sz, imm)) { fault("MOV imm write fault"); return StepOutcome::Fault; }
+        if (!writeRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, sz, imm, hiByte)) { fault("MOV imm write fault"); return StepOutcome::Fault; }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
     }
@@ -1592,6 +2121,7 @@ StepOutcome X86_64Cpu::step() {
 
     // IMUL r, r/m, imm (0x69 / 0x6B)
     if (op == 0x69 || op == 0x6B) {
+        mix_.aluOps++;
         int immSz = (op == 0x6B) ? 1 : (opSize == 8 ? 4 : opSize);
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, immSz)) {
@@ -1602,15 +2132,34 @@ StepOutcome X86_64Cpu::step() {
         if (!ok) { fault("Truncated IMUL imm"); return StepOutcome::Fault; }
         u64 src = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, opSize, ok);
         if (!ok) { fault("IMUL imm read fault"); return StepOutcome::Fault; }
-        i64 res = signExtend(src, opSize) * signExtend(imm, immSz);
-        writeReg(m.reg | (rexR ? 8 : 0), opSize, static_cast<u64>(res));
+        i64 immS = signExtend(imm, immSz);
+        u64 truncated = 0;
+        bool overflow = false;
+        if (opSize == 8) {
+            i64 prod = 0;
+            overflow = __builtin_mul_overflow(static_cast<i64>(src), immS, &prod);
+            truncated = static_cast<u64>(prod);
+        } else if (opSize == 4) {
+            i64 prod = static_cast<i64>(static_cast<i32>(src)) * immS;
+            truncated = static_cast<u32>(prod);
+            overflow = (static_cast<i64>(static_cast<i32>(truncated)) != prod);
+        } else {
+            i32 prod = static_cast<i32>(static_cast<i16>(src)) * static_cast<i32>(immS);
+            truncated = static_cast<u16>(prod);
+            overflow = (static_cast<i32>(static_cast<i16>(truncated)) != prod);
+        }
+        writeReg(m.reg | (rexR ? 8 : 0), opSize, truncated);
+        state_.setFlag(RFlags::CF, overflow);
+        state_.setFlag(RFlags::OF, overflow);
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
     }
 
     // Shifts / Rotates (0xC0/C1/D0/D1/D2/D3)
     if (op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) {
+        mix_.aluOps++;
         int sz = (op & 1) ? opSize : 1;
+        bool hiByte = (!rex && sz == 1);
         bool hasImm = (op == 0xC0 || op == 0xC1);
         ModRM m{};
         if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart, hasImm ? 1 : 0)) {
@@ -1627,7 +2176,7 @@ StepOutcome X86_64Cpu::step() {
         int bits = sz * 8;
         count &= (sz == 8 ? 63u : 31u);
         int rmIdx = m.rm | (rexB ? 8 : 0);
-        u64 v = readRm(m.mod, rmIdx, m.ea, sz, ok);
+        u64 v = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
         if (!ok) { fault("Shift read fault"); return StepOutcome::Fault; }
         u64 mask = sizeMask(sz);
         u64 res = v;
@@ -1635,41 +2184,43 @@ StepOutcome X86_64Cpu::step() {
             switch (m.reg) {
                 case 0: { // ROL
                     u64 c = count % static_cast<u64>(bits);
-                    res = ((v << c) | (v >> (bits - c))) & mask;
+                    res = (c == 0) ? (v & mask) : (((v << c) | (v >> (static_cast<u64>(bits) - c))) & mask);
                     state_.setFlag(RFlags::CF, (res & 1) != 0);
                     break;
                 }
                 case 1: { // ROR
                     u64 c = count % static_cast<u64>(bits);
-                    res = ((v >> c) | (v << (bits - c))) & mask;
+                    res = (c == 0) ? (v & mask) : (((v >> c) | (v << (static_cast<u64>(bits) - c))) & mask);
                     state_.setFlag(RFlags::CF, (res & signBit(sz)) != 0);
                     break;
                 }
                 case 4: // SHL
-                case 6:
-                    state_.setFlag(RFlags::CF, ((v >> (bits - count)) & 1) != 0);
-                    res = (v << count) & mask;
+                case 6: {
+                    bool cf = count <= static_cast<u64>(bits) && (((v >> (bits - count)) & 1) != 0);
+                    res = count < static_cast<u64>(bits) ? ((v << count) & mask) : 0ULL;
                     updateFlagsLogic(res, sz);
-                    state_.setFlag(RFlags::CF, ((v >> (bits - count)) & 1) != 0);
+                    state_.setFlag(RFlags::CF, cf);
                     break;
+                }
                 case 5: { // SHR
-                    bool cf = ((v >> (count - 1)) & 1) != 0;
-                    res = (v & mask) >> count;
+                    bool cf = count <= static_cast<u64>(bits) && (((v >> (count - 1)) & 1) != 0);
+                    res = count < static_cast<u64>(bits) ? ((v & mask) >> count) : 0ULL;
                     updateFlagsLogic(res, sz);
                     state_.setFlag(RFlags::CF, cf);
                     break;
                 }
                 case 7: { // SAR
                     i64 sv = signExtend(v, sz);
-                    bool cf = ((static_cast<u64>(sv) >> (count - 1)) & 1) != 0;
-                    res = static_cast<u64>(sv >> count) & mask;
+                    u64 cClamp = std::min<u64>(count, static_cast<u64>(bits - 1));
+                    bool cf = ((static_cast<u64>(sv) >> (count <= static_cast<u64>(bits) ? (count - 1) : static_cast<u64>(bits - 1))) & 1) != 0;
+                    res = static_cast<u64>(sv >> cClamp) & mask;
                     updateFlagsLogic(res, sz);
                     state_.setFlag(RFlags::CF, cf);
                     break;
                 }
                 default: break;
             }
-            if (!writeRm(m.mod, rmIdx, m.ea, sz, res)) { fault("Shift write fault"); return StepOutcome::Fault; }
+            if (!writeRm(m.mod, rmIdx, m.ea, sz, res, hiByte)) { fault("Shift write fault"); return StepOutcome::Fault; }
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -1678,6 +2229,7 @@ StepOutcome X86_64Cpu::step() {
     // Group 3 (0xF6 / 0xF7): TEST, NOT, NEG, MUL, IMUL, DIV, IDIV
     if (op == 0xF6 || op == 0xF7) {
         int sz = (op == 0xF7) ? opSize : 1;
+        bool hiByte = (!rex && sz == 1);
         // Peek ModRM reg field to know if imm follows (reg==0 or 1 => TEST)
         if (pos >= avail) { fault("Truncated GRP3"); return StepOutcome::Fault; }
         u8 regField = (code[pos] >> 3) & 7;
@@ -1688,7 +2240,7 @@ StepOutcome X86_64Cpu::step() {
         }
         int rmIdx = m.rm | (rexB ? 8 : 0);
         bool ok = false;
-        u64 val = readRm(m.mod, rmIdx, m.ea, sz, ok);
+        u64 val = readRm(m.mod, rmIdx, m.ea, sz, ok, hiByte);
         if (!ok) { fault("GRP3 read fault"); return StepOutcome::Fault; }
         u64 mask = sizeMask(sz);
         switch (m.reg) {
@@ -1701,13 +2253,13 @@ StepOutcome X86_64Cpu::step() {
                 break;
             }
             case 2: // NOT
-                if (!writeRm(m.mod, rmIdx, m.ea, sz, (~val) & mask)) { fault("NOT write fault"); return StepOutcome::Fault; }
+                if (!writeRm(m.mod, rmIdx, m.ea, sz, (~val) & mask, hiByte)) { fault("NOT write fault"); return StepOutcome::Fault; }
                 break;
             case 3: { // NEG
                 u64 res = (0ULL - val) & mask;
                 updateFlagsSub(0, val, 0, res, sz);
                 state_.setFlag(RFlags::CF, val != 0);
-                if (!writeRm(m.mod, rmIdx, m.ea, sz, res)) { fault("NEG write fault"); return StepOutcome::Fault; }
+                if (!writeRm(m.mod, rmIdx, m.ea, sz, res, hiByte)) { fault("NEG write fault"); return StepOutcome::Fault; }
                 break;
             }
             case 4: { // MUL
@@ -1749,37 +2301,78 @@ StepOutcome X86_64Cpu::step() {
                 break;
             }
             case 6: { // DIV
-                if (val == 0) { fault("Integer divide by zero"); return StepOutcome::Fault; }
+                if (val == 0) { fault("Integer divide by zero (#DE)"); return StepOutcome::Fault; }
                 if (sz == 8) {
+                    if (state_.gpr[RDX] >= val) { fault("Integer divide overflow (#DE)"); return StepOutcome::Fault; }
                     unsigned __int128 num = (static_cast<unsigned __int128>(state_.gpr[RDX]) << 64) | state_.gpr[RAX];
                     state_.gpr[RAX] = static_cast<u64>(num / val);
                     state_.gpr[RDX] = static_cast<u64>(num % val);
                 } else if (sz == 4) {
-                    u64 num = ((state_.gpr[RDX] & 0xFFFFFFFFULL) << 32) | (state_.gpr[RAX] & 0xFFFFFFFFULL);
+                    u64 hi = state_.gpr[RDX] & 0xFFFFFFFFULL;
+                    if (hi >= val) { fault("Integer divide overflow (#DE)"); return StepOutcome::Fault; }
+                    u64 num = (hi << 32) | (state_.gpr[RAX] & 0xFFFFFFFFULL);
                     state_.gpr[RAX] = static_cast<u32>(num / val);
                     state_.gpr[RDX] = static_cast<u32>(num % val);
                 } else if (sz == 2) {
-                    u32 num = ((state_.gpr[RDX] & 0xFFFFu) << 16) | (state_.gpr[RAX] & 0xFFFFu);
+                    u32 hi = static_cast<u32>(state_.gpr[RDX] & 0xFFFFu);
+                    if (hi >= val) { fault("Integer divide overflow (#DE)"); return StepOutcome::Fault; }
+                    u32 num = (hi << 16) | static_cast<u32>(state_.gpr[RAX] & 0xFFFFu);
                     writeReg(RAX, 2, num / val);
                     writeReg(RDX, 2, num % val);
                 } else {
                     u16 num = static_cast<u16>(state_.gpr[RAX] & 0xFFFFu);
+                    if ((num / val) > 0xFFu) { fault("Integer divide overflow (#DE)"); return StepOutcome::Fault; }
                     writeReg(RAX, 2, ((num % val) << 8) | ((num / val) & 0xFFu));
                 }
                 break;
             }
             case 7: { // IDIV
-                if (val == 0) { fault("Signed divide by zero"); return StepOutcome::Fault; }
+                if (val == 0) { fault("Signed divide by zero (#DE)"); return StepOutcome::Fault; }
                 if (sz == 8) {
                     __int128 num = (static_cast<__int128>(static_cast<i64>(state_.gpr[RDX])) << 64) | state_.gpr[RAX];
                     i64 den = static_cast<i64>(val);
-                    state_.gpr[RAX] = static_cast<u64>(num / den);
+                    __int128 i64Min = static_cast<__int128>(std::numeric_limits<i64>::min());
+                    __int128 i64Max = static_cast<__int128>(std::numeric_limits<i64>::max());
+                    // Guard host SIGFPE: INT128_MIN / -1 or quotient outside [INT64_MIN, INT64_MAX]
+                    __int128 i128Min = static_cast<__int128>(static_cast<unsigned __int128>(1) << 127);
+                    if (den == -1 && num == i128Min) {
+                        fault("Signed divide overflow (#DE)"); return StepOutcome::Fault;
+                    }
+                    __int128 q = num / den;
+                    if (q < i64Min || q > i64Max) {
+                        fault("Signed divide overflow (#DE)"); return StepOutcome::Fault;
+                    }
+                    state_.gpr[RAX] = static_cast<u64>(q);
                     state_.gpr[RDX] = static_cast<u64>(num % den);
                 } else if (sz == 4) {
                     i64 num = (static_cast<i64>(static_cast<i32>(state_.gpr[RDX])) << 32) | (state_.gpr[RAX] & 0xFFFFFFFFULL);
                     i32 den = static_cast<i32>(val);
-                    state_.gpr[RAX] = static_cast<u32>(static_cast<i32>(num / den));
+                    if (den == -1 && num == std::numeric_limits<i64>::min()) {
+                        fault("Signed divide overflow (#DE: INT64_MIN/-1)"); return StepOutcome::Fault;
+                    }
+                    i64 q = num / den;
+                    if (q < std::numeric_limits<i32>::min() || q > std::numeric_limits<i32>::max()) {
+                        fault("Signed divide overflow (#DE)"); return StepOutcome::Fault;
+                    }
+                    state_.gpr[RAX] = static_cast<u32>(static_cast<i32>(q));
                     state_.gpr[RDX] = static_cast<u32>(static_cast<i32>(num % den));
+                } else if (sz == 2) {
+                    i32 num = (static_cast<i32>(static_cast<i16>(state_.gpr[RDX])) << 16) | (state_.gpr[RAX] & 0xFFFFu);
+                    i16 den = static_cast<i16>(val);
+                    if (den == -1 && num == std::numeric_limits<i32>::min()) {
+                        fault("Signed divide overflow (#DE: INT32_MIN/-1)"); return StepOutcome::Fault;
+                    }
+                    i32 q = num / den;
+                    if (q < -32768 || q > 32767) { fault("Signed divide overflow (#DE)"); return StepOutcome::Fault; }
+                    writeReg(RAX, 2, static_cast<u16>(q));
+                    writeReg(RDX, 2, static_cast<u16>(num % den));
+                } else {
+                    i16 num = static_cast<i16>(state_.gpr[RAX] & 0xFFFFu);
+                    i8 den = static_cast<i8>(val);
+                    if (den == -1 && num == -128) { fault("Signed divide overflow (#DE)"); return StepOutcome::Fault; }
+                    i16 q = num / den;
+                    if (q < -128 || q > 127) { fault("Signed divide overflow (#DE)"); return StepOutcome::Fault; }
+                    writeReg(RAX, 2, (static_cast<u16>(static_cast<u8>(num % den)) << 8) | static_cast<u8>(q));
                 }
                 break;
             }
@@ -1846,48 +2439,104 @@ StepOutcome X86_64Cpu::step() {
 
     // String ops: MOVS (A4/A5), CMPS (A6/A7), STOS (AA/AB), SCAS (AE/AF)
     if (op == 0xA4 || op == 0xA5 || op == 0xA6 || op == 0xA7 || op == 0xAA || op == 0xAB || op == 0xAE || op == 0xAF) {
+        mix_.stringOps++;
         int sz = (op & 1) ? opSize : 1;
         i64 delta = state_.flag(RFlags::DF) ? -sz : sz;
         bool isRep = (repF3 || repF2);
         u64 count = isRep ? state_.gpr[RCX] : 1;
+
+        // Bound single-step REP counts so a runaway guest loop cannot block pause/stop indefinitely
+        static constexpr u64 kMaxRepPerSlice = 16ULL * 1024ULL * 1024ULL;
+        bool truncated = false;
+        if (isRep && count > kMaxRepPerSlice) {
+            count = kMaxRepPerSlice;
+            truncated = true;
+        }
+
+        // Fast bulk path for forward REP STOSB / REP MOVSB / REP STOSQ / REP MOVSQ
+        if (isRep && !state_.flag(RFlags::DF) && count > 0) {
+            if (op == 0xAA) { // REP STOSB
+                u8 fillVal = static_cast<u8>(state_.gpr[RAX] & 0xFFu);
+                if (!mem_.fillBytes(state_.gpr[RDI], fillVal, count)) { fault("REP STOSB write fault"); return StepOutcome::Fault; }
+                state_.gpr[RDI] += count;
+                state_.gpr[RCX] -= count;
+                state_.rip = truncated ? ripStart : (ripStart + pos);
+                return StepOutcome::Ok;
+            }
+            if (op == 0xA4) { // REP MOVSB (memmove fast-path only when not forward-overlapping)
+                bool fwdOverlap = (state_.gpr[RDI] > state_.gpr[RSI]) && (state_.gpr[RDI] < state_.gpr[RSI] + count);
+                if (!fwdOverlap) {
+                    if (!mem_.copyWithin(state_.gpr[RDI], state_.gpr[RSI], count)) { fault("REP MOVSB fault"); return StepOutcome::Fault; }
+                    state_.gpr[RSI] += count;
+                    state_.gpr[RDI] += count;
+                    state_.gpr[RCX] -= count;
+                    state_.rip = truncated ? ripStart : (ripStart + pos);
+                    return StepOutcome::Ok;
+                }
+            }
+            if (op == 0xAB && sz == 8 && ((state_.gpr[RAX] & 0xFFULL) * 0x0101010101010101ULL) == state_.gpr[RAX]) {
+                // Uniform byte pattern qword memset
+                u64 bytes = count * 8u;
+                if (!mem_.fillBytes(state_.gpr[RDI], static_cast<u8>(state_.gpr[RAX] & 0xFFu), bytes)) {
+                    fault("REP STOSQ write fault"); return StepOutcome::Fault;
+                }
+                state_.gpr[RDI] += bytes;
+                state_.gpr[RCX] -= count;
+                state_.rip = truncated ? ripStart : (ripStart + pos);
+                return StepOutcome::Ok;
+            }
+            if (op == 0xA5 && (sz == 2 || sz == 4 || sz == 8)) {
+                u64 bytes = count * static_cast<u64>(sz);
+                bool fwdOverlap = (state_.gpr[RDI] > state_.gpr[RSI]) && (state_.gpr[RDI] < state_.gpr[RSI] + bytes);
+                if (!fwdOverlap && bytes <= 4u * 1024u * 1024u) {
+                    if (!mem_.copyWithin(state_.gpr[RDI], state_.gpr[RSI], bytes)) { fault("REP MOVS fault"); return StepOutcome::Fault; }
+                    state_.gpr[RSI] += bytes;
+                    state_.gpr[RDI] += bytes;
+                    state_.gpr[RCX] -= count;
+                    state_.rip = truncated ? ripStart : (ripStart + pos);
+                    return StepOutcome::Ok;
+                }
+            }
+        }
+
         while (count > 0) {
             if (op == 0xA4 || op == 0xA5) {
                 u64 v = 0;
-                if (!mem_.readBytes(state_.gpr[RSI], &v, static_cast<std::size_t>(sz))) { fault("MOVS read fault"); return StepOutcome::Fault; }
-                if (!mem_.writeBytes(state_.gpr[RDI], &v, static_cast<std::size_t>(sz))) { fault("MOVS write fault"); return StepOutcome::Fault; }
+                if (!mem_.fastReadBytes(state_.gpr[RSI], &v, static_cast<std::size_t>(sz))) { fault("MOVS read fault"); return StepOutcome::Fault; }
+                if (!mem_.fastWriteBytes(state_.gpr[RDI], &v, static_cast<std::size_t>(sz))) { fault("MOVS write fault"); return StepOutcome::Fault; }
                 state_.gpr[RSI] = static_cast<u64>(static_cast<i64>(state_.gpr[RSI]) + delta);
                 state_.gpr[RDI] = static_cast<u64>(static_cast<i64>(state_.gpr[RDI]) + delta);
             } else if (op == 0xAA || op == 0xAB) {
                 u64 v = readReg(RAX, sz);
-                if (!mem_.writeBytes(state_.gpr[RDI], &v, static_cast<std::size_t>(sz))) { fault("STOS write fault"); return StepOutcome::Fault; }
+                if (!mem_.fastWriteBytes(state_.gpr[RDI], &v, static_cast<std::size_t>(sz))) { fault("STOS write fault"); return StepOutcome::Fault; }
                 state_.gpr[RDI] = static_cast<u64>(static_cast<i64>(state_.gpr[RDI]) + delta);
             } else if (op == 0xA6 || op == 0xA7) {
                 u64 a = 0, b = 0;
-                if (!mem_.readBytes(state_.gpr[RSI], &a, static_cast<std::size_t>(sz)) ||
-                    !mem_.readBytes(state_.gpr[RDI], &b, static_cast<std::size_t>(sz))) {
+                if (!mem_.fastReadBytes(state_.gpr[RSI], &a, static_cast<std::size_t>(sz)) ||
+                    !mem_.fastReadBytes(state_.gpr[RDI], &b, static_cast<std::size_t>(sz))) {
                     fault("CMPS read fault"); return StepOutcome::Fault;
                 }
                 updateFlagsSub(a, b, 0, (a - b) & sizeMask(sz), sz);
                 state_.gpr[RSI] = static_cast<u64>(static_cast<i64>(state_.gpr[RSI]) + delta);
                 state_.gpr[RDI] = static_cast<u64>(static_cast<i64>(state_.gpr[RDI]) + delta);
                 --count;
-                if (isRep) state_.gpr[RCX] = count;
-                if ((repF3 && !state_.flag(RFlags::ZF)) || (repF2 && state_.flag(RFlags::ZF))) break;
+                if (isRep) state_.gpr[RCX]--;
+                if ((repF3 && !state_.flag(RFlags::ZF)) || (repF2 && state_.flag(RFlags::ZF))) { truncated = false; break; }
                 continue;
             } else { // SCAS
                 u64 a = readReg(RAX, sz), b = 0;
-                if (!mem_.readBytes(state_.gpr[RDI], &b, static_cast<std::size_t>(sz))) { fault("SCAS read fault"); return StepOutcome::Fault; }
+                if (!mem_.fastReadBytes(state_.gpr[RDI], &b, static_cast<std::size_t>(sz))) { fault("SCAS read fault"); return StepOutcome::Fault; }
                 updateFlagsSub(a, b, 0, (a - b) & sizeMask(sz), sz);
                 state_.gpr[RDI] = static_cast<u64>(static_cast<i64>(state_.gpr[RDI]) + delta);
                 --count;
-                if (isRep) state_.gpr[RCX] = count;
-                if ((repF3 && !state_.flag(RFlags::ZF)) || (repF2 && state_.flag(RFlags::ZF))) break;
+                if (isRep) state_.gpr[RCX]--;
+                if ((repF3 && !state_.flag(RFlags::ZF)) || (repF2 && state_.flag(RFlags::ZF))) { truncated = false; break; }
                 continue;
             }
             --count;
-            if (isRep) state_.gpr[RCX] = count;
+            if (isRep) state_.gpr[RCX]--;
         }
-        state_.rip = ripStart + pos;
+        state_.rip = truncated ? ripStart : (ripStart + pos);
         return StepOutcome::Ok;
     }
 
@@ -2062,6 +2711,34 @@ std::string X86_64Cpu::disassembleAt(VAddr addr, std::size_t* outLen) const {
             std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "mulss" : (repF2 ? "mulsd" : (op66 ? "mulpd" : "mulps")));
         } else if (op2 == 0x5C) {
             std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "subss" : (repF2 ? "subsd" : (op66 ? "subpd" : "subps")));
+        } else if (op2 == 0x5E) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "divss" : (repF2 ? "divsd" : (op66 ? "divpd" : "divps")));
+        } else if (op2 == 0xB6 || op2 == 0xB7) {
+            std::snprintf(buf, sizeof(buf), "movzx ...");
+        } else if (op2 == 0xBE || op2 == 0xBF) {
+            std::snprintf(buf, sizeof(buf), "movsx ...");
+        } else if (op2 >= 0x40 && op2 <= 0x4F) {
+            static constexpr const char* kCc[16] = {"o","no","b","ae","e","ne","be","a","s","ns","p","np","l","ge","le","g"};
+            std::snprintf(buf, sizeof(buf), "cmov%s ...", kCc[op2 & 0xF]);
+        } else if (op2 >= 0x90 && op2 <= 0x9F) {
+            static constexpr const char* kCc[16] = {"o","no","b","ae","e","ne","be","a","s","ns","p","np","l","ge","le","g"};
+            std::snprintf(buf, sizeof(buf), "set%s ...", kCc[op2 & 0xF]);
+        } else if (op2 == 0xAF) {
+            std::snprintf(buf, sizeof(buf), "imul r, r/m");
+        } else if (op2 == 0xC8 || (op2 >= 0xC8 && op2 <= 0xCF)) {
+            std::snprintf(buf, sizeof(buf), "bswap %s", gprName64((op2 - 0xC8) | (rexB ? 8 : 0)));
+        } else if (op2 == 0xB8 && repF3) {
+            std::snprintf(buf, sizeof(buf), "popcnt ...");
+        } else if (op2 == 0xBC) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "tzcnt" : "bsf");
+        } else if (op2 == 0xBD) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "lzcnt" : "bsr");
+        } else if (op2 == 0xAE) {
+            std::snprintf(buf, sizeof(buf), "fence/mxcsr");
+        } else if (op2 == 0x38) {
+            std::snprintf(buf, sizeof(buf), "sse4/crc32/movbe");
+        } else if (op2 == 0x3A) {
+            std::snprintf(buf, sizeof(buf), "sse4 imm");
         } else {
             std::snprintf(buf, sizeof(buf), "op0f %02x", op2);
         }

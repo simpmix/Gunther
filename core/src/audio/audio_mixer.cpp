@@ -1,18 +1,39 @@
 #include "gunther/audio/audio_mixer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <thread>
 
 namespace gunther {
+
+namespace {
+struct ScopedOp {
+    std::atomic<u32>& counter;
+    explicit ScopedOp(std::atomic<u32>& c) : counter(c) {
+        counter.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ScopedOp() {
+        counter.fetch_sub(1, std::memory_order_release);
+    }
+};
+} // namespace
 
 AudioMixer::AudioMixer() : ring_(kBufferFrames * kChannels, 0.0f) {}
 
 void AudioMixer::reset() {
+    resetting_.store(true, std::memory_order_seq_cst);
+    // Wait until any in-flight push/pull leaves the ring buffer (bounded spin/yield, lock-free on audio thread)
+    while (activeOps_.load(std::memory_order_acquire) != 0) {
+        std::this_thread::yield();
+    }
     readIdx_.store(0, std::memory_order_release);
     writeIdx_.store(0, std::memory_order_release);
     underruns_.store(0, std::memory_order_relaxed);
     peak_.store(0.0f, std::memory_order_relaxed);
-    std::fill(ring_.begin(), ring_.end(), 0.0f);
+    lastSampleL_ = 0.0f;
+    lastSampleR_ = 0.0f;
+    resetting_.store(false, std::memory_order_release);
 }
 
 void AudioMixer::setEnabled(bool enabled) {
@@ -41,6 +62,8 @@ std::size_t AudioMixer::pushFloatStereo(const f32* samples, std::size_t frameCou
     if (!enabled_.load(std::memory_order_relaxed) || !samples || frameCount == 0) {
         return frameCount;
     }
+    ScopedOp op(activeOps_);
+    if (resetting_.load(std::memory_order_seq_cst)) return frameCount;
     std::size_t w = writeIdx_.load(std::memory_order_relaxed);
     std::size_t r = readIdx_.load(std::memory_order_acquire);
     std::size_t freeFrames = (r > w) ? (r - w - 1) : (kBufferFrames - (w - r) - 1);
@@ -48,11 +71,34 @@ std::size_t AudioMixer::pushFloatStereo(const f32* samples, std::size_t frameCou
     f32 localPeak = 0.0f;
     for (std::size_t i = 0; i < toWrite; ++i) {
         std::size_t pos = ((w + i) % kBufferFrames) * kChannels;
-        f32 l = std::clamp(samples[i * 2], -1.0f, 1.0f);
-        f32 rr = std::clamp(samples[i * 2 + 1], -1.0f, 1.0f);
+        f32 l = std::clamp(std::isfinite(samples[i * 2]) ? samples[i * 2] : 0.0f, -1.0f, 1.0f);
+        f32 rr = std::clamp(std::isfinite(samples[i * 2 + 1]) ? samples[i * 2 + 1] : 0.0f, -1.0f, 1.0f);
         ring_[pos] = l;
         ring_[pos + 1] = rr;
         localPeak = std::max(localPeak, std::max(std::fabs(l), std::fabs(rr)));
+    }
+    writeIdx_.store((w + toWrite) % kBufferFrames, std::memory_order_release);
+    peak_.store(std::max(localPeak, peak_.load(std::memory_order_relaxed) * 0.85f), std::memory_order_relaxed);
+    return toWrite;
+}
+
+std::size_t AudioMixer::pushFloatMono(const f32* samples, std::size_t frameCount) {
+    if (!enabled_.load(std::memory_order_relaxed) || !samples || frameCount == 0) {
+        return frameCount;
+    }
+    ScopedOp op(activeOps_);
+    if (resetting_.load(std::memory_order_seq_cst)) return frameCount;
+    std::size_t w = writeIdx_.load(std::memory_order_relaxed);
+    std::size_t r = readIdx_.load(std::memory_order_acquire);
+    std::size_t freeFrames = (r > w) ? (r - w - 1) : (kBufferFrames - (w - r) - 1);
+    std::size_t toWrite = std::min(frameCount, freeFrames);
+    f32 localPeak = 0.0f;
+    for (std::size_t i = 0; i < toWrite; ++i) {
+        std::size_t pos = ((w + i) % kBufferFrames) * kChannels;
+        f32 s = std::clamp(std::isfinite(samples[i]) ? samples[i] : 0.0f, -1.0f, 1.0f);
+        ring_[pos] = s;
+        ring_[pos + 1] = s;
+        localPeak = std::max(localPeak, std::fabs(s));
     }
     writeIdx_.store((w + toWrite) % kBufferFrames, std::memory_order_release);
     peak_.store(std::max(localPeak, peak_.load(std::memory_order_relaxed) * 0.85f), std::memory_order_relaxed);
@@ -63,6 +109,8 @@ std::size_t AudioMixer::pushS16Stereo(const i16* samples, std::size_t frameCount
     if (!enabled_.load(std::memory_order_relaxed) || !samples || frameCount == 0) {
         return frameCount;
     }
+    ScopedOp op(activeOps_);
+    if (resetting_.load(std::memory_order_seq_cst)) return frameCount;
     std::size_t w = writeIdx_.load(std::memory_order_relaxed);
     std::size_t r = readIdx_.load(std::memory_order_acquire);
     std::size_t freeFrames = (r > w) ? (r - w - 1) : (kBufferFrames - (w - r) - 1);
@@ -86,6 +134,8 @@ std::size_t AudioMixer::pushS16Mono(const i16* samples, std::size_t frameCount) 
     if (!enabled_.load(std::memory_order_relaxed) || !samples || frameCount == 0) {
         return frameCount;
     }
+    ScopedOp op(activeOps_);
+    if (resetting_.load(std::memory_order_seq_cst)) return frameCount;
     std::size_t w = writeIdx_.load(std::memory_order_relaxed);
     std::size_t r = readIdx_.load(std::memory_order_acquire);
     std::size_t freeFrames = (r > w) ? (r - w - 1) : (kBufferFrames - (w - r) - 1);
@@ -108,6 +158,15 @@ std::size_t AudioMixer::pullFloatStereo(f32* outSamples, std::size_t frameCount)
     if (!outSamples || frameCount == 0) return 0;
     if (!enabled_.load(std::memory_order_relaxed)) {
         std::fill(outSamples, outSamples + frameCount * kChannels, 0.0f);
+        lastSampleL_ = 0.0f;
+        lastSampleR_ = 0.0f;
+        return frameCount;
+    }
+    ScopedOp op(activeOps_);
+    if (resetting_.load(std::memory_order_seq_cst)) {
+        std::fill(outSamples, outSamples + frameCount * kChannels, 0.0f);
+        lastSampleL_ = 0.0f;
+        lastSampleR_ = 0.0f;
         return frameCount;
     }
 
@@ -119,11 +178,24 @@ std::size_t AudioMixer::pullFloatStereo(f32* outSamples, std::size_t frameCount)
 
     for (std::size_t i = 0; i < toRead; ++i) {
         std::size_t pos = ((r + i) % kBufferFrames) * kChannels;
-        outSamples[i * 2] = ring_[pos] * vol;
-        outSamples[i * 2 + 1] = ring_[pos + 1] * vol;
+        f32 l = ring_[pos] * vol;
+        f32 rr = ring_[pos + 1] * vol;
+        outSamples[i * 2] = l;
+        outSamples[i * 2 + 1] = rr;
+        lastSampleL_ = l;
+        lastSampleR_ = rr;
     }
     if (toRead < frameCount) {
-        std::fill(outSamples + toRead * kChannels, outSamples + frameCount * kChannels, 0.0f);
+        // Smooth exponential fade-out tail on underrun eliminates audible clicks/pops
+        std::size_t rem = frameCount - toRead;
+        for (std::size_t i = 0; i < rem; ++i) {
+            lastSampleL_ *= 0.92f;
+            lastSampleR_ *= 0.92f;
+            if (std::fabs(lastSampleL_) < 1e-5f) lastSampleL_ = 0.0f;
+            if (std::fabs(lastSampleR_) < 1e-5f) lastSampleR_ = 0.0f;
+            outSamples[(toRead + i) * 2] = lastSampleL_;
+            outSamples[(toRead + i) * 2 + 1] = lastSampleR_;
+        }
         if (avail > 0) {
             underruns_.fetch_add(1, std::memory_order_relaxed);
         }

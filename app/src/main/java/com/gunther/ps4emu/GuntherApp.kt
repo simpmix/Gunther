@@ -5,24 +5,25 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.EmulatorSettings
 import com.gunther.ps4emu.native.HomebrewTitle
+import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.ui.screens.EmulatorScreen
 import com.gunther.ps4emu.ui.screens.InspectorScreen
 import com.gunther.ps4emu.ui.screens.LibraryScreen
 import com.gunther.ps4emu.ui.screens.SettingsScreen
-import com.gunther.ps4emu.ui.theme.GuntherIcons
-import com.gunther.ps4emu.ui.theme.SurfaceCard
+import com.gunther.ps4emu.ui.theme.*
+import java.io.File
 
 private enum class AppTab { LIBRARY, INSPECTOR, SETTINGS, PLAYING }
 
@@ -30,21 +31,22 @@ private enum class AppTab { LIBRARY, INSPECTOR, SETTINGS, PLAYING }
 fun GuntherApp() {
     val context = LocalContext.current
     var tab by remember { mutableStateOf(AppTab.LIBRARY) }
-    var settings by remember { mutableStateOf(EmulatorSettings()) }
+    var settings by remember { mutableStateOf(SettingsStore.load(context)) }
     var activeTitle by remember { mutableStateOf("") }
     var errorBanner by remember { mutableStateOf<String?>(null) }
     var inspectionReport by remember { mutableStateOf("") }
+    var resumeVersion by remember { mutableIntStateOf(0) }
 
     val bundledTitles = remember {
         listOf(
             HomebrewTitle(
                 id = "BREW00001",
                 title = "Orbis 3D Cube (PM4)",
-                subtitle = "Real x86-64 + SSE2 3D rotation submitting AMD GCN 1.1 PM4 Type-3 packets via libSceGnmDriver.",
+                subtitle = "x86-64 + SSE2 3D rotation submitting AMD GCN 1.1 PM4 Type-3 packets via libSceGnmDriver.",
                 assetFile = "homebrew/orbis_cube.elf",
                 sfoFile = "homebrew/orbis_cube.sfo",
                 tag = "GNM/PM4",
-                accentHex = 0xFF3B82FF
+                category = "PM4"
             ),
             HomebrewTitle(
                 id = "BREW00002",
@@ -53,32 +55,36 @@ fun GuntherApp() {
                 assetFile = "homebrew/orbis_plasma.elf",
                 sfoFile = "homebrew/orbis_plasma.sfo",
                 tag = "VIDEO/AUDIO",
-                accentHex = 0xFF8B5CF6
+                category = "VIDEO"
             ),
             HomebrewTitle(
                 id = "BREW00003",
                 title = "CPU & NID Self-Test",
-                subtitle = "Executes 8 live checks (ALU, IDIV, CPUID Jaguar, TLS fs:[0], SSE2 FP/INT, DirectMem, Libc) as pass bars.",
+                subtitle = "Executes 8 live checks (ALU, IDIV, CPUID Jaguar, TLS fs:[0], SSE2 FP/INT, DirectMem, Libc).",
                 assetFile = "homebrew/orbis_selftest.elf",
                 sfoFile = "homebrew/orbis_selftest.sfo",
                 tag = "DIAGNOSTIC",
-                accentHex = 0xFF10B981
+                category = "DIAG"
             ),
             HomebrewTitle(
                 id = "BREW00004",
                 title = "Orbis Crystal 3D (IB)",
-                subtitle = "Indexed 3D octahedron driven by PM4 IT_INDIRECT_BUFFER chaining, IT_DRAW_INDEX_2, and EOP GPU fences.",
+                subtitle = "Indexed 3D octahedron driven by PM4 IT_INDIRECT_BUFFER chaining, IT_DRAW_INDEX_2, and EOP fences.",
                 assetFile = "homebrew/orbis_starfield.elf",
                 sfoFile = "homebrew/orbis_starfield.sfo",
                 tag = "PM4/IB/EOP",
-                accentHex = 0xFF06B6D4
+                category = "PM4"
             )
         )
     }
 
     fun applySettings(newSettings: EmulatorSettings) {
         settings = newSettings
+        SettingsStore.save(context, newSettings)
         EmulatorBridge.nativeSetFilterLinear(newSettings.filterLinear)
+        EmulatorBridge.nativeSetSpeed(newSettings.speedMultiplier)
+        EmulatorBridge.nativeSetRewindConfig(newSettings.rewindEnabled, newSettings.rewindIntervalMs)
+        EmulatorBridge.nativeSetWatchdogEnabled(newSettings.watchdogEnabled)
         EmulatorBridge.nativeConfigure(
             width = newSettings.renderWidth,
             height = newSettings.renderHeight,
@@ -90,11 +96,24 @@ fun GuntherApp() {
         )
     }
 
+    fun cycleSpeed() {
+        val next = when {
+            settings.speedMultiplier == 1.0f -> 2.0f
+            settings.speedMultiplier == 2.0f -> 0.0f // MAX
+            settings.speedMultiplier <= 0.01f -> 0.5f
+            else -> 1.0f
+        }
+        val updated = settings.copy(speedMultiplier = next)
+        settings = updated
+        SettingsStore.save(context, updated)
+        EmulatorBridge.nativeSetSpeed(next)
+    }
+
     LaunchedEffect(Unit) {
         applySettings(settings)
     }
 
-    fun launchBytes(bytes: ByteArray, name: String, titleId: String) {
+    fun launchBytes(bytes: ByteArray, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
         applySettings(settings)
         val err = EmulatorBridge.nativeLoadElfBytes(bytes, name, titleId)
@@ -102,6 +121,13 @@ fun GuntherApp() {
         if (err.isNotEmpty()) {
             errorBanner = err
         } else {
+            if (resumeAutoSave) {
+                val path = SettingsStore.autoSavePath(context, name)
+                if (File(path).exists()) {
+                    val loadErr = EmulatorBridge.nativeLoadState(path)
+                    if (loadErr.isNotEmpty()) errorBanner = "Auto-resume failed: $loadErr"
+                }
+            }
             EmulatorBridge.nativeStart()
         }
         tab = AppTab.PLAYING
@@ -156,50 +182,75 @@ fun GuntherApp() {
             onBackToLibrary = {
                 EmulatorBridge.nativeStop()
                 errorBanner = null
+                resumeVersion++
                 tab = AppTab.LIBRARY
             },
             onToggleTouchControls = {
-                settings = settings.copy(showTouchControls = !settings.showTouchControls)
-            }
+                val updated = settings.copy(showTouchControls = !settings.showTouchControls)
+                settings = updated
+                SettingsStore.save(context, updated)
+            },
+            onCycleSpeed = { cycleSpeed() }
         )
         return
     }
 
     Scaffold(
+        containerColor = VoidBlack,
         bottomBar = {
-            NavigationBar(containerColor = SurfaceCard) {
-                NavigationBarItem(
-                    selected = tab == AppTab.LIBRARY,
-                    onClick = { tab = AppTab.LIBRARY },
-                    icon = { Icon(GuntherIcons.Games, contentDescription = "Library") },
-                    label = { Text("Library") }
+            Column {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Hairline)
                 )
-                NavigationBarItem(
-                    selected = tab == AppTab.INSPECTOR,
-                    onClick = { tab = AppTab.INSPECTOR },
-                    icon = { Icon(GuntherIcons.Memory, contentDescription = "Inspector") },
-                    label = { Text("Inspector") }
-                )
-                NavigationBarItem(
-                    selected = tab == AppTab.SETTINGS,
-                    onClick = { tab = AppTab.SETTINGS },
-                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                    label = { Text("Settings") }
-                )
+                NavigationBar(containerColor = VoidBlack) {
+                    val itemColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = VoidBlack,
+                        selectedTextColor = PureWhite,
+                        indicatorColor = PureWhite,
+                        unselectedIconColor = ZincDim,
+                        unselectedTextColor = ZincDim
+                    )
+                    NavigationBarItem(
+                        selected = tab == AppTab.LIBRARY,
+                        onClick = { tab = AppTab.LIBRARY },
+                        icon = { Icon(GuntherIcons.Games, contentDescription = "Library") },
+                        label = { Text("Library") },
+                        colors = itemColors
+                    )
+                    NavigationBarItem(
+                        selected = tab == AppTab.INSPECTOR,
+                        onClick = { tab = AppTab.INSPECTOR },
+                        icon = { Icon(GuntherIcons.Memory, contentDescription = "Inspector") },
+                        label = { Text("Inspector") },
+                        colors = itemColors
+                    )
+                    NavigationBarItem(
+                        selected = tab == AppTab.SETTINGS,
+                        onClick = { tab = AppTab.SETTINGS },
+                        icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                        label = { Text("Settings") },
+                        colors = itemColors
+                    )
+                }
             }
         }
     ) { padding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(VoidBlack)
                 .padding(padding)
         ) {
             when (tab) {
                 AppTab.LIBRARY -> LibraryScreen(
                     titles = bundledTitles,
-                    onLaunchTitle = { item ->
+                    resumeVersion = resumeVersion,
+                    onLaunchTitle = { item, resume ->
                         val bytes = item.assetFile?.let { readAsset(it) }
-                        if (bytes != null) launchBytes(bytes, item.title, item.id)
+                        if (bytes != null) launchBytes(bytes, item.title, item.id, resumeAutoSave = resume)
                     },
                     onImportBinary = { openForRun.launch(arrayOf("*/*")) },
                     onInspectSamplePkg = { inspectSamplePkg() }

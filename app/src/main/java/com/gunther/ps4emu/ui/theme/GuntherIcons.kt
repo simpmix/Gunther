@@ -161,4 +161,48 @@ object GuntherIcons {
             }
         }
     }
+
+    val Rewind: ImageVector by lazy {
+        vec("Rewind") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(11f, 18f); verticalLineTo(6f); lineToRelative(-8.5f, 6f); lineToRelative(8.5f, 6f); close()
+                moveTo(11.5f, 12f); lineToRelative(8.5f, 6f); verticalLineTo(6f); lineToRelative(-8.5f, 6f); close()
+            }
+        }
+    }
+
+    val Camera: ImageVector by lazy {
+        vec("Camera") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(9f, 2f); lineTo(7.17f, 4f); horizontalLineTo(4f); curveTo(2.9f, 4f, 2f, 4.9f, 2f, 6f); verticalLineToRelative(12f)
+                curveToRelative(0f, 1.1f, 0.9f, 2f, 2f, 2f); horizontalLineToRelative(16f); curveToRelative(1.1f, 0f, 2f, -0.9f, 2f, -2f)
+                verticalLineTo(6f); curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f); horizontalLineToRelative(-3.17f); lineTo(15f, 2f); horizontalLineTo(9f); close()
+                moveTo(12f, 17f); curveToRelative(-2.76f, 0f, -5f, -2.24f, -5f, -5f); reflectiveCurveToRelative(2.24f, -5f, 5f, -5f)
+                reflectiveCurveToRelative(5f, 2.24f, 5f, 5f); reflectiveCurveToRelative(-2.24f, 5f, -5f, 5f); close()
+            }
+        }
+    }
+
+    val Copy: ImageVector by lazy {
+        vec("Copy") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(16f, 1f); horizontalLineTo(4f); curveTo(2.9f, 1f, 2f, 1.9f, 2f, 3f); verticalLineToRelative(14f); horizontalLineToRelative(2f)
+                verticalLineTo(3f); horizontalLineToRelative(12f); verticalLineTo(1f); close()
+                moveTo(19f, 5f); horizontalLineTo(8f); curveTo(6.9f, 5f, 6f, 5.9f, 6f, 7f); verticalLineToRelative(14f)
+                curveToRelative(0f, 1.1f, 0.9f, 2f, 2f, 2f); horizontalLineToRelative(11f); curveToRelative(1.1f, 0f, 2f, -0.9f, 2f, -2f)
+                verticalLineTo(7f); curveToRelative(0f, -1.1f, -0.9f, -2f, -2f, -2f); close()
+                moveTo(19f, 21f); horizontalLineTo(8f); verticalLineTo(7f); horizontalLineToRelative(11f); verticalLineToRelative(14f); close()
+            }
+        }
+    }
+
+    val Shield: ImageVector by lazy {
+        vec("Shield") {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(12f, 1f); lineTo(3f, 5f); verticalLineToRelative(6f)
+                curveToRelative(0f, 5.55f, 3.84f, 10.74f, 9f, 12f); curveToRelative(5.16f, -1.26f, 9f, -6.45f, 9f, -12f); verticalLineTo(5f); lineToRelative(-9f, -4f); close()
+                moveTo(10f, 17f); lineToRelative(-4f, -4f); lineToRelative(1.41f, -1.41f); lineTo(10f, 14.17f); lineToRelative(6.59f, -6.59f); lineTo(18f, 9f); lineToRelative(-8f, 8f); close()
+            }
+        }
+    }
 }

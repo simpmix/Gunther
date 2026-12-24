@@ -4,6 +4,7 @@
 #include "gunther/loader/nid.h"
 #include "gunther/memory/memory_manager.h"
 
+#include <algorithm>
 #include <chrono>
 
 namespace gunther {
@@ -12,6 +13,54 @@ u64 HleContext::elapsedUs() const {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     u64 cur = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
     return cur >= startTimeUs ? (cur - startTimeUs) : 0;
+}
+
+void HleContext::signalFlipEvents() {
+    for (i32 eq : flipEventEqueues) {
+        if (equeues.find(eq) != equeues.end()) {
+            equeuePendingEvents[eq] = videoOut.flipCount;
+        }
+    }
+}
+
+HleStateSnapshot HleContext::captureSnapshot() const {
+    HleStateSnapshot s;
+    s.videoOut = videoOut;
+    s.audioPorts = audioPorts;
+    s.nextAudioHandle = nextAudioHandle;
+    s.padInitialized = padInitialized;
+    s.padOpen = padOpen;
+    s.loadedSysmodules = loadedSysmodules;
+    s.pthreadKeys = pthreadKeys;
+    s.nextPthreadKey = nextPthreadKey;
+    s.mutexStates = mutexStates;
+    s.equeues = equeues;
+    s.equeuePendingEvents = equeuePendingEvents;
+    s.flipEventEqueues = flipEventEqueues;
+    s.nextEqueueHandle = nextEqueueHandle;
+    s.saveDataInitialized = saveDataInitialized;
+    s.appContentInitialized = appContentInitialized;
+    s.rngState = rngState;
+    return s;
+}
+
+void HleContext::restoreSnapshot(const HleStateSnapshot& s) {
+    videoOut = s.videoOut;
+    audioPorts = s.audioPorts;
+    nextAudioHandle = s.nextAudioHandle;
+    padInitialized = s.padInitialized;
+    padOpen = s.padOpen;
+    loadedSysmodules = s.loadedSysmodules;
+    pthreadKeys = s.pthreadKeys;
+    nextPthreadKey = s.nextPthreadKey;
+    mutexStates = s.mutexStates;
+    equeues = s.equeues;
+    equeuePendingEvents = s.equeuePendingEvents;
+    flipEventEqueues = s.flipEventEqueues;
+    nextEqueueHandle = s.nextEqueueHandle;
+    saveDataInitialized = s.saveDataInitialized;
+    appContentInitialized = s.appContentInitialized;
+    rngState = s.rngState;
 }
 
 void HleContext::reset() {
@@ -28,6 +77,7 @@ void HleContext::reset() {
     mutexStates.clear();
     equeues.clear();
     equeuePendingEvents.clear();
+    flipEventEqueues.clear();
     nextEqueueHandle = 1;
     saveDataInitialized = false;
     appContentInitialized = false;
@@ -44,15 +94,17 @@ void HleContext::reset() {
 HleRegistry::HleRegistry(MemoryManager& mem) : mem_(mem) {}
 
 void HleRegistry::reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
     entries_.clear();
     byName_.clear();
     byNid_.clear();
     byThunk_.clear();
+    stubIndices_.clear();
     callTrace_.clear();
     traceHead_ = 0;
     traceCount_ = 0;
     nextSeq_ = 1;
-    totalCalls_ = 0;
+    totalCalls_.store(0, std::memory_order_relaxed);
     nextThunkAddr_ = kHleTrampolineBase;
 }
 
@@ -118,6 +170,7 @@ VAddr HleRegistry::getOrCreateStub(const std::string& nameOrNid, const std::stri
     };
     entry.thunkAddr = allocateThunkLocked(idx);
     entries_.push_back(std::move(entry));
+    stubIndices_.push_back(idx);
     byName_[nameCopy] = idx;
     return entries_.back().thunkAddr;
 }
@@ -132,21 +185,31 @@ bool HleRegistry::dispatch(VAddr thunkAddr, HleContext& ctx, CpuState& cpu) {
     auto& e = entries_[it->second];
     u64 a0 = cpu.gpr[RDI];
     u64 a1 = cpu.gpr[RSI];
-    e.callCount++;
-    totalCalls_++;
+    totalCalls_.fetch_add(1, std::memory_order_relaxed);
     if (e.fn) {
         e.fn(ctx, cpu);
     }
+    // Reuse string capacities in the circular trace buffer (zero heap allocations per HLE call!)
+    std::lock_guard<std::mutex> lock(mutex_);
+    e.callCount++;
     if (callTrace_.size() < kMaxTraceEntries) {
         callTrace_.resize(kMaxTraceEntries);
     }
-    callTrace_[traceHead_] = HleCallTrace{nextSeq_++, e.moduleName, e.symbolName, e.nid, a0, a1, cpu.gpr[RAX]};
+    auto& slot = callTrace_[traceHead_];
+    slot.seq = nextSeq_++;
+    slot.moduleName = e.moduleName;
+    slot.symbolName = e.symbolName;
+    slot.nid = e.nid;
+    slot.arg0 = a0;
+    slot.arg1 = a1;
+    slot.returnValue = cpu.gpr[RAX];
     traceHead_ = (traceHead_ + 1) % kMaxTraceEntries;
     if (traceCount_ < kMaxTraceEntries) ++traceCount_;
     return true;
 }
 
 std::vector<HleCallTrace> HleRegistry::recentCalls(std::size_t maxCount) const {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (traceCount_ == 0) return {};
     std::size_t n = traceCount_ < maxCount ? traceCount_ : maxCount;
     std::vector<HleCallTrace> out;
@@ -155,6 +218,22 @@ std::vector<HleCallTrace> HleRegistry::recentCalls(std::size_t maxCount) const {
     for (std::size_t i = 0; i < n; ++i) {
         out.push_back(callTrace_[(start + i) % kMaxTraceEntries]);
     }
+    return out;
+}
+
+std::vector<StubCallSummary> HleRegistry::unresolvedStubSummary() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<StubCallSummary> out;
+    for (std::size_t idx : stubIndices_) {
+        if (idx >= entries_.size()) continue;
+        const auto& e = entries_[idx];
+        if (e.callCount > 0) {
+            out.push_back(StubCallSummary{e.moduleName, e.symbolName, e.nid, e.callCount});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const StubCallSummary& a, const StubCallSummary& b) {
+        return a.hits > b.hits;
+    });
     return out;
 }
 

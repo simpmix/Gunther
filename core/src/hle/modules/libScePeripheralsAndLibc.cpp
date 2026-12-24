@@ -6,8 +6,11 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <string>
 
 namespace gunther::modules {
 
@@ -137,21 +140,27 @@ void registerLibSceAudioOut(HleRegistry& reg) {
         port.lastOutputTimeUs = ctx.elapsedUs();
         if (port.param == 0) {
             // S16 mono
-            std::vector<i16> pcm(port.samplesNum);
-            if (ctx.mem.readBytes(ptr, pcm.data(), pcm.size() * 2)) {
-                ctx.audio.pushS16Mono(pcm.data(), pcm.size());
+            ctx.audioS16Scratch.resize(port.samplesNum);
+            if (ctx.mem.readBytes(ptr, ctx.audioS16Scratch.data(), port.samplesNum * 2u)) {
+                ctx.audio.pushS16Mono(ctx.audioS16Scratch.data(), port.samplesNum);
             }
         } else if (port.param == 1) {
             // S16 stereo
-            std::vector<i16> pcm(port.samplesNum * 2);
-            if (ctx.mem.readBytes(ptr, pcm.data(), pcm.size() * 2)) {
-                ctx.audio.pushS16Stereo(pcm.data(), port.samplesNum);
+            ctx.audioS16Scratch.resize(port.samplesNum * 2u);
+            if (ctx.mem.readBytes(ptr, ctx.audioS16Scratch.data(), port.samplesNum * 4u)) {
+                ctx.audio.pushS16Stereo(ctx.audioS16Scratch.data(), port.samplesNum);
+            }
+        } else if (port.param == 2) {
+            // Float mono (upmixed cleanly to stereo without over-reading guest memory!)
+            ctx.audioFloatScratch.resize(port.samplesNum);
+            if (ctx.mem.readBytes(ptr, ctx.audioFloatScratch.data(), port.samplesNum * 4u)) {
+                ctx.audio.pushFloatMono(ctx.audioFloatScratch.data(), port.samplesNum);
             }
         } else {
-            // Float stereo (param == 3) or mono treated safely as stereo
-            std::vector<f32> pcm(port.samplesNum * 2);
-            if (ctx.mem.readBytes(ptr, pcm.data(), pcm.size() * 4)) {
-                ctx.audio.pushFloatStereo(pcm.data(), port.samplesNum);
+            // Float stereo (param == 3)
+            ctx.audioFloatScratch.resize(port.samplesNum * 2u);
+            if (ctx.mem.readBytes(ptr, ctx.audioFloatScratch.data(), port.samplesNum * 8u)) {
+                ctx.audio.pushFloatStereo(ctx.audioFloatScratch.data(), port.samplesNum);
             }
         }
         cpu.gpr[RAX] = port.samplesNum;
@@ -273,6 +282,175 @@ void registerLibSceRtc(HleRegistry& reg) {
     });
 }
 
+namespace {
+// Clean-room SysV AMD64 LP64 variadic formatter for printf/sprintf/snprintf.
+// Treats 'l' as 64-bit on all host platforms (including Windows LLP64).
+std::string formatGuestPrintf(HleContext& ctx, const CpuState& cpu, const std::string& fmt, int firstGpArg, int firstXmmArg = 0) {
+    static constexpr int kGpRegs[6] = {RDI, RSI, RDX, RCX, R8, R9};
+    int gpIdx = firstGpArg;
+    int xmmIdx = firstXmmArg;
+    u64 stackOff = 8; // First stack arg sits right above return address
+
+    auto nextGp = [&]() -> u64 {
+        if (gpIdx < 6) return cpu.gpr[kGpRegs[gpIdx++]];
+        u64 v = 0;
+        ctx.mem.read(cpu.gpr[RSP] + stackOff, v);
+        stackOff += 8;
+        return v;
+    };
+    auto nextFp = [&]() -> f64 {
+        if (xmmIdx < 8) return cpu.xmm[xmmIdx++].f64At(0);
+        f64 v = 0.0;
+        ctx.mem.read(cpu.gpr[RSP] + stackOff, v);
+        stackOff += 8;
+        return v;
+    };
+
+    auto appendFormatted = [](std::string& out, const char* spec, auto value) {
+        int needed = std::snprintf(nullptr, 0, spec, value);
+        if (needed <= 0) return;
+        std::size_t clamped = std::min<std::size_t>(static_cast<std::size_t>(needed), 4096);
+        std::size_t prev = out.size();
+        out.resize(prev + clamped + 1);
+        int written = std::snprintf(out.data() + prev, clamped + 1, spec, value);
+        if (written < 0) out.resize(prev);
+        else out.resize(prev + std::min<std::size_t>(static_cast<std::size_t>(written), clamped));
+    };
+
+    std::string out;
+    out.reserve(fmt.size() + 32);
+    for (std::size_t i = 0; i < fmt.size(); ++i) {
+        if (fmt[i] != '%' || i + 1 >= fmt.size()) {
+            out.push_back(fmt[i]);
+            continue;
+        }
+        ++i;
+        std::string flags;
+        while (i < fmt.size() && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '0' || fmt[i] == '#')) {
+            flags.push_back(fmt[i++]);
+        }
+        int width = -1;
+        bool hasWidth = false;
+        if (i < fmt.size() && fmt[i] == '*') {
+            width = std::clamp(static_cast<int>(nextGp()), -4096, 4096);
+            hasWidth = true;
+            ++i;
+        } else {
+            u64 wv = 0;
+            while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') {
+                hasWidth = true;
+                wv = std::min<u64>(wv * 10u + static_cast<u64>(fmt[i++] - '0'), 4096u);
+            }
+            if (hasWidth) width = static_cast<int>(wv);
+        }
+        int prec = -1;
+        bool hasPrec = false;
+        if (i < fmt.size() && fmt[i] == '.') {
+            hasPrec = true;
+            ++i;
+            if (i < fmt.size() && fmt[i] == '*') {
+                prec = std::clamp(static_cast<int>(nextGp()), -1, 4096);
+                if (prec < 0) hasPrec = false;
+                ++i;
+            } else {
+                u64 pv = 0;
+                while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') {
+                    pv = std::min<u64>(pv * 10u + static_cast<u64>(fmt[i++] - '0'), 4096u);
+                }
+                prec = static_cast<int>(pv);
+            }
+        }
+        // Parse length modifier safely (map LP64 'l', 'll', 'z', 't' to host 'll')
+        int lengthMod = 0; // -2=hh, -1=h, 0=default, 2=64-bit
+        if (i < fmt.size()) {
+            if (fmt[i] == 'h') {
+                ++i;
+                if (i < fmt.size() && fmt[i] == 'h') { ++i; lengthMod = -2; }
+                else lengthMod = -1;
+            } else if (fmt[i] == 'l') {
+                ++i;
+                if (i < fmt.size() && fmt[i] == 'l') ++i;
+                lengthMod = 2; // LP64: long is 64-bit!
+            } else if (fmt[i] == 'z' || fmt[i] == 't' || fmt[i] == 'j') {
+                ++i;
+                lengthMod = 2;
+            }
+        }
+        if (i >= fmt.size()) break;
+        char conv = fmt[i];
+        if (conv == '%') { out.push_back('%'); continue; }
+        std::string spec = "%" + flags;
+        if (hasWidth) {
+            if (width < 0) { spec.push_back('-'); width = -width; }
+            spec += std::to_string(width);
+        }
+        if (hasPrec) spec += "." + std::to_string(prec);
+
+        if (conv == 'd' || conv == 'i') {
+            if (lengthMod == 2) {
+                spec += "ll"; spec.push_back(conv);
+                appendFormatted(out, spec.c_str(), static_cast<long long>(nextGp()));
+            } else if (lengthMod == -2) {
+                spec.push_back(conv);
+                appendFormatted(out, spec.c_str(), static_cast<int>(static_cast<signed char>(nextGp())));
+            } else if (lengthMod == -1) {
+                spec.push_back(conv);
+                appendFormatted(out, spec.c_str(), static_cast<int>(static_cast<short>(nextGp())));
+            } else {
+                spec.push_back(conv);
+                appendFormatted(out, spec.c_str(), static_cast<int>(nextGp()));
+            }
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            if (lengthMod == 2) {
+                spec += "ll"; spec.push_back(conv);
+                appendFormatted(out, spec.c_str(), static_cast<unsigned long long>(nextGp()));
+            } else if (lengthMod == -2) {
+                spec.push_back(conv);
+                appendFormatted(out, spec.c_str(), static_cast<unsigned int>(static_cast<unsigned char>(nextGp())));
+            } else if (lengthMod == -1) {
+                spec.push_back(conv);
+                appendFormatted(out, spec.c_str(), static_cast<unsigned int>(static_cast<unsigned short>(nextGp())));
+            } else {
+                spec.push_back(conv);
+                appendFormatted(out, spec.c_str(), static_cast<unsigned int>(nextGp()));
+            }
+        } else if (conv == 'p') {
+            out += toHex(nextGp());
+        } else if (conv == 'c') {
+            out.push_back(static_cast<char>(nextGp() & 0xFFu));
+        } else if (conv == 's') {
+            VAddr ptr = nextGp();
+            std::string s = (ptr != 0) ? ctx.mem.readCString(ptr, 4096) : "(null)";
+            if (hasPrec && prec >= 0 && static_cast<std::size_t>(prec) < s.size()) {
+                s.resize(static_cast<std::size_t>(prec));
+            }
+            if (hasWidth && std::abs(width) > static_cast<int>(s.size())) {
+                std::size_t pad = static_cast<std::size_t>(std::abs(width)) - s.size();
+                if (width < 0 || flags.find('-') != std::string::npos) {
+                    out += s;
+                    out.append(pad, ' ');
+                } else {
+                    out.append(pad, ' ');
+                    out += s;
+                }
+            } else {
+                out += s;
+            }
+        } else if (conv == 'f' || conv == 'e' || conv == 'g' || conv == 'F' || conv == 'E' || conv == 'G') {
+            spec.push_back(conv);
+            appendFormatted(out, spec.c_str(), nextFp());
+        } else if (conv == 'n') {
+            // Consume pointer arg safely without writing arbitrary guest memory
+            (void)nextGp();
+        } else {
+            out.push_back('%');
+            out.push_back(conv);
+        }
+    }
+    return out;
+}
+} // namespace
+
 void registerLibSceLibcInternal(HleRegistry& reg) {
     constexpr const char* kMod = "libSceLibcInternal";
 
@@ -334,12 +512,34 @@ void registerLibSceLibcInternal(HleRegistry& reg) {
     });
     reg.registerFunc(kMod, "printf", [](HleContext& ctx, CpuState& cpu) {
         std::string fmt = ctx.mem.readCString(cpu.gpr[RDI]);
+        std::string formatted = formatGuestPrintf(ctx, cpu, fmt, 1);
         {
             std::lock_guard<std::mutex> lock(ctx.ioMutex);
-            ctx.stdoutBuffer += fmt;
+            ctx.stdoutBuffer += formatted;
+            if (ctx.stdoutBuffer.size() > 8192) {
+                ctx.stdoutBuffer.erase(0, ctx.stdoutBuffer.size() - 8192);
+            }
         }
-        LOG_INFO("guest", "%s", fmt.c_str());
-        cpu.gpr[RAX] = fmt.size();
+        LOG_INFO("guest", "%s", formatted.c_str());
+        cpu.gpr[RAX] = formatted.size();
+    });
+    reg.registerFunc(kMod, "sprintf", [](HleContext& ctx, CpuState& cpu) {
+        VAddr dst = cpu.gpr[RDI];
+        std::string fmt = ctx.mem.readCString(cpu.gpr[RSI]);
+        std::string formatted = formatGuestPrintf(ctx, cpu, fmt, 2);
+        if (dst != 0) ctx.mem.writeCString(dst, formatted);
+        cpu.gpr[RAX] = formatted.size();
+    });
+    reg.registerFunc(kMod, "snprintf", [](HleContext& ctx, CpuState& cpu) {
+        VAddr dst = cpu.gpr[RDI];
+        u64 cap = cpu.gpr[RSI];
+        std::string fmt = ctx.mem.readCString(cpu.gpr[RDX]);
+        std::string formatted = formatGuestPrintf(ctx, cpu, fmt, 3);
+        if (dst != 0 && cap > 0) {
+            std::string cut = formatted.substr(0, static_cast<std::size_t>(cap - 1));
+            ctx.mem.writeCString(dst, cut);
+        }
+        cpu.gpr[RAX] = formatted.size();
     });
     reg.registerFunc(kMod, "sinf", [](HleContext&, CpuState& cpu) {
         cpu.xmm[0].setF32At(0, std::sin(cpu.xmm[0].f32At(0)));
@@ -417,6 +617,78 @@ void registerLibSceLibcInternal(HleRegistry& reg) {
     reg.registerFunc(kMod, "__cxa_atexit", [](HleContext&, CpuState& cpu) {
         cpu.gpr[RAX] = 0;
     });
+    reg.registerFunc(kMod, "strcpy", [](HleContext& ctx, CpuState& cpu) {
+        std::string s = ctx.mem.readCString(cpu.gpr[RSI], 65536);
+        if (cpu.gpr[RDI] != 0) ctx.mem.writeCString(cpu.gpr[RDI], s);
+        cpu.gpr[RAX] = cpu.gpr[RDI];
+    });
+    reg.registerFunc(kMod, "strcat", [](HleContext& ctx, CpuState& cpu) {
+        std::string a = ctx.mem.readCString(cpu.gpr[RDI], 65536);
+        std::string b = ctx.mem.readCString(cpu.gpr[RSI], 65536);
+        if (cpu.gpr[RDI] != 0) ctx.mem.writeCString(cpu.gpr[RDI], a + b);
+        cpu.gpr[RAX] = cpu.gpr[RDI];
+    });
+    reg.registerFunc(kMod, "strncat", [](HleContext& ctx, CpuState& cpu) {
+        std::string a = ctx.mem.readCString(cpu.gpr[RDI], 65536);
+        std::string b = ctx.mem.readCString(cpu.gpr[RSI], static_cast<std::size_t>(std::min<u64>(cpu.gpr[RDX], 65536)));
+        if (cpu.gpr[RDI] != 0) ctx.mem.writeCString(cpu.gpr[RDI], a + b);
+        cpu.gpr[RAX] = cpu.gpr[RDI];
+    });
+    reg.registerFunc(kMod, "strncmp", [](HleContext& ctx, CpuState& cpu) {
+        std::size_t n = static_cast<std::size_t>(std::min<u64>(cpu.gpr[RDX], 65536));
+        std::string a = ctx.mem.readCString(cpu.gpr[RDI], n);
+        std::string b = ctx.mem.readCString(cpu.gpr[RSI], n);
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(a.compare(b)));
+    });
+    reg.registerFunc(kMod, "strstr", [](HleContext& ctx, CpuState& cpu) {
+        std::string h = ctx.mem.readCString(cpu.gpr[RDI], 65536);
+        std::string n = ctx.mem.readCString(cpu.gpr[RSI], 4096);
+        auto pos = h.find(n);
+        cpu.gpr[RAX] = (pos == std::string::npos) ? 0 : (cpu.gpr[RDI] + pos);
+    });
+    reg.registerFunc(kMod, "memchr", [](HleContext& ctx, CpuState& cpu) {
+        u64 remaining = std::min<u64>(cpu.gpr[RDX], 1024 * 1024);
+        u8 ch = static_cast<u8>(cpu.gpr[RSI] & 0xFFu);
+        VAddr cur = cpu.gpr[RDI];
+        ctx.ioScratch.resize(kPageSize);
+        while (remaining > 0) {
+            std::size_t pageAvail = static_cast<std::size_t>(kPageSize - (cur & kPageMask));
+            std::size_t chunk = static_cast<std::size_t>(std::min<u64>(remaining, pageAvail));
+            if (!ctx.mem.readBytes(cur, ctx.ioScratch.data(), chunk)) break;
+            const void* found = std::memchr(ctx.ioScratch.data(), ch, chunk);
+            if (found) {
+                cpu.gpr[RAX] = cur + static_cast<u64>(static_cast<const u8*>(found) - ctx.ioScratch.data());
+                return;
+            }
+            if (cur + chunk < cur) break;
+            cur += chunk;
+            remaining -= chunk;
+        }
+        cpu.gpr[RAX] = 0;
+    });
+    reg.registerFunc(kMod, "strtol", [](HleContext& ctx, CpuState& cpu) {
+        std::string s = ctx.mem.readCString(cpu.gpr[RDI], 64);
+        char* end = nullptr;
+        long long v = std::strtoll(s.c_str(), &end, static_cast<int>(cpu.gpr[RDX]));
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], cpu.gpr[RDI] + static_cast<u64>(end - s.c_str()));
+        cpu.gpr[RAX] = static_cast<u64>(v);
+    });
+    reg.registerFunc(kMod, "strtoul", [](HleContext& ctx, CpuState& cpu) {
+        std::string s = ctx.mem.readCString(cpu.gpr[RDI], 64);
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(s.c_str(), &end, static_cast<int>(cpu.gpr[RDX]));
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], cpu.gpr[RDI] + static_cast<u64>(end - s.c_str()));
+        cpu.gpr[RAX] = static_cast<u64>(v);
+    });
+    reg.registerFunc(kMod, "roundf", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF32At(0, std::round(cpu.xmm[0].f32At(0))); });
+    reg.registerFunc(kMod, "fmodf", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF32At(0, std::fmod(cpu.xmm[0].f32At(0), cpu.xmm[1].f32At(0))); });
+    reg.registerFunc(kMod, "sin", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::sin(cpu.xmm[0].f64At(0))); });
+    reg.registerFunc(kMod, "cos", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::cos(cpu.xmm[0].f64At(0))); });
+    reg.registerFunc(kMod, "sqrt", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::sqrt(cpu.xmm[0].f64At(0))); });
+    reg.registerFunc(kMod, "fabs", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::fabs(cpu.xmm[0].f64At(0))); });
+    reg.registerFunc(kMod, "floor", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::floor(cpu.xmm[0].f64At(0))); });
+    reg.registerFunc(kMod, "ceil", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::ceil(cpu.xmm[0].f64At(0))); });
+    reg.registerFunc(kMod, "atan2", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::atan2(cpu.xmm[0].f64At(0), cpu.xmm[1].f64At(0))); });
 }
 
 void registerLibSceSaveData(HleRegistry& reg) {

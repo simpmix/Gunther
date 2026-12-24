@@ -74,6 +74,7 @@ void registerLibSceVideoOut(HleRegistry& reg) {
         ctx.videoOut.vblankCount++;
         ctx.videoOut.lastFlipTimeUs = ctx.elapsedUs();
         ctx.gpu.presentVideoOutBuffer(bufIdx, ctx.videoOut.preferGuestMemory);
+        ctx.signalFlipEvents();
         ctx.pendingVblankFlips.fetch_add(1, std::memory_order_relaxed);
         cpu.gpr[RAX] = SCE_OK;
     });
@@ -107,7 +108,16 @@ void registerLibSceVideoOut(HleRegistry& reg) {
         cpu.gpr[RAX] = SCE_OK;
     });
 
-    reg.registerFunc(kMod, "sceVideoOutAddFlipEvent", [](HleContext&, CpuState& cpu) {
+    reg.registerFunc(kMod, "sceVideoOutAddFlipEvent", [](HleContext& ctx, CpuState& cpu) {
+        // (eq, handle, udata)
+        i32 eqHandle = static_cast<i32>(cpu.gpr[RDI]);
+        bool exists = false;
+        for (i32 cur : ctx.flipEventEqueues) {
+            if (cur == eqHandle) { exists = true; break; }
+        }
+        if (!exists && eqHandle > 0) {
+            ctx.flipEventEqueues.push_back(eqHandle);
+        }
         cpu.gpr[RAX] = SCE_OK;
     });
 }
@@ -152,6 +162,7 @@ void registerLibSceGnmDriver(HleRegistry& reg) {
         ctx.videoOut.vblankCount++;
         ctx.videoOut.lastFlipTimeUs = ctx.elapsedUs();
         ctx.gpu.presentDirect();
+        ctx.signalFlipEvents();
         ctx.pendingVblankFlips.fetch_add(1, std::memory_order_relaxed);
         cpu.gpr[RAX] = SCE_OK;
     });

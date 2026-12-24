@@ -2,6 +2,7 @@
 
 #include "gunther/common/types.h"
 #include "gunther/cpu/x86_64_state.h"
+#include "gunther/diagnostics/flight_recorder.h"
 
 #include <functional>
 #include <set>
@@ -53,11 +54,14 @@ public:
     std::string disassembleAt(VAddr addr, std::size_t* outLen = nullptr) const;
     std::vector<std::pair<VAddr, std::string>> disassembleRange(VAddr startAddr, std::size_t count) const;
 
+    CpuMixStats mixStats() const { return mix_; }
+    void resetMixStats() { mix_ = CpuMixStats{}; }
+
 private:
-    u64 readReg(int reg, int size) const;
-    void writeReg(int reg, int size, u64 val);
-    u64 readRm(int mod, int rm, u64 ea, int size, bool& ok) const;
-    bool writeRm(int mod, int rm, u64 ea, int size, u64 val);
+    u64 readReg(int reg, int size, bool highByte = false) const;
+    void writeReg(int reg, int size, u64 val, bool highByte = false);
+    u64 readRm(int mod, int rm, u64 ea, int size, bool& ok, bool highByte = false) const;
+    bool writeRm(int mod, int rm, u64 ea, int size, u64 val, bool highByte = false);
 
     bool push64(u64 val);
     bool pop64(u64& out);
@@ -91,12 +95,15 @@ private:
                         u8 escOpcode, bool rexB, bool rexX, bool addr32, u8 segOverride);
 
     void fault(const std::string& msg);
+    void fault(const char* msg);
 
     MemoryManager& mem_;
     CpuState state_{};
+    CpuMixStats mix_{};
     HleDispatchFn hleDispatcher_;
     SyscallDispatchFn syscallDispatcher_;
     std::set<VAddr> breakpoints_;
+    bool hasBreakpoints_ = false;
 };
 
 } // namespace gunther

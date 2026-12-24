@@ -5,37 +5,51 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-val ObsidianBg = Color(0xFF090C16)
-val SurfaceCard = Color(0xFF12182B)
-val SurfaceElevated = Color(0xFF1A233E)
-val PsBlue = Color(0xFF3B82FF)
-val PsCyan = Color(0xFF22D3EE)
-val PsViolet = Color(0xFF8B5CF6)
-val EmeraldOk = Color(0xFF34D399)
-val AmberWarn = Color(0xFFFBBF24)
-val RoseErr = Color(0xFFF87171)
-val TextPrimary = Color(0xFFF1F5F9)
-val TextMuted = Color(0xFF94A3B8)
+// Pure OLED monochrome design palette
+val VoidBlack = Color(0xFF000000)
+val CarbonBg = Color(0xFF070707)
+val ObsidianBg = VoidBlack
+val SurfaceCard = Color(0xFF0E0E10)
+val SurfaceElevated = Color(0xFF18181B)
+val Hairline = Color(0xFF27272A)
+val HairlineStrong = Color(0xFF3F3F46)
+val PureWhite = Color(0xFFFFFFFF)
+val OffWhite = Color(0xFFE4E4E7)
+val TextPrimary = Color(0xFFFAFAFA)
+val TextMuted = Color(0xFFA1A1AA)
+val ZincDim = Color(0xFF71717A)
 
-private val GuntherColorScheme = darkColorScheme(
-    primary = PsBlue,
-    onPrimary = Color.White,
-    secondary = PsCyan,
-    onSecondary = Color(0xFF031525),
-    tertiary = PsViolet,
-    background = ObsidianBg,
+// Legacy aliases kept strictly monochrome so every screen stays sleek B&W
+val PsBlue = PureWhite
+val PsCyan = OffWhite
+val PsViolet = TextMuted
+val EmeraldOk = PureWhite
+val AmberWarn = OffWhite
+val RoseErr = PureWhite
+
+private val GuntherMonochromeScheme = darkColorScheme(
+    primary = PureWhite,
+    onPrimary = VoidBlack,
+    secondary = OffWhite,
+    onSecondary = VoidBlack,
+    tertiary = TextMuted,
+    onTertiary = VoidBlack,
+    background = VoidBlack,
     onBackground = TextPrimary,
     surface = SurfaceCard,
     onSurface = TextPrimary,
     surfaceVariant = SurfaceElevated,
     onSurfaceVariant = TextMuted,
-    error = RoseErr
+    outline = HairlineStrong,
+    outlineVariant = Hairline,
+    error = PureWhite,
+    onError = VoidBlack
 )
 
 @Composable
 fun GuntherTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = GuntherColorScheme,
+        colorScheme = GuntherMonochromeScheme,
         content = content
     )
 }

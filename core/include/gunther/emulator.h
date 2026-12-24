@@ -3,6 +3,8 @@
 #include "gunther/audio/audio_mixer.h"
 #include "gunther/common/types.h"
 #include "gunther/cpu/x86_64_cpu.h"
+#include "gunther/diagnostics/flight_recorder.h"
+#include "gunther/emulator/rewind_buffer.h"
 #include "gunther/gpu/gcn_decoder.h"
 #include "gunther/gpu/liverpool_gpu.h"
 #include "gunther/hle/hle_context.h"
@@ -36,9 +38,14 @@ struct EmulatorConfig {
     u32 renderWidth = 640;
     u32 renderHeight = 360;
     u32 targetFps = 60;
+    f32 speedMultiplier = 1.0f; // 0.0f = MAX/Turbo unthrottled
     u64 instructionsPerSlice = 250000;
     bool audioEnabled = true;
     f32 masterVolume = 0.85f;
+    bool rewindEnabled = true;
+    u32 rewindIntervalMs = 1200;
+    bool watchdogEnabled = true;
+    u64 watchdogMaxSpinSteps = 5000000;
     std::string dataRootDir;
     std::string userName = "GuntherPlayer";
 };
@@ -49,9 +56,16 @@ struct TelemetrySnapshot {
     std::string titleId;
     f32 fps = 0.0f;
     f32 mips = 0.0f;
+    f32 speedMultiplier = 1.0f;
+    f32 avgFrameMs = 0.0f;
+    f32 jitterMs = 0.0f;
+    u32 stabilityScore = 100;
+    std::size_t rewindCount = 0;
+    u64 rewindBytes = 0;
     u64 instructionsExecuted = 0;
     u64 framesPresented = 0;
     u64 hleCalls = 0;
+    u64 stubHitsTotal = 0;
     u64 pm4Packets = 0;
     u64 drawCalls = 0;
     u64 primitivesDrawn = 0;
@@ -75,6 +89,9 @@ struct TelemetrySnapshot {
     i32 exitCode = 0;
     std::string faultReason;
     std::string currentDisasm;
+    bool watchdogEnabled = true;
+    u64 guardedFaults = 0;
+    u64 watchdogTriggers = 0;
 };
 
 class Emulator {
@@ -104,6 +121,18 @@ public:
     void reset();
     StepOutcome stepOnce();
 
+    // Runtime controls (thread-safe)
+    void setSpeedMultiplier(f32 multiplier);
+    f32 speedMultiplier() const { return speedMultiplier_.load(std::memory_order_relaxed); }
+    void setRewindConfig(bool enabled, u32 intervalMs = 1200);
+    void setWatchdogEnabled(bool enabled);
+
+    // Time-Travel Rewind Ring Buffer (thread-safe)
+    void captureRewindPoint();
+    Result<u64> rewindSteps(std::size_t steps = 1);
+    std::size_t rewindCount() const;
+    void clearRewind();
+
     // Input & audio
     PadState& pad() { return pad_; }
     AudioMixer& audio() { return audio_; }
@@ -117,9 +146,11 @@ public:
     void copyFrameRGBA(std::vector<u8>& outRgba, u32& outWidth, u32& outHeight, u64& outFrameId) const;
     void setFrameReadyCallback(std::function<void()> cb);
 
-    // Diagnostics / Debugger
+    // Diagnostics / Debugger / Flight Recorder
     EmulatorRunState runState() const { return state_.load(); }
     TelemetrySnapshot telemetry() const;
+    FrameProfilerSnapshot profilerSnapshot() const;
+    DiagnosticsReport diagnosticsReport() const;
     std::vector<std::pair<VAddr, std::string>> disassembleAroundRip(std::size_t count = 12) const;
     std::vector<HleCallTrace> recentHleCalls(std::size_t count = 32) const;
     std::vector<MemoryRegion> memoryRegions() const;
@@ -128,7 +159,7 @@ public:
     // Synchronous bounded execution helper for unit/integration tests
     StepOutcome runSync(u64 maxInstructions);
 
-    // Save / load complete emulator state snapshot (.gstate binary format)
+    // Save / load complete emulator state snapshot (.gstate v2 with CRC32C & zero-page compression; loads v1 too)
     Result<std::vector<u8>> saveStateToMemory() const;
     Result<void> loadStateFromMemory(const u8* data, std::size_t size);
     Result<void> saveStateToFile(const std::string& path) const;
@@ -138,6 +169,12 @@ private:
     void workerLoop();
     void prepareRuntimeEnvironment(const LoadedModule& mod);
     void renderIdleBanner();
+    void updateCpuSnapshotLocked();
+    void recordFrameSample(f32 frameMs, f32 mips);
+    bool pauseWorkerAndWait(bool* outSettled = nullptr) const;
+    void resumeWorkerIfWasRunning(bool wasRunning) const;
+    Result<std::vector<u8>> saveStateUnsafeLocked() const;
+    void captureRewindUnsafe();
 
     EmulatorConfig config_{};
     MemoryManager mem_;
@@ -153,21 +190,44 @@ private:
     std::string loadedDisplayName_;
     std::string loadedTitleId_ = "BREW00000";
 
-    std::atomic<EmulatorRunState> state_{EmulatorRunState::Stopped};
+    mutable std::atomic<EmulatorRunState> state_{EmulatorRunState::Stopped};
     std::atomic<bool> quitWorker_{false};
-    std::atomic<bool> paused_{false};
+    mutable std::atomic<bool> paused_{false};
+    std::atomic<bool> workerInSlice_{false};
+    std::atomic<f32> speedMultiplier_{1.0f};
+    std::atomic<bool> rewindEnabled_{true};
+    std::atomic<u32> rewindIntervalMs_{1200};
+    std::atomic<bool> watchdogEnabled_{true};
     std::thread worker_;
+    mutable std::recursive_mutex opMutex_;
     mutable std::mutex stateMutex_;
-    std::condition_variable cv_;
+    mutable std::mutex syncMutex_;
+    mutable std::condition_variable cv_;
+    mutable std::condition_variable idleCv_;
+    std::atomic<u64> stateGeneration_{0};
+    std::mutex cbMutex_;
     std::function<void()> frameReadyCb_;
 
-    // Telemetry rate accumulators
+    // Rewind ring buffer
+    mutable std::mutex rewindMutex_;
+    RewindBuffer rewind_;
+    u64 lastRewindCaptureMs_ = 0;
+
+    // Thread-safe cached CPU snapshot for race-free UI telemetry polling
     mutable std::mutex teleMutex_;
+    mutable CpuState cachedCpuSnapshot_{};
+    mutable CpuMixStats cachedCpuMix_{};
+    mutable std::string cachedDisasm_;
     mutable u64 lastTeleTimeUs_ = 0;
     mutable u64 lastTeleFrames_ = 0;
     mutable u64 lastTeleInstrs_ = 0;
     mutable f32 smoothedFps_ = 0.0f;
     mutable f32 smoothedMips_ = 0.0f;
+    std::array<f32, FrameProfilerSnapshot::kHistorySize> frameMsHistory_{};
+    std::array<f32, FrameProfilerSnapshot::kHistorySize> mipsHistory_{};
+    std::size_t histHead_ = 0;
+    std::size_t histCount_ = 0;
+    u64 watchdogTriggers_ = 0;
 };
 
 } // namespace gunther

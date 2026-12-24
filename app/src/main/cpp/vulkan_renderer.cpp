@@ -18,12 +18,17 @@ VulkanRenderer::~VulkanRenderer() {
 
 bool VulkanRenderer::attachSurface(ANativeWindow* window) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!window) return false;
+    // If attaching the exact same ANativeWindow, just recreate the swapchain instead of tearing down Vulkan!
+    if (window_ == window && !info_.usingFallback && device_ != VK_NULL_HANDLE) {
+        surfaceDirty_ = true;
+        return true;
+    }
     if (window_) {
         destroyVulkan();
         ANativeWindow_release(window_);
         window_ = nullptr;
     }
-    if (!window) return false;
     ANativeWindow_acquire(window);
     window_ = window;
     info_ = VulkanDeviceInfo{};
@@ -39,6 +44,17 @@ bool VulkanRenderer::attachSurface(ANativeWindow* window) {
     info_.active = true;
     info_.usingFallback = false;
     return true;
+}
+
+void VulkanRenderer::resizeSurface(ANativeWindow* window) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (window && window_ == window && !info_.usingFallback && device_ != VK_NULL_HANDLE) {
+            surfaceDirty_ = true;
+            return;
+        }
+    }
+    attachSurface(window);
 }
 
 void VulkanRenderer::detachSurface() {
@@ -209,11 +225,27 @@ bool VulkanRenderer::createSwapchain() {
     vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice_, surface_, &fmtCount, fmts.data());
 
     VkSurfaceFormatKHR chosen = fmts[0];
+    bool foundBlitCapable = false;
+    VkFormatProperties srcProps{};
+    vkGetPhysicalDeviceFormatProperties(physicalDevice_, VK_FORMAT_R8G8B8A8_UNORM, &srcProps);
+    if ((srcProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == 0) {
+        VLOGW("Device lacks BLIT_SRC support for RGBA8_UNORM; falling back to software present");
+        return false;
+    }
     for (const auto& f : fmts) {
         if (f.format == VK_FORMAT_R8G8B8A8_UNORM || f.format == VK_FORMAT_B8G8R8A8_UNORM) {
-            chosen = f;
-            break;
+            VkFormatProperties dstProps{};
+            vkGetPhysicalDeviceFormatProperties(physicalDevice_, f.format, &dstProps);
+            if (dstProps.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) {
+                chosen = f;
+                foundBlitCapable = true;
+                break;
+            }
         }
+    }
+    if (!foundBlitCapable) {
+        VLOGW("No swapchain format supports BLIT_DST; falling back to software present");
+        return false;
     }
     swapchainFormat_ = chosen.format;
 
@@ -381,28 +413,56 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     if (surfaceDirty_ || swapchain_ == VK_NULL_HANDLE) {
         destroySwapchain();
         if (!createSwapchain()) {
+            VLOGW("Swapchain recreation failed; tearing down Vulkan for software fallback");
+            destroyVulkan();
+            info_.usingFallback = true;
             presentFallbackSoftware(rgba, width, height);
             return;
         }
     }
 
-    if (!ensureSourceImage(width, height)) return;
+    if (!ensureSourceImage(width, height) || !stagingMapped_) {
+        VLOGW("Source image/staging map unavailable; tearing down Vulkan for software fallback");
+        destroyVulkan();
+        info_.usingFallback = true;
+        presentFallbackSoftware(rgba, width, height);
+        return;
+    }
 
-    vkWaitForFences(device_, 1, &inFlightFence_, VK_TRUE, UINT64_MAX);
+    const std::size_t frameBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
+    if (frameBytes > static_cast<std::size_t>(stagingSize_)) return;
+
+    // Bounded fence wait (500ms) avoids permanent deadlock on buggy mobile drivers
+    constexpr u64 kFenceTimeoutNs = 500ULL * 1000ULL * 1000ULL;
+    VkResult waitRes = vkWaitForFences(device_, 1, &inFlightFence_, VK_TRUE, kFenceTimeoutNs);
+    if (waitRes == VK_ERROR_DEVICE_LOST) {
+        VLOGE("Vulkan device lost during fence wait; switching to software fallback");
+        destroyVulkan();
+        info_.usingFallback = true;
+        presentFallbackSoftware(rgba, width, height);
+        return;
+    }
+    if (waitRes != VK_SUCCESS) {
+        surfaceDirty_ = true;
+        return;
+    }
+
     u32 imgIdx = 0;
-    VkResult acq = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, imageAvailableSem_, VK_NULL_HANDLE, &imgIdx);
+    VkResult acq = vkAcquireNextImageKHR(device_, swapchain_, kFenceTimeoutNs, imageAvailableSem_, VK_NULL_HANDLE, &imgIdx);
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         surfaceDirty_ = true;
         return;
     }
+    if (acq == VK_ERROR_DEVICE_LOST) {
+        destroyVulkan();
+        info_.usingFallback = true;
+        presentFallbackSoftware(rgba, width, height);
+        return;
+    }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return;
 
-    vkResetFences(device_, 1, &inFlightFence_);
-
     // Upload RGBA8888 pixels directly into persistently mapped staging buffer
-    if (stagingMapped_) {
-        std::memcpy(stagingMapped_, rgba, static_cast<std::size_t>(stagingSize_));
-    }
+    std::memcpy(stagingMapped_, rgba, frameBytes);
 
     vkResetCommandBuffer(commandBuffer_, 0);
     VkCommandBufferBeginInfo bi{};
@@ -451,8 +511,8 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
 
-    // Clear swapchain image to dark obsidian for letterboxing
-    VkClearColorValue clearCol = {{0.04f, 0.05f, 0.09f, 1.0f}};
+    // Clear swapchain image to pure OLED black for sleek letterboxing
+    VkClearColorValue clearCol = {{0.0f, 0.0f, 0.0f, 1.0f}};
     VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(commandBuffer_, dstImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearCol, 1, &range);
 
@@ -500,7 +560,13 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     si.pCommandBuffers = &commandBuffer_;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &renderFinishedSem_;
+    // Reset fence immediately before guaranteed vkQueueSubmit (never leave fence stuck unsignaled!)
+    vkResetFences(device_, 1, &inFlightFence_);
     if (vkQueueSubmit(graphicsQueue_, 1, &si, inFlightFence_) != VK_SUCCESS) {
+        VLOGE("vkQueueSubmit failed; switching to software fallback to prevent fence deadlock");
+        destroyVulkan();
+        info_.usingFallback = true;
+        presentFallbackSoftware(rgba, width, height);
         return;
     }
 
@@ -514,6 +580,9 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     VkResult pres = vkQueuePresentKHR(graphicsQueue_, &pi);
     if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
         surfaceDirty_ = true;
+    } else if (pres == VK_ERROR_DEVICE_LOST) {
+        destroyVulkan();
+        info_.usingFallback = true;
     }
 }
 

@@ -36,6 +36,7 @@ object EmulatorBridge {
 
     external fun nativeLoadElfBytes(data: ByteArray, displayName: String, titleId: String): String
     external fun nativeAttachSurface(surface: android.view.Surface)
+    external fun nativeSurfaceChanged(surface: android.view.Surface)
     external fun nativeDetachSurface()
     external fun nativeStart()
     external fun nativePause()
@@ -58,4 +59,13 @@ object EmulatorBridge {
     external fun nativeSetFilterLinear(linear: Boolean)
     external fun nativeSaveState(path: String): String
     external fun nativeLoadState(path: String): String
+    external fun nativeSetSpeed(multiplier: Float)
+    external fun nativeSetRewindConfig(enabled: Boolean, intervalMs: Int)
+    external fun nativeRewind(steps: Int): String
+    external fun nativeGetRewindCount(): Int
+    external fun nativeSetWatchdogEnabled(enabled: Boolean)
+    external fun nativeGetDiagnosticsText(): String
+    external fun nativeGetProfilerJson(): String
+    external fun nativeCaptureScreenshotArgb(): IntArray?
+    external fun nativeClearLogs()
 }

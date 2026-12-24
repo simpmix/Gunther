@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace gunther {
 
@@ -42,6 +43,25 @@ struct VideoOutHandle {
     bool preferGuestMemory = true;
 };
 
+struct HleStateSnapshot {
+    VideoOutHandle videoOut{};
+    std::unordered_map<i32, AudioOutPort> audioPorts;
+    i32 nextAudioHandle = 1;
+    bool padInitialized = false;
+    bool padOpen = false;
+    std::unordered_map<u16, bool> loadedSysmodules;
+    std::unordered_map<u32, u64> pthreadKeys;
+    i32 nextPthreadKey = 1;
+    std::unordered_map<VAddr, u64> mutexStates;
+    std::unordered_map<i32, std::string> equeues;
+    std::unordered_map<i32, u64> equeuePendingEvents;
+    std::vector<i32> flipEventEqueues;
+    i32 nextEqueueHandle = 1;
+    bool saveDataInitialized = false;
+    bool appContentInitialized = false;
+    u32 rngState = 0x517CC1B7u;
+};
+
 struct HleContext {
     MemoryManager& mem;
     X86_64Cpu& cpu;
@@ -63,6 +83,7 @@ struct HleContext {
     std::unordered_map<VAddr, u64> mutexStates;
     std::unordered_map<i32, std::string> equeues;
     std::unordered_map<i32, u64> equeuePendingEvents;
+    std::vector<i32> flipEventEqueues;
     i32 nextEqueueHandle = 1;
     bool saveDataInitialized = false;
     bool appContentInitialized = false;
@@ -76,12 +97,24 @@ struct HleContext {
     std::string stdoutBuffer;
     mutable std::mutex ioMutex;
 
+    // Reusable scratch buffers to eliminate per-call allocations in hot HLE paths
+    std::vector<u8> ioScratch;
+    std::vector<f32> audioFloatScratch;
+    std::vector<i16> audioS16Scratch;
+
     // Signal frame paced / flipped callback
     std::atomic<u64> pendingVblankFlips{0};
     u32 frameTargetFps = 60;
 
+    HleContext(MemoryManager& m, X86_64Cpu& c, LiverpoolGpu& g, AudioMixer& a,
+               PadState& p, VirtualFileSystem& v, HleRegistry& r)
+        : mem(m), cpu(c), gpu(g), audio(a), pad(p), vfs(v), registry(r) {}
+
     u64 elapsedUs() const;
     void reset();
+    void signalFlipEvents();
+    HleStateSnapshot captureSnapshot() const;
+    void restoreSnapshot(const HleStateSnapshot& snap);
 };
 
 namespace modules {

@@ -181,7 +181,8 @@ Result<std::vector<u8>> unwrapSelfIfNeeded(const u8* data, std::size_t size, boo
     u64 phOff = readLE64(data + elfHeaderOff + 32);
     u16 phEntSize = readLE16(data + elfHeaderOff + 54);
     u16 phNum = readLE16(data + elfHeaderOff + 56);
-    if (phEntSize < 56 || elfHeaderOff + phOff + static_cast<std::size_t>(phNum) * phEntSize > size) {
+    if (phEntSize < 56 || phNum > 256 || phOff > size - elfHeaderOff ||
+        static_cast<u64>(phNum) * phEntSize > (size - elfHeaderOff - phOff)) {
         return Result<std::vector<u8>>::failure("SELF embedded ELF program headers out of bounds");
     }
 
@@ -199,6 +200,9 @@ Result<std::vector<u8>> unwrapSelfIfNeeded(const u8* data, std::size_t size, boo
         phs[i].memsz = readLE64(p + 40);
         phs[i].align = readLE64(p + 48);
         if (phs[i].filesz > 0) {
+            if (phs[i].offset > 256u * 1024u * 1024u || phs[i].filesz > 256u * 1024u * 1024u) {
+                return Result<std::vector<u8>>::failure("Unwrapped SELF segment exceeds 256 MiB limit");
+            }
             maxEnd = std::max<std::size_t>(maxEnd, static_cast<std::size_t>(phs[i].offset + phs[i].filesz));
         }
     }
@@ -218,10 +222,10 @@ Result<std::vector<u8>> unwrapSelfIfNeeded(const u8* data, std::size_t size, boo
         u64 fileSz = readLE64(e + 16);
         if ((props & 0x800ULL) != 0) {
             u32 phIdx = static_cast<u32>((props >> 20) & 0xFFF);
-            if (phIdx < phNum && fileOff + fileSz <= size) {
+            if (phIdx < phNum && fileOff <= size && fileSz <= size - fileOff) {
                 std::size_t dstOff = static_cast<std::size_t>(phs[phIdx].offset);
                 std::size_t copyLen = static_cast<std::size_t>(std::min<u64>(fileSz, phs[phIdx].filesz));
-                if (dstOff + copyLen <= elf.size()) {
+                if (dstOff <= elf.size() && copyLen <= elf.size() - dstOff) {
                     std::memcpy(elf.data() + dstOff, data + fileOff, copyLen);
                 }
             }
@@ -268,6 +272,11 @@ ElfInspection inspectElfOrSelf(const u8* data, std::size_t size) {
     u64 phOff = readLE64(elf.data() + 32);
     u16 phEntSize = readLE16(elf.data() + 54);
     u16 phNum = readLE16(elf.data() + 56);
+    if (phEntSize < 56 || phNum > 256 || phOff > elf.size() ||
+        static_cast<u64>(phNum) * phEntSize > (elf.size() - phOff)) {
+        insp.error = "Invalid ELF64 program header table";
+        return insp;
+    }
     u16 shNum = readLE16(elf.data() + 60);
     insp.phCount = phNum;
     insp.shCount = shNum;
@@ -373,6 +382,10 @@ Result<LoadedModule> loadElfIntoMemory(const u8* data, std::size_t size,
     u64 phOff = readLE64(elf.data() + 32);
     u16 phEntSize = readLE16(elf.data() + 54);
     u16 phNum = readLE16(elf.data() + 56);
+    if (phEntSize < 56 || phNum > 256 || phOff > elf.size() ||
+        static_cast<u64>(phNum) * phEntSize > (elf.size() - phOff)) {
+        return Result<LoadedModule>::failure("ELF program header table invalid or out of bounds");
+    }
 
     LoadedModule mod;
     mod.name = name;
@@ -401,20 +414,37 @@ Result<LoadedModule> loadElfIntoMemory(const u8* data, std::size_t size,
         mod.programHeaders.push_back(ph);
 
         if (ph.type == kPtLoad && ph.memsz > 0) {
+            if (ph.vaddr + ph.memsz < ph.vaddr || ph.memsz > 512ULL * 1024ULL * 1024ULL) {
+                return Result<LoadedModule>::failure("ELF PT_LOAD segment size overflow or exceeds 512 MiB");
+            }
+            if (ph.filesz > ph.memsz) {
+                return Result<LoadedModule>::failure("ELF PT_LOAD filesz exceeds memsz");
+            }
+            if (ph.filesz > 0 && (ph.offset > elf.size() || ph.filesz > elf.size() - ph.offset)) {
+                return Result<LoadedModule>::failure("ELF PT_LOAD segment file range out of bounds");
+            }
             minVaddr = std::min(minVaddr, ph.vaddr);
             maxVaddr = std::max(maxVaddr, ph.vaddr + ph.memsz);
         } else if (ph.type == kPtSceDynlibData) {
-            dynlibOff = static_cast<std::size_t>(ph.offset);
-            dynlibSz = static_cast<std::size_t>(ph.filesz);
+            if (ph.offset <= elf.size() && ph.filesz <= elf.size() - ph.offset) {
+                dynlibOff = static_cast<std::size_t>(ph.offset);
+                dynlibSz = static_cast<std::size_t>(ph.filesz);
+            }
         }
     }
 
     if (minVaddr == ~0ULL || maxVaddr <= minVaddr) {
         return Result<LoadedModule>::failure("ELF contains no loadable PT_LOAD segments");
     }
+    if (maxVaddr - minVaddr > 512ULL * 1024ULL * 1024ULL) {
+        return Result<LoadedModule>::failure("ELF virtual image span exceeds 512 MiB limit");
+    }
 
     // ET_DYN (PIE / Orbis eboot.bin) gets biased by defaultBase; ET_EXEC uses absolute vaddrs (biased only if 0)
     VAddr loadBias = (elfType == 3 /*ET_DYN*/ || minVaddr < 0x10000ULL) ? defaultBase : 0;
+    if (loadBias + maxVaddr < maxVaddr) {
+        return Result<LoadedModule>::failure("ELF biased address range overflow");
+    }
     mod.loadBias = loadBias;
     mod.baseAddr = loadBias + alignDown(minVaddr, kPageSize);
     mod.imageSize = alignUp(loadBias + maxVaddr, kPageSize) - mod.baseAddr;

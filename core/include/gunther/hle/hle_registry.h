@@ -2,8 +2,11 @@
 
 #include "gunther/common/types.h"
 #include "gunther/cpu/x86_64_state.h"
+#include "gunther/diagnostics/flight_recorder.h"
 
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -51,8 +54,12 @@ public:
     bool isHleAddress(VAddr addr) const;
 
     std::vector<HleCallTrace> recentCalls(std::size_t maxCount = 64) const;
-    u64 totalCalls() const { return totalCalls_; }
-    std::size_t registeredCount() const { return entries_.size(); }
+    std::vector<StubCallSummary> unresolvedStubSummary() const;
+    u64 totalCalls() const { return totalCalls_.load(std::memory_order_relaxed); }
+    std::size_t registeredCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return entries_.size();
+    }
 
     void registerAllOrbisModules();
 
@@ -60,16 +67,18 @@ private:
     VAddr allocateThunkLocked(std::size_t entryIdx);
 
     MemoryManager& mem_;
+    mutable std::mutex mutex_;
     std::vector<HleSymbolEntry> entries_;
     std::unordered_map<std::string, std::size_t> byName_;
     std::unordered_map<std::string, std::size_t> byNid_;
     std::unordered_map<VAddr, std::size_t> byThunk_;
+    std::vector<std::size_t> stubIndices_;
     std::vector<HleCallTrace> callTrace_;
     std::size_t traceHead_ = 0;
     std::size_t traceCount_ = 0;
     static constexpr std::size_t kMaxTraceEntries = 256;
     u64 nextSeq_ = 1;
-    u64 totalCalls_ = 0;
+    std::atomic<u64> totalCalls_{0};
     VAddr nextThunkAddr_ = kHleTrampolineBase;
 };
 

@@ -3,6 +3,7 @@
 #include "gunther/common/types.h"
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -70,23 +71,68 @@ public:
     // Single-lock instruction/burst fetch helper (avoids locking per byte in the CPU loop)
     std::size_t readUpTo(VAddr addr, u8* dst, std::size_t maxBytes) const;
 
-    // Ultra-fast direct-mapped 64-entry Software TLB lookup for the hot CPU interpreter loop.
+    // Ultra-fast direct-mapped 64-entry Software TLB lookup for the single-threaded CPU hot path.
     // Returns host pointer for page (pageIdx), valid until next map/unmap/reset/restore.
     u8* tlbLookup(u64 pageIdx) const {
+        const u64 gen = tlbGen_.load(std::memory_order_acquire);
         const auto& e = tlb_[pageIdx & kTlbMask];
-        if (e.gen == tlbGen_ && e.pageIdx == pageIdx) return e.ptr;
+        if (e.gen == gen && e.pageIdx == pageIdx) return e.ptr;
         return tlbFill(pageIdx);
     }
-    u64 tlbGeneration() const { return tlbGen_; }
+    u64 tlbGeneration() const { return tlbGen_.load(std::memory_order_acquire); }
+
+    // Fast single-thread read/write for the CPU interpreter hot path (falls back to locked path across pages)
+    bool fastReadBytes(VAddr addr, void* dst, std::size_t size) const {
+        if (size == 0) return true;
+        u64 pageOff = addr & kPageMask;
+        if (pageOff + size <= kPageSize) {
+            u8* p = tlbLookup(addr >> 12);
+            if (p) {
+                std::memcpy(dst, p + pageOff, size);
+                return true;
+            }
+            return false;
+        }
+        return readBytes(addr, dst, size);
+    }
+    bool fastWriteBytes(VAddr addr, const void* src, std::size_t size) {
+        if (size == 0) return true;
+        u64 pageOff = addr & kPageMask;
+        if (pageOff + size <= kPageSize) {
+            u8* p = tlbLookup(addr >> 12);
+            if (p) {
+                std::memcpy(p + pageOff, src, size);
+                return true;
+            }
+            return false;
+        }
+        return writeBytes(addr, src, size);
+    }
 
     // Fast raw page pointer for hot CPU/rasterizer paths (valid for remainder of the 4 KiB page)
     u8* getHostPtr(VAddr addr, bool forWrite = false);
     const u8* getHostPtrConst(VAddr addr) const;
 
+    struct HeapBlock {
+        VAddr addr = 0;
+        u64 size = 0;
+        bool used = false;
+    };
+
+    struct MetaSnapshot {
+        std::vector<MemoryRegion> regions;
+        std::vector<DirectAlloc> directAllocs;
+        std::vector<HeapBlock> heapBlocks;
+        VAddr heapCursor = kHeapBase;
+        VAddr directVirtCursor = kDirectMemBase;
+        VAddr flexVirtCursor = kFlexibleMemBase;
+    };
+
     // Save/load state serialization helpers
     struct SerializedState {
         std::vector<MemoryRegion> regions;
         std::vector<DirectAlloc> directAllocs;
+        std::vector<HeapBlock> heapBlocks;
         std::vector<std::pair<u64, std::vector<u8>>> pages; // (pageIdx, 4KiB)
         VAddr heapCursor = kHeapBase;
         VAddr directVirtCursor = kDirectMemBase;
@@ -94,6 +140,8 @@ public:
     };
     SerializedState captureSnapshot() const;
     void restoreSnapshot(const SerializedState& snap);
+    bool queryRegion(VAddr addr, MemoryRegion& out) const;
+    bool fillBytes(VAddr addr, u8 value, u64 size);
 
     template <typename T>
     bool read(VAddr addr, T& out) const {
@@ -127,11 +175,6 @@ private:
         u32 prot = MemProt::RW;
     };
 
-    struct HeapBlock {
-        VAddr addr = 0;
-        u64 size = 0;
-        bool used = false;
-    };
     std::vector<HeapBlock> heapBlocks_;
 
     Page& ensurePageLocked(u64 pageIdx, u32 prot);
@@ -147,11 +190,11 @@ private:
     static constexpr u64 kTlbMask = kTlbSize - 1;
 
     u8* tlbFill(u64 pageIdx) const;
-    void invalidateTlbLocked() { ++tlbGen_; }
+    void invalidateTlbLocked() { tlbGen_.fetch_add(1, std::memory_order_release); }
 
     mutable std::mutex mutex_;
     mutable std::array<TlbEntry, kTlbSize> tlb_{};
-    mutable u64 tlbGen_ = 1;
+    mutable std::atomic<u64> tlbGen_{1};
     std::unordered_map<u64, Page> pages_;
     std::vector<MemoryRegion> regions_;
     std::vector<DirectAlloc> directAllocs_;

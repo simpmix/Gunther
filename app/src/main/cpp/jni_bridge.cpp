@@ -12,6 +12,7 @@
 #include <android/native_window_jni.h>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <jni.h>
 #include <sstream>
 #include <string>
@@ -28,7 +29,7 @@ struct EngineHolder {
     gunther::android::AAudioSink audioSink;
     std::atomic<bool> presentThreadRunning{false};
     std::thread presentThread;
-    gunther::u64 lastPresentedFrameId = 0;
+    std::atomic<gunther::u64> lastPresentedFrameId{0};
 
     EngineHolder() : audioSink(emulator.audio()) {
         gunther::Logger::instance().setCallback([](const gunther::LogEntry& e) {
@@ -58,9 +59,9 @@ struct EngineHolder {
                 gunther::u32 w = 0, h = 0;
                 gunther::u64 fid = 0;
                 emulator.copyFrameRGBA(frameBuf, w, h, fid);
-                if (fid != lastPresentedFrameId && !frameBuf.empty() && w > 0 && h > 0) {
+                if (fid != lastPresentedFrameId.load(std::memory_order_relaxed) && !frameBuf.empty() && w > 0 && h > 0) {
                     renderer.presentFrame(frameBuf.data(), w, h);
-                    lastPresentedFrameId = fid;
+                    lastPresentedFrameId.store(fid, std::memory_order_relaxed);
                 } else {
                     std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 }
@@ -145,7 +146,20 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeAttachSurface(
     if (win) {
         engine().renderer.attachSurface(win);
         ANativeWindow_release(win); // attachSurface holds its own ref
-        engine().lastPresentedFrameId = 0;
+        engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
+        engine().startPresenter();
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSurfaceChanged(
+    JNIEnv* env, jobject, jobject surface) {
+    if (!surface) return;
+    ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
+    if (win) {
+        engine().renderer.resizeSurface(win);
+        ANativeWindow_release(win);
+        engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
         engine().startPresenter();
     }
 }
@@ -182,7 +196,7 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeStop(JNIEnv*, jobject) {
 JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeReset(JNIEnv*, jobject) {
     engine().emulator.reset();
-    engine().lastPresentedFrameId = 0;
+    engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
 }
 
 JNIEXPORT void JNICALL
@@ -221,13 +235,14 @@ JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env, jobject) {
     auto t = engine().emulator.telemetry();
     auto vi = engine().renderer.deviceInfo();
+    auto finiteF = [](float v) -> float { return std::isfinite(v) ? v : 0.0f; };
     std::ostringstream ss;
     ss << "{"
        << "\"state\":" << static_cast<int>(t.state) << ","
        << "\"appName\":\"" << escapeJson(t.appName) << "\","
        << "\"titleId\":\"" << escapeJson(t.titleId) << "\","
-       << "\"fps\":" << t.fps << ","
-       << "\"mips\":" << t.mips << ","
+       << "\"fps\":" << finiteF(t.fps) << ","
+       << "\"mips\":" << finiteF(t.mips) << ","
        << "\"instrs\":" << t.instructionsExecuted << ","
        << "\"frames\":" << t.framesPresented << ","
        << "\"hleCalls\":" << t.hleCalls << ","
@@ -245,12 +260,22 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env
        << "\"rsi\":\"" << gunther::toHex(t.rsi) << "\","
        << "\"rdi\":\"" << gunther::toHex(t.rdi) << "\","
        << "\"memKB\":" << (t.memoryUsedBytes / 1024) << ","
-       << "\"audioPeak\":" << t.audioPeak << ","
+       << "\"audioPeak\":" << finiteF(t.audioPeak) << ","
        << "\"lbR\":" << static_cast<int>(t.lightBar.r) << ","
        << "\"lbG\":" << static_cast<int>(t.lightBar.g) << ","
        << "\"lbB\":" << static_cast<int>(t.lightBar.b) << ","
        << "\"fault\":\"" << escapeJson(t.faultReason) << "\","
        << "\"disasm\":\"" << escapeJson(t.currentDisasm) << "\","
+       << "\"speed\":" << finiteF(t.speedMultiplier) << ","
+       << "\"avgFrameMs\":" << finiteF(t.avgFrameMs) << ","
+       << "\"jitterMs\":" << finiteF(t.jitterMs) << ","
+       << "\"stability\":" << t.stabilityScore << ","
+       << "\"rewindCount\":" << t.rewindCount << ","
+       << "\"rewindKB\":" << (t.rewindBytes / 1024) << ","
+       << "\"stubHits\":" << t.stubHitsTotal << ","
+       << "\"guardedFaults\":" << t.guardedFaults << ","
+       << "\"watchdogHits\":" << t.watchdogTriggers << ","
+       << "\"watchdogEnabled\":" << (t.watchdogEnabled ? "true" : "false") << ","
        << "\"vkDevice\":\"" << escapeJson(vi.deviceName) << "\","
        << "\"vkApi\":\"" << escapeJson(vi.apiVersion) << "\","
        << "\"vkFallback\":" << (vi.usingFallback ? "true" : "false")
@@ -404,8 +429,101 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSaveState(JNIEnv* env, jobje
 JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeLoadState(JNIEnv* env, jobject, jstring path) {
     auto res = engine().emulator.loadStateFromFile(jstrToStd(env, path));
-    if (res) engine().lastPresentedFrameId = 0;
+    if (res) engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
     return env->NewStringUTF(res ? "" : res.error.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetSpeed(JNIEnv*, jobject, jfloat multiplier) {
+    engine().emulator.setSpeedMultiplier(multiplier);
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetRewindConfig(
+    JNIEnv*, jobject, jboolean enabled, jint intervalMs) {
+    engine().emulator.setRewindConfig(enabled == JNI_TRUE, static_cast<gunther::u32>(std::max(250, intervalMs)));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeRewind(JNIEnv* env, jobject, jint steps) {
+    auto res = engine().emulator.rewindSteps(static_cast<std::size_t>(std::max(1, steps)));
+    if (res) {
+        engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
+        return env->NewStringUTF("");
+    }
+    return env->NewStringUTF(res.error.c_str());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetRewindCount(JNIEnv*, jobject) {
+    return static_cast<jint>(engine().emulator.rewindCount());
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetWatchdogEnabled(JNIEnv*, jobject, jboolean enabled) {
+    engine().emulator.setWatchdogEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetDiagnosticsText(JNIEnv* env, jobject) {
+    auto report = engine().emulator.diagnosticsReport();
+    return env->NewStringUTF(report.toText().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetProfilerJson(JNIEnv* env, jobject) {
+    auto p = engine().emulator.profilerSnapshot();
+    auto finiteF = [](float v) -> float { return std::isfinite(v) ? v : 0.0f; };
+    std::ostringstream ss;
+    ss << "{\"count\":" << p.sampleCount
+       << ",\"avgMs\":" << finiteF(p.avgFrameMs)
+       << ",\"p95Ms\":" << finiteF(p.p95FrameMs)
+       << ",\"maxMs\":" << finiteF(p.maxFrameMs)
+       << ",\"jitterMs\":" << finiteF(p.jitterMs)
+       << ",\"stability\":" << p.stabilityScore
+       << ",\"frameMs\":[";
+    for (std::size_t i = 0; i < p.sampleCount; ++i) {
+        if (i > 0) ss << ",";
+        ss << finiteF(p.frameMsHistory[i]);
+    }
+    ss << "],\"mips\":[";
+    for (std::size_t i = 0; i < p.sampleCount; ++i) {
+        if (i > 0) ss << ",";
+        ss << finiteF(p.mipsHistory[i]);
+    }
+    ss << "]}";
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeCaptureScreenshotArgb(JNIEnv* env, jobject) {
+    std::vector<gunther::u8> rgba;
+    gunther::u32 w = 0, h = 0;
+    gunther::u64 fid = 0;
+    engine().emulator.copyFrameRGBA(rgba, w, h, fid);
+    if (rgba.empty() || w == 0 || h == 0 || rgba.size() < static_cast<std::size_t>(w) * h * 4u) {
+        return nullptr;
+    }
+    std::size_t pxCount = static_cast<std::size_t>(w) * h;
+    std::vector<jint> packed(pxCount + 2);
+    packed[0] = static_cast<jint>(w);
+    packed[1] = static_cast<jint>(h);
+    for (std::size_t i = 0; i < pxCount; ++i) {
+        gunther::u32 r = rgba[i * 4 + 0];
+        gunther::u32 g = rgba[i * 4 + 1];
+        gunther::u32 b = rgba[i * 4 + 2];
+        gunther::u32 a = rgba[i * 4 + 3];
+        packed[i + 2] = static_cast<jint>((a << 24) | (r << 16) | (g << 8) | b);
+    }
+    jintArray out = env->NewIntArray(static_cast<jsize>(packed.size()));
+    if (!out) return nullptr;
+    env->SetIntArrayRegion(out, 0, static_cast<jsize>(packed.size()), packed.data());
+    return out;
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeClearLogs(JNIEnv*, jobject) {
+    gunther::Logger::instance().clear();
 }
 
 JNIEXPORT jstring JNICALL

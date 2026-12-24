@@ -1,0 +1,80 @@
+package com.gunther.ps4emu.ui.components
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.gunther.ps4emu.ui.theme.Hairline
+import com.gunther.ps4emu.ui.theme.PureWhite
+import com.gunther.ps4emu.ui.theme.TextMuted
+import com.gunther.ps4emu.ui.theme.VoidBlack
+import kotlin.math.max
+
+@Composable
+fun SparklineChart(
+    label: String,
+    values: List<Float>,
+    readout: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(VoidBlack)
+            .border(1.dp, Hairline, RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(label, color = TextMuted, fontSize = 9.sp, letterSpacing = 1.sp, fontFamily = FontFamily.Monospace)
+            Text(readout, color = PureWhite, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+        }
+        Spacer(Modifier.height(4.dp))
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(26.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            // Subtle baseline grid line
+            drawLine(
+                color = Color(0xFF27272A),
+                start = Offset(0f, h * 0.5f),
+                end = Offset(w, h * 0.5f),
+                strokeWidth = 1f
+            )
+            if (values.size < 2) return@Canvas
+            val safeValues = values.map { if (it.isFinite() && it > 0f) it else 0f }
+            val maxVal = max(safeValues.maxOrNull() ?: 1f, 1f)
+            val stepX = w / (safeValues.size - 1).coerceAtLeast(1)
+            val path = Path()
+            safeValues.forEachIndexed { idx, v ->
+                val x = idx * stepX
+                val y = h - ((v / maxVal).coerceIn(0f, 1f) * (h - 4f)) - 2f
+                if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(
+                path = path,
+                color = PureWhite,
+                style = Stroke(width = 2.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+        }
+    }
+}

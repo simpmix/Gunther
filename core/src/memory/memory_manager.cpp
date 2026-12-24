@@ -65,10 +65,12 @@ VAddr MemoryManager::findFreeSpaceLocked(VAddr base, u64 size, u64 alignment) co
 
 Result<VAddr> MemoryManager::mapRegion(VAddr desiredAddr, u64 size, u32 prot, const std::string& name) {
     if (size == 0) return Result<VAddr>::failure("Cannot map zero-sized region");
+    if (desiredAddr + size < desiredAddr) return Result<VAddr>::failure("Region address range overflow");
     std::lock_guard<std::mutex> lock(mutex_);
 
     VAddr alignedStart = alignDown(desiredAddr, kPageSize);
     u64 endAddr = alignUp(desiredAddr + size, kPageSize);
+    if (endAddr < alignedStart) return Result<VAddr>::failure("Aligned region range overflow");
     u64 alignedSize = endAddr - alignedStart;
 
     if (desiredAddr == 0 || regionOverlapsLocked(alignedStart, alignedSize)) {
@@ -123,9 +125,11 @@ bool MemoryManager::unmapRegion(VAddr addr, u64 size) {
 }
 
 bool MemoryManager::protect(VAddr addr, u64 size, u32 prot) {
+    if (size == 0) return true;
     std::lock_guard<std::mutex> lock(mutex_);
     VAddr start = alignDown(addr, kPageSize);
     VAddr end = alignUp(addr + size, kPageSize);
+    if (end < start) return false;
     for (u64 p = start >> 12; p < (end >> 12); ++p) {
         auto it = pages_.find(p);
         if (it != pages_.end()) {
@@ -133,10 +137,11 @@ bool MemoryManager::protect(VAddr addr, u64 size, u32 prot) {
         }
     }
     for (auto& r : regions_) {
-        if (start < r.start + r.size && r.start < end) {
+        if (r.start >= start && (r.start + r.size) <= end) {
             r.prot = prot;
         }
     }
+    invalidateTlbLocked();
     return true;
 }
 
@@ -286,15 +291,8 @@ u32 MemoryManager::pageProt(VAddr addr) const {
 
 bool MemoryManager::readBytes(VAddr addr, void* dst, std::size_t size) const {
     if (size == 0) return true;
-    u64 pageOff = addr & kPageMask;
-    if (pageOff + size <= kPageSize) {
-        u8* p = tlbLookup(addr >> 12);
-        if (p) {
-            std::memcpy(dst, p + pageOff, size);
-            return true;
-        }
-        return false;
-    }
+    if (!dst) return false;
+    if (addr + size < addr) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     u8* out = static_cast<u8*>(dst);
     std::size_t remaining = size;
@@ -315,16 +313,8 @@ bool MemoryManager::readBytes(VAddr addr, void* dst, std::size_t size) const {
 
 bool MemoryManager::writeBytes(VAddr addr, const void* src, std::size_t size) {
     if (size == 0) return true;
-    u64 pageOff = addr & kPageMask;
-    if (pageOff + size <= kPageSize) {
-        u8* p = tlbLookup(addr >> 12);
-        if (p) {
-            std::memcpy(p + pageOff, src, size);
-            return true;
-        }
-        lastFaultAddr_ = addr;
-        return false;
-    }
+    if (!src) return false;
+    if (addr + size < addr) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     const u8* in = static_cast<const u8*>(src);
     std::size_t remaining = size;
@@ -346,8 +336,42 @@ bool MemoryManager::writeBytes(VAddr addr, const void* src, std::size_t size) {
     return true;
 }
 
+bool MemoryManager::fillBytes(VAddr addr, u8 value, u64 size) {
+    if (size == 0) return true;
+    if (addr + size < addr) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    u64 remaining = size;
+    VAddr cur = addr;
+    while (remaining > 0) {
+        u64 pageIdx = cur >> 12;
+        u64 pageOff = cur & kPageMask;
+        u64 chunk = std::min<u64>(remaining, kPageSize - pageOff);
+        auto it = pages_.find(pageIdx);
+        if (it == pages_.end()) {
+            lastFaultAddr_ = cur;
+            return false;
+        }
+        std::memset(it->second.data->data() + pageOff, value, static_cast<std::size_t>(chunk));
+        cur += chunk;
+        remaining -= chunk;
+    }
+    return true;
+}
+
+bool MemoryManager::queryRegion(VAddr addr, MemoryRegion& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& r : regions_) {
+        if (addr >= r.start && addr < r.start + r.size) {
+            out = r;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MemoryManager::zeroRange(VAddr addr, u64 size) {
     if (size == 0) return true;
+    if (addr + size < addr) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     u64 remaining = size;
     VAddr cur = addr;
@@ -366,6 +390,7 @@ bool MemoryManager::zeroRange(VAddr addr, u64 size) {
 
 bool MemoryManager::copyWithin(VAddr dst, VAddr src, u64 size) {
     if (size == 0 || dst == src) return true;
+    if (size > 64ULL * 1024ULL * 1024ULL || dst + size < dst || src + size < src) return false;
     std::vector<u8> tmp(static_cast<std::size_t>(size));
     if (!readBytes(src, tmp.data(), tmp.size())) return false;
     return writeBytes(dst, tmp.data(), tmp.size());
@@ -378,8 +403,8 @@ u8* MemoryManager::tlbFill(u64 pageIdx) const {
     u8* ptr = it->second.data->data();
     auto& e = tlb_[pageIdx & kTlbMask];
     e.pageIdx = pageIdx;
-    e.gen = tlbGen_;
     e.ptr = ptr;
+    e.gen = tlbGen_.load(std::memory_order_acquire);
     return ptr;
 }
 
@@ -410,6 +435,7 @@ MemoryManager::SerializedState MemoryManager::captureSnapshot() const {
     SerializedState snap;
     snap.regions = regions_;
     snap.directAllocs = directAllocs_;
+    snap.heapBlocks = heapBlocks_;
     snap.heapCursor = heapCursor_;
     snap.directVirtCursor = directVirtCursor_;
     snap.flexVirtCursor = flexVirtCursor_;
@@ -425,6 +451,7 @@ void MemoryManager::restoreSnapshot(const SerializedState& snap) {
     pages_.clear();
     regions_ = snap.regions;
     directAllocs_ = snap.directAllocs;
+    heapBlocks_ = snap.heapBlocks;
     heapCursor_ = snap.heapCursor;
     directVirtCursor_ = snap.directVirtCursor;
     flexVirtCursor_ = snap.flexVirtCursor;
@@ -455,11 +482,27 @@ const u8* MemoryManager::getHostPtrConst(VAddr addr) const {
 
 std::string MemoryManager::readCString(VAddr addr, std::size_t maxLen) const {
     std::string out;
-    out.reserve(64);
-    for (std::size_t i = 0; i < maxLen; ++i) {
-        u8 ch = 0;
-        if (!read(addr + i, ch) || ch == 0) break;
-        out.push_back(static_cast<char>(ch));
+    if (maxLen == 0) return out;
+    out.reserve(std::min<std::size_t>(maxLen, 64));
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t remaining = maxLen;
+    VAddr cur = addr;
+    while (remaining > 0) {
+        if (cur < addr) break;
+        u64 pageOff = cur & kPageMask;
+        auto it = pages_.find(cur >> 12);
+        if (it == pages_.end()) break;
+        const u8* p = it->second.data->data() + pageOff;
+        std::size_t avail = std::min<std::size_t>(remaining, static_cast<std::size_t>(kPageSize - pageOff));
+        const void* nul = std::memchr(p, 0, avail);
+        if (nul) {
+            std::size_t len = static_cast<std::size_t>(static_cast<const u8*>(nul) - p);
+            out.append(reinterpret_cast<const char*>(p), len);
+            break;
+        }
+        out.append(reinterpret_cast<const char*>(p), avail);
+        cur += avail;
+        remaining -= avail;
     }
     return out;
 }

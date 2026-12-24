@@ -24,6 +24,8 @@ public:
 
     // Push interleaved stereo float samples (-1..1)
     std::size_t pushFloatStereo(const f32* samples, std::size_t frameCount);
+    // Push mono float samples (upmixed to stereo)
+    std::size_t pushFloatMono(const f32* samples, std::size_t frameCount);
     // Push interleaved stereo S16 PCM samples
     std::size_t pushS16Stereo(const i16* samples, std::size_t frameCount);
     // Push mono S16 PCM samples (upmixed to stereo)
@@ -44,6 +46,10 @@ private:
     std::atomic<f32> masterVolume_{0.85f};
     std::atomic<u64> underruns_{0};
     std::atomic<f32> peak_{0.0f};
+    std::atomic<bool> resetting_{false};
+    std::atomic<u32> activeOps_{0};
+    f32 lastSampleL_ = 0.0f;
+    f32 lastSampleR_ = 0.0f;
 };
 
 } // namespace gunther

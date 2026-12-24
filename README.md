@@ -1,12 +1,12 @@
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v2.1.0-3B82FF)
-![APK Size](https://img.shields.io/badge/APK%20size-3.19%20MiB-10B981)
-![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-10B981)
-![License](https://img.shields.io/badge/license-MIT-8B5CF6)
+![Version](https://img.shields.io/badge/release-v3.0.0-000000)
+![APK Size](https://img.shields.io/badge/APK%20size-3.38%20MiB-18181B)
+![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
+![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
-**Gunther** is a clean-room C++20 PlayStation 4 (Orbis OS) emulator core and Android application featuring a Kotlin / Jetpack Compose UI, Vulkan 1.1+ swapchain presenter, AAudio 48 kHz stereo sink, x86-64/SSE4.1/BMI1 CPU interpreter, Orbis SHA-1 NID dynamic linker, 12 HLE modules, AMD GCN 1.1 PM4 command processor, GCN-to-GLSL 450 shader IR lifter, binary `.gstate` save/load states, and bundled x86-64 Orbis homebrew demos.
+**Gunther** is a clean-room C++20 PlayStation 4 (Orbis OS) emulator core and **OLED black-and-white** Android application featuring a Kotlin / Jetpack Compose UI, hardened Vulkan 1.1+ swapchain presenter, AAudio 48 kHz stereo sink with underrun fade-out, x86-64/SSE4.1/BMI1 CPU interpreter, Orbis SHA-1 NID dynamic linker, 12 HLE modules, AMD GCN 1.1 PM4 command processor, cached GCN-to-GLSL 450 shader IR lifter, **Time-Travel Rewind Ring Buffer**, **CRC32C-verified `.gstate` v2 save states**, **Orbis Flight Recorder & Stability Doctor**, **live sparkline frame profiler**, **execution watchdog**, and bundled x86-64 Orbis homebrew demos.
 
 > **Honest Scope:** Gunther executes **unencrypted x86-64 Orbis ELF64 and fSELF homebrew binaries** and inspects `PARAM.SFO` / `\x7FCNT` PKG containers. It does **not** decrypt or run encrypted commercial retail PS4 AAA games, and does not yet include an x86-64 → ARM64 JIT recompiler or full GCN 1.1 ISA → SPIR-V compiler pipeline. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the exact breakdown.
 
@@ -45,17 +45,23 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ---
 
-## Key Features & Optimizations (v2.1.0)
+## Key Features & Innovations (v3.0.0)
 
-- **Ultra-Lean Android Release APK:** **3.19 MiB** (`3,345,583 bytes`) — reduced by **94.3%** from v2.0.0's 55.55 MiB by replacing the ~16 MB `material-icons-extended` dependency with inline vector glyphs (`GuntherIcons.kt`), enabling R8 minification + resource shrinking, `-O3 -ffunction-sections -fdata-sections -Wl,--gc-sections`, and compressed native libraries (`libgunther.so`: 218 KB compressed on `arm64-v8a`, 227 KB on `x86_64`).
-- **Measured Performance (`-O3`, 64-entry Software TLB, Zero-Copy Fetch & Prefix LUT):**
+- **Lean Monochrome Android Release APK:** **3.38 MiB** (`3,544,871 bytes`) — `libgunther.so`: 294 KiB compressed on `arm64-v8a`, 306 KiB on `x86_64`, R8 minified + resource shrunk.
+- **Sleek Pure Black-and-White OLED UI:** `#000000`/`#FFFFFF` aesthetic with hairline dividers, segmented Inspector tabs (`BIN` | `NID` | `GCN` | `MEM` | `DOCTOR`), Library filters, smoked-glass DualShock 4 overlay (preserving live `scePadSetLightBar` strip), monochrome prism icon, and persistent `SharedPreferences` settings.
+- **Time-Travel Rewind Ring Buffer:** Automatic copy-on-write deduplicated 4 KiB page snapshots (zero pages stored as `nullptr`) enabling instant rollback mid-gameplay or fault recovery.
+- **CRC32C `.gstate` v2 Save States & Auto-Save Resume:** Atomic write-then-rename, zero-page compression, full CPU/memory/heap/GPU/HLE persistence (v1 compatible), tamper rejection, and automatic `.auto.gstate` + PNG thumbnail on exit / system Back gesture.
+- **Orbis Flight Recorder, Live Sparkline Profiler & Watchdog:** Rolling 60-sample frame latency/MIPS sparklines inside the HUD, `avg`/`p95`/`max`/`jitter` metrics, unresolved NID stub tracker, PM4 opcode histogram, `A+`–`F` stability grade, copyable report, speed cycle (`0.5x`/`1x`/`2x`/`MAX`), and tight-spin runaway loop watchdog.
+- **97/97 Passing Host C++20 Tests & Benchmarks (`-O3`, Clang 23.1.8, Intel Core i7-8665U @ 1.90GHz):**
 
-| Homebrew ELF | Workload | Throughput (i7-8665U host) |
-| :--- | :--- | :---: |
-| `orbis_starfield.elf` | PM4 `IT_INDIRECT_BUFFER` + `IT_DRAW_INDEX_2` + `EOP` (320×180) | **4,979 FPS** |
-| `orbis_cube.elf` | PM4 `IT_DRAW_INDEX_AUTO` + SSE2 3D cube (320×180) | **2,448 FPS** |
-| `orbis_selftest.elf` | Pixel-by-pixel x86-64 software framebuffer (160×90) | **21.5 MIPS (38.8 FPS)** |
-| `orbis_plasma.elf` | Pixel-by-pixel x86-64 plasma + live audio synth (160×90) | **17.2 MIPS (41.3 FPS)** |
+| Homebrew ELF | Workload | `gunther_tests` (200k / 1.2M instrs, warmed) | A/B `bench.exe` Median (2M / 5M instrs, v3 vs v2.1.0) |
+| :--- | :--- | :---: | :---: |
+| `orbis_starfield.elf` | PM4 `IT_INDIRECT_BUFFER` + batched `IT_DRAW_INDEX_2` + `EOP` (320×180) | **4,425–4,436 FPS** (`1.69 MIPS`) | **4,695 FPS** (`1.79 MIPS`) vs `4,593 FPS` |
+| `orbis_cube.elf` | PM4 `IT_DRAW_INDEX_AUTO` + SSE2 3D cube (320×180) | **2,400–2,820 FPS** (`2.70–3.17 MIPS`) | **2,744 FPS** (`3.09 MIPS`) vs `2,854 FPS` |
+| `orbis_selftest.elf` | Pixel-by-pixel x86-64 software framebuffer (guest 160×90, host 320×180) | **15.04–17.92 MIPS** (`37.6–44.8 FPS`) | **18.67 MIPS** (`33.6 FPS`) vs `19.43 MIPS` |
+| `orbis_plasma.elf` | Pixel-by-pixel x86-64 plasma + live audio synth (guest 160×90, host 320×180) | **13.86–19.30 MIPS** (`34.7–48.2 FPS`) | **15.39 MIPS** (`36.9 FPS`) vs `16.18 MIPS` |
+
+*(5-round alternating A/B test comparing v3 — after fixing the v3 `IMUL` `__int128`, cold `fault(const char*)`, and out-of-line `readReg`/`mod==3` regressions — against `HEAD`/v2.1.0 compiled with identical Clang 23.1.8 `-O3` flags shows parity within ~4% laptop turbo/scheduler variance: v3 ranges `4,318–4,868 FPS` starfield, `2,462–2,855 FPS` cube, `15.12–21.26 MIPS` selftest, `14.04–19.18 MIPS` plasma vs v2.1.0 ranges `3,807–5,042 FPS`, `2,694–2,966 FPS`, `17.66–22.24 MIPS`, `14.34–18.81 MIPS`. On a cold/throttled ~1.5 GHz battery clock, **both** v3 and v2.1.0 drop proportionally (e.g., `~2,424–2,863 FPS` starfield, `~1,618–1,838 FPS` cube, `~10.4–11.3 MIPS` selftest, `~8.2–8.4 MIPS` plasma). `gunther_tests` also runs shorter instruction budgets than `bench.exe` — 200k vs 2M for cube/starfield and 1.2M vs 5M for selftest/plasma — and `selftest` averages more frames/M instructions early in its 1.2M window.)*
 
 - **x86-64 CPU Interpreter (`core/src/cpu/x86_64_cpu.cpp`)**
   - Direct-mapped 64-entry Software TLB (`MemoryManager::tlbLookup`), zero-copy instruction fetch pointer, and O(1) `kLegacyPrefix[256]` lookup table
@@ -77,8 +83,8 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
   - Parses AMD GCN 1.1 PM4 Type-3 packets: `IT_SET_CONFIG_REG`, `IT_SET_CONTEXT_REG`, `IT_SET_SH_REG`, `IT_SET_UCONFIG_REG`, `IT_INDEX_TYPE`, `IT_DRAW_INDEX_AUTO`, `IT_DRAW_INDEX_2`, `IT_INDIRECT_BUFFER` chaining, `IT_DMA_DATA`, `IT_EVENT_WRITE_EOP` fence writeback, `IT_RELEASE_MEM`, `IT_CLEAR_STATE`
   - Depth-buffered RGBA8888 software rasterizer + `VideoOut` guest framebuffer copy (`R8G8B8A8` & `B8G8R8A8`)
   - Clean-room GCN 1.1 disassembler + **GLSL 450 shader IR lifter** (`translateGcnToGlsl`)
-- **Binary Save / Load States (`.gstate`)**
-  - Full CPU register/XMM/RIP/TLS, memory page table, heap cursor, and lightbar snapshots callable from C++ and from the Android top toolbar (`Save` / `Load`)
+- **Binary Save / Load States (`.gstate` v2, v1 compatible)**
+  - Castagnoli CRC32C-verified, zero-page-compressed, atomic write-then-rename snapshots of CPU registers/XMM/RIP/TLS, memory pages & allocator metadata, GPU registers/backbuffer, DS4 lightbar, and HLE handles — callable from C++ and from the Android top toolbar (`Save` / `Load`)
 - **Android App (`app/`)**
   - Vulkan 1.1+ swapchain presenter with selectable **Linear (Smooth)** / **Nearest (Crisp)** scaling filter and graceful `ANativeWindow_lock` fallback
   - Low-latency AAudio 48 kHz stereo float output sink
@@ -102,10 +108,10 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ## Installing on Android
 
-1. Download `Gunther-PS4-Android-v2.1.0.apk` (**3.19 MiB**) from the [Releases](https://github.com/simpmix/Gunther/releases) page (or build from source below).
+1. Build from source below (output: `app/build/outputs/apk/release/app-release.apk`, **3.38 MiB**), or grab the latest published build from [Releases](https://github.com/simpmix/Gunther/releases).
 2. Sideload via ADB or file manager on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`):
    ```bash
-   adb install -r Gunther-PS4-Android-v2.1.0.apk
+   adb install -r app/build/outputs/apk/release/app-release.apk
    ```
 3. Launch one of the 4 bundled homebrew demos immediately, or tap **Load ELF / SELF / PKG** to run an unencrypted Orbis executable or inspect a `.pkg` / `.sfo` file.
 

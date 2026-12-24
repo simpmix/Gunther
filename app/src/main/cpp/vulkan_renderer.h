@@ -33,6 +33,7 @@ public:
     ~VulkanRenderer();
 
     bool attachSurface(ANativeWindow* window);
+    void resizeSurface(ANativeWindow* window);
     void detachSurface();
     void presentFrame(const u8* rgba, u32 width, u32 height);
     void setFilterLinear(bool linear);

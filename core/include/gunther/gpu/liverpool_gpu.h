@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gunther/common/types.h"
+#include "gunther/diagnostics/flight_recorder.h"
 #include "gunther/gpu/pm4_types.h"
 
 #include <array>
@@ -33,6 +34,21 @@ struct DisplayBuffer {
     u32 height = 0;
     u32 pitch = 0;
     u32 pixelFormat = 0; // 0x80000000 = B8G8R8A8_SRGB, 0x80002200 = R8G8B8A8_SRGB
+};
+
+struct GpuStateSnapshot {
+    u32 fbWidth = 640;
+    u32 fbHeight = 360;
+    std::vector<u32> backBuffer;
+    std::vector<f32> depthBuffer;
+    std::array<u32, 0x400> configRegs{};
+    std::array<u32, 0x400> contextRegs{};
+    std::array<u32, 0x200> shRegs{};
+    std::array<u32, 0x400> uconfigRegs{};
+    std::array<DisplayBuffer, 16> displayBuffers{};
+    u32 numInstances = 1;
+    u32 indexType = 0;
+    u32 lastClearColor = 0xFF141824u;
 };
 
 // Liverpool (AMD GCN 1.1) command processor + depth-buffered software rasterizer
@@ -74,11 +90,17 @@ public:
     u32 contextReg(u32 offset) const;
     u32 shReg(u32 offset) const;
 
+    // Flight Recorder PM4 opcode histogram & save-state snapshot
+    std::vector<Pm4OpStat> topPm4Opcodes(std::size_t maxCount = 8) const;
+    GpuStateSnapshot captureSnapshot() const;
+    void restoreSnapshot(const GpuStateSnapshot& snap);
+
 private:
     void executePacket(u32 opcode, const u32* payload, u32 count, int depth);
     void executeDrawAuto(u32 vertexCount, u32 primitiveType);
     void rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, const GpuVertex& v2, bool depthTest);
     void rasterizeLine(const GpuVertex& v0, const GpuVertex& v1);
+    void computeScissorLocked(i32& minX, i32& minY, i32& maxX, i32& maxY) const;
     void swapToFrontLocked();
 
     MemoryManager& mem_;
@@ -90,8 +112,12 @@ private:
     std::vector<u8> frontBuffer_; // RGBA8888 bytes
     // Persistent scratch buffers to eliminate per-frame / per-draw heap allocations
     std::vector<u32> pm4Scratch_;
+    std::array<std::vector<u32>, 9> ibScratch_;
+    std::vector<u8> indexScratch_;
+    std::vector<GpuVertex> vbScratch_;
     std::vector<GpuVertex> vertexScratch_;
     std::vector<u32> rowScratch_;
+    std::array<u64, 256> pm4OpcodeCounts_{};
     u64 frontFrameId_ = 0;
     u32 frontWidth_ = kDefaultWidth;
     u32 frontHeight_ = kDefaultHeight;

@@ -52,14 +52,14 @@ Result<SfoDocument> parseSfo(const u8* data, std::size_t size) {
         u32 dataOff = readLE32(rec + 12);
 
         std::size_t absKey = static_cast<std::size_t>(keyTableStart) + keyOff;
-        if (absKey >= size) continue;
+        if (absKey < keyTableStart || absKey >= size) continue;
         std::string key;
         while (absKey < size && data[absKey] != 0 && key.size() < 256) {
             key.push_back(static_cast<char>(data[absKey++]));
         }
 
         std::size_t absData = static_cast<std::size_t>(dataTableStart) + dataOff;
-        if (absData > size) continue;
+        if (absData < dataTableStart || absData > size) continue;
         std::size_t avail = size - absData;
         std::size_t copyLen = dataLen <= avail ? dataLen : avail;
         if (dataMaxLen > 0 && copyLen > dataMaxLen && dataMaxLen <= avail) {

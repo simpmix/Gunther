@@ -1,8 +1,12 @@
 #include "gunther/gpu/gcn_decoder.h"
+#include "gunther/common/crc32c.h"
 #include "gunther/common/endian.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 namespace gunther {
 
@@ -98,12 +102,67 @@ bool srcUsesLiteral(u32 src) {
     return src == 255u;
 }
 
+const char* sopcName(u32 op) {
+    switch (op) {
+        case 0: return "s_cmp_eq_i32";
+        case 1: return "s_cmp_lg_i32";
+        case 2: return "s_cmp_gt_i32";
+        case 3: return "s_cmp_ge_i32";
+        case 4: return "s_cmp_lt_i32";
+        case 5: return "s_cmp_le_i32";
+        case 6: return "s_cmp_eq_u32";
+        case 7: return "s_cmp_lg_u32";
+        default: return "s_sopc_op";
+    }
+}
+
+const char* vop3Name(u32 op) {
+    switch (op) {
+        case 320: return "v_mad_f32";
+        case 321: return "v_mad_i32_i24";
+        case 324: return "v_fma_f32";
+        case 325: return "v_fma_f64";
+        case 330: return "v_min3_f32";
+        case 331: return "v_max3_f32";
+        case 340: return "v_med3_f32";
+        default: return "v_vop3_op";
+    }
+}
+
+struct ShaderCacheEntry {
+    std::vector<u8> code;
+    std::size_t maxInstructions = 0;
+    GcnShaderSummary summary;
+    std::string glsl;
+};
+std::mutex g_shaderCacheMutex;
+std::unordered_map<u64, ShaderCacheEntry> g_shaderCache;
+
+bool cacheEntryMatches(const ShaderCacheEntry& e, const u8* code, std::size_t sizeBytes, std::size_t maxInstructions) {
+    return e.maxInstructions == maxInstructions &&
+           e.code.size() == sizeBytes &&
+           std::memcmp(e.code.data(), code, sizeBytes) == 0;
+}
+
 } // namespace
 
 GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::size_t maxInstructions) {
+    if (!code || sizeBytes < 4) {
+        GcnShaderSummary empty;
+        empty.totalBytes = sizeBytes;
+        return empty;
+    }
+    const u64 cacheKey = fnv1a64(code, sizeBytes) ^ (static_cast<u64>(maxInstructions) << 32) ^ static_cast<u64>(sizeBytes);
+    {
+        std::lock_guard<std::mutex> lock(g_shaderCacheMutex);
+        auto it = g_shaderCache.find(cacheKey);
+        if (it != g_shaderCache.end() && cacheEntryMatches(it->second, code, sizeBytes, maxInstructions)) {
+            return it->second.summary;
+        }
+    }
+
     GcnShaderSummary summary;
     summary.totalBytes = sizeBytes;
-    if (!code || sizeBytes < 4) return summary;
 
     std::size_t pos = 0;
     char buf[128];
@@ -125,6 +184,20 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             info.disassembly = buf;
             if (op == 1) summary.hasEndPgm = true;
             if (op >= 2 && op <= 9) summary.branches++;
+        } else if ((w0 & 0xFF800000u) == 0xBF000000u) {
+            // SOPC: [22:16] op, [15:8] ssrc1, [7:0] ssrc0
+            u32 op = (w0 >> 16) & 0x7Fu;
+            u32 ssrc1 = (w0 >> 8) & 0xFFu;
+            u32 ssrc0 = w0 & 0xFFu;
+            if ((srcUsesLiteral(ssrc0) || srcUsesLiteral(ssrc1)) && pos + 8 <= sizeBytes) {
+                info.word1 = readLE32(code + pos + 4);
+                info.sizeBytes = 8;
+            }
+            info.encoding = "SOPC";
+            info.mnemonic = sopcName(op);
+            std::snprintf(buf, sizeof(buf), "%s src(%u), src(%u)", info.mnemonic.c_str(), ssrc0, ssrc1);
+            info.disassembly = buf;
+            summary.aluOps++;
         } else if ((w0 & 0xFF800000u) == 0xBE800000u) {
             // SOP1: [22:16] sdst, [15:8] op, [7:0] ssrc0
             u32 sdst = (w0 >> 16) & 0x7Fu;
@@ -234,9 +307,13 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             u32 vdst = w0 & 0xFFu;
             u32 op = (w0 >> 17) & 0x1FFu;
             info.encoding = "VOP3";
-            info.mnemonic = "v_vop3_op";
+            info.mnemonic = vop3Name(op);
             summary.maxVgpr = std::max(summary.maxVgpr, vdst);
-            std::snprintf(buf, sizeof(buf), "v_vop3_%u v%u, ...", op, vdst);
+            u32 s0 = info.word1 & 0x1FFu;
+            u32 s1 = (info.word1 >> 9) & 0x1FFu;
+            u32 s2 = (info.word1 >> 18) & 0x1FFu;
+            std::snprintf(buf, sizeof(buf), "%s v%u, src(%u), src(%u), src(%u)",
+                          info.mnemonic.c_str(), vdst, s0, s1, s2);
             info.disassembly = buf;
             summary.aluOps++;
         } else if ((w0 & 0xFC000000u) == 0xE0000000u && pos + 8 <= sizeBytes) {
@@ -290,10 +367,26 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
         if (summary.hasEndPgm) break;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(g_shaderCacheMutex);
+        if (g_shaderCache.size() >= 64) g_shaderCache.clear();
+        g_shaderCache[cacheKey] = ShaderCacheEntry{std::vector<u8>(code, code + sizeBytes), maxInstructions, summary, {}};
+    }
     return summary;
 }
 
 std::string translateGcnToGlsl(const u8* code, std::size_t sizeBytes, std::size_t maxInstructions) {
+    if (!code || sizeBytes < 4) {
+        return "#version 450\n// Empty GCN shader\nvoid main() {}\n";
+    }
+    const u64 cacheKey = fnv1a64(code, sizeBytes) ^ (static_cast<u64>(maxInstructions) << 32) ^ static_cast<u64>(sizeBytes);
+    {
+        std::lock_guard<std::mutex> lock(g_shaderCacheMutex);
+        auto it = g_shaderCache.find(cacheKey);
+        if (it != g_shaderCache.end() && cacheEntryMatches(it->second, code, sizeBytes, maxInstructions) && !it->second.glsl.empty()) {
+            return it->second.glsl;
+        }
+    }
     GcnShaderSummary s = analyzeGcnShader(code, sizeBytes, maxInstructions);
     std::string out;
     out += "#version 450\n";
@@ -345,9 +438,15 @@ std::string translateGcnToGlsl(const u8* code, std::size_t sizeBytes, std::size_
             u32 op = (w >> 23) & 0x7Fu;
             u32 s0 = w & 15u;
             u32 s1 = (w >> 8) & 15u;
-            const char* sym = (op == 0 || op == 2) ? "+" : (op == 1 || op == 3) ? "-" : (op == 14) ? "&" : (op == 16) ? "|" : (op == 18) ? "^" : "+";
+            const char* sym = (op == 0 || op == 2) ? "+" : (op == 1 || op == 3) ? "-" : (op == 14) ? "&" : (op == 16) ? "|" : (op == 18) ? "^" : (op == 30) ? "<<" : (op == 32) ? ">>" : (op == 38) ? "*" : "+";
             std::snprintf(line, sizeof(line), "    s[%u] = s[%u] %s s[%u]; // %s\n", sdst, s0, sym, s1, ins.mnemonic.c_str());
             out += line;
+        } else if (ins.encoding == "VOP3" && (ins.mnemonic == "v_mad_f32" || ins.mnemonic == "v_fma_f32")) {
+            u32 vdst = ins.word0 & 15u;
+            std::string a = fmtSrcF(ins.word1 & 0x1FFu);
+            std::string b = fmtSrcF((ins.word1 >> 9) & 0x1FFu);
+            std::string c = fmtSrcF((ins.word1 >> 18) & 0x1FFu);
+            out += "    v[" + std::to_string(vdst) + "].x = fma(" + a + ", " + b + ", " + c + "); // " + ins.mnemonic + "\n";
         } else if (ins.encoding == "VOP2") {
             u32 op = (w >> 25) & 0x3Fu;
             u32 vdst = (w >> 17) & 15u;
@@ -389,6 +488,16 @@ std::string translateGcnToGlsl(const u8* code, std::size_t sizeBytes, std::size_
         }
     }
     out += "}\n";
+    {
+        std::lock_guard<std::mutex> lock(g_shaderCacheMutex);
+        auto it = g_shaderCache.find(cacheKey);
+        if (it != g_shaderCache.end() && cacheEntryMatches(it->second, code, sizeBytes, maxInstructions)) {
+            it->second.glsl = out;
+        } else {
+            if (g_shaderCache.size() >= 64) g_shaderCache.clear();
+            g_shaderCache[cacheKey] = ShaderCacheEntry{std::vector<u8>(code, code + sizeBytes), maxInstructions, s, out};
+        }
+    }
     return out;
 }
 
