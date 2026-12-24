@@ -4,7 +4,10 @@
 #include "gunther/cpu/x86_64_state.h"
 #include "gunther/diagnostics/flight_recorder.h"
 
+#include <array>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -46,6 +49,22 @@ public:
 
     // Execute up to maxInstructions; returns number actually executed
     u64 run(u64 maxInstructions, StepOutcome* outStopReason = nullptr);
+
+    // High-speed batched loop used by Emulator::workerLoop() and runSync()
+    u64 runBatch(u64 maxInstructions, StepOutcome* outStopReason,
+                 const std::atomic<bool>* stopFlag,
+                 const std::atomic<bool>* pauseFlag,
+                 const std::atomic<u64>* flipCounter, u64 flipBaseline,
+                 bool watchdogEnabled, u64 watchdogMaxSpinSteps,
+                 u64& spinSteps, VAddr& prevRip, std::array<u64, 16>& spinGprSnap,
+                 u64& spinRflagsSnap, bool& watchdogFired);
+
+    // Pre-decoded instruction cache controls (exact SMC invalidation via MemoryManager codeGen)
+    void setDecodeCacheEnabled(bool enabled) { decodeCacheEnabled_ = enabled; }
+    bool decodeCacheEnabled() const { return decodeCacheEnabled_; }
+    void invalidateDecodeCache();
+    u64 decodeCacheHits() const { return cacheHits_; }
+    u64 decodeCacheMisses() const { return cacheMisses_; }
 
     // Invoke a guest function synchronously from host (saves/restores return sentinel)
     bool callGuest(VAddr entry, u64 arg0 = 0, u64 arg1 = 0, u64 arg2 = 0, u64 arg3 = 0, u64 maxInstructions = 1000000);
@@ -97,6 +116,88 @@ private:
     void fault(const std::string& msg);
     void fault(const char* msg);
 
+    enum class FastOp : u8 {
+        None = 0,
+        Nop,
+        Ret,
+        Leave,
+        PushR64,
+        PopR64,
+        PushImm,
+        MovRImm,
+        MovRR,
+        MovRMem,
+        MovMemR,
+        MovMemImm,
+        LeaRMem,
+        AluRR,
+        AluRMem,
+        AluMemR,
+        AluRImm,
+        AluMemImm,
+        TestRR,
+        TestRImm,
+        ShiftRImm,
+        JccRel,
+        JmpRel,
+        CallRel,
+        MovzxRR,
+        MovzxRMem,
+        MovsxRR,
+        MovsxRMem,
+        MovsxdRR,
+        MovsxdRMem,
+        ImulRR,
+        ImulRImm,
+        IncDecR,
+        SetccR,
+        CmovccRR,
+        MovssSdRR,
+        MovssSdRMem,
+        MovssSdMemR,
+        ArithSsSdRR,
+        ArithSsSdRMem,
+    };
+
+    static constexpr u8 kDF_HiByte   = 1 << 0;
+    static constexpr u8 kDF_Addr32   = 1 << 1;
+    static constexpr u8 kDF_Fs       = 1 << 2;
+    static constexpr u8 kDF_Gs       = 1 << 3;
+    static constexpr u8 kDF_IsDouble = 1 << 4;
+    static constexpr u8 kDF_SimpleEa = 1 << 5; // ea = gpr[baseReg] + disp (no index/seg/addr32/ripRel)
+    static constexpr u8 kDF_SrcIsReg = 1 << 6; // for ALU r/m, r vs r, r/m
+    static constexpr u8 kDF_SseLoad  = 1 << 7;
+
+    struct DecodedInst {
+        u64 rip = ~0ULL;
+        u64 codeGen = 0;
+        u64 imm = 0;
+        i32 disp = 0;
+        FastOp kind = FastOp::None;
+        u8 len = 0;
+        u8 opSize = 4;
+        u8 subOp = 0;
+        u8 rIdx = 0;
+        u8 rmIdx = 0;
+        u8 baseReg = 0xFF;
+        u8 idxReg = 0xFF;
+        u8 scale = 0;
+        u8 flags = 0;
+        u8 srcSize = 0;
+    };
+
+    static constexpr std::size_t kDecodeCacheSize = 8192;
+    static constexpr std::size_t kDecodeCacheMask = kDecodeCacheSize - 1;
+    static std::size_t cacheIndex(VAddr rip) {
+        return static_cast<std::size_t>((rip ^ (rip >> 11)) & kDecodeCacheMask);
+    }
+
+    StepOutcome stepSlow(VAddr ripStart);
+    bool tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, DecodedInst& out);
+    StepOutcome execDecoded(const DecodedInst& d, u64 tlbGen, u64& codeGen);
+    u64 calcDecodedEa(const DecodedInst& d) const;
+    void ensureDecodeCache();
+
     MemoryManager& mem_;
     CpuState state_{};
     CpuMixStats mix_{};
@@ -104,6 +205,11 @@ private:
     SyscallDispatchFn syscallDispatcher_;
     std::set<VAddr> breakpoints_;
     bool hasBreakpoints_ = false;
+    bool decodeCacheEnabled_ = true;
+    u64 lastCodePage_ = ~0ULL;
+    u64 cacheHits_ = 0;
+    u64 cacheMisses_ = 0;
+    std::unique_ptr<std::array<DecodedInst, kDecodeCacheSize>> decodeCache_;
 };
 
 } // namespace gunther

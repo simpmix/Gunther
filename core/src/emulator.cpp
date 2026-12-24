@@ -295,6 +295,17 @@ void Emulator::setWatchdogEnabled(bool enabled) {
     watchdogEnabled_.store(enabled, std::memory_order_relaxed);
 }
 
+void Emulator::setDecodeCacheEnabled(bool enabled) {
+    std::lock_guard<std::recursive_mutex> opLock(opMutex_);
+    bool settled = true;
+    bool wasRunning = pauseWorkerAndWait(&settled);
+    if (settled) {
+        cpu_.setDecodeCacheEnabled(enabled);
+        if (!enabled) cpu_.invalidateDecodeCache();
+    }
+    resumeWorkerIfWasRunning(wasRunning);
+}
+
 void Emulator::registerAppFile(const std::string& guestPath, std::vector<u8> bytes) {
     vfs_.registerMemoryFile(guestPath, std::move(bytes));
 }
@@ -523,58 +534,18 @@ StepOutcome Emulator::runSync(u64 maxInstructions) {
     pauseWorkerAndWait(&settled);
     if (!settled) return StepOutcome::Ok;
     StepOutcome reason = StepOutcome::Ok;
-    const u64 watchdogLimit = config_.watchdogMaxSpinSteps;
-    bool wd = watchdogEnabled_.load(std::memory_order_relaxed);
     u64 spinSteps = 0;
     VAddr prevRip = ~0ULL;
     std::array<u64, 16> spinGprSnap{};
     u64 spinRflagsSnap = 0;
-    u64 spinHleSnap = registry_.totalCalls();
-    u64 executed = 0;
-    u64 flipsBefore = ctx_.pendingVblankFlips.load(std::memory_order_relaxed);
-    u64 lastBackEdgeInstr = 0;
-
-    while (executed < maxInstructions) {
-        VAddr curRip = cpu_.state().rip;
-        bool backEdge = (curRip <= prevRip) && (prevRip - curRip <= 16);
-        prevRip = curRip;
-        reason = cpu_.step();
-        ++executed;
-        if (reason == StepOutcome::Halted || reason == StepOutcome::Fault || reason == StepOutcome::Breakpoint) {
-            break;
-        }
-        if (backEdge && wd) {
-            u64 flipsNow = ctx_.pendingVblankFlips.load(std::memory_order_relaxed);
-            u64 hleNow = registry_.totalCalls();
-            if (flipsNow != flipsBefore || hleNow != spinHleSnap) {
-                flipsBefore = flipsNow;
-                spinHleSnap = hleNow;
-                spinSteps = 0;
-            } else if (spinSteps == 0 || (executed - lastBackEdgeInstr) > 8) {
-                spinGprSnap = cpu_.state().gpr;
-                spinRflagsSnap = cpu_.state().rflags;
-                spinSteps = 1;
-            } else {
-                spinSteps += (executed - lastBackEdgeInstr);
-                if (cpu_.state().gpr != spinGprSnap || cpu_.state().rflags != spinRflagsSnap) {
-                    spinGprSnap = cpu_.state().gpr;
-                    spinRflagsSnap = cpu_.state().rflags;
-                    spinSteps = 1;
-                } else if (spinSteps >= watchdogLimit) {
-                    cpu_.state().faulted = true;
-                    cpu_.state().faultReason = "Watchdog halted tight spin loop at " + toHex(curRip);
-                    {
-                        std::lock_guard<std::mutex> lock(teleMutex_);
-                        watchdogTriggers_++;
-                    }
-                    reason = StepOutcome::Fault;
-                    break;
-                }
-            }
-            lastBackEdgeInstr = executed;
-        }
+    bool wdFired = false;
+    cpu_.runBatch(maxInstructions, &reason, nullptr, nullptr, nullptr, 0,
+                  watchdogEnabled_.load(std::memory_order_relaxed), config_.watchdogMaxSpinSteps,
+                  spinSteps, prevRip, spinGprSnap, spinRflagsSnap, wdFired);
+    if (wdFired) {
+        std::lock_guard<std::mutex> lock(teleMutex_);
+        watchdogTriggers_++;
     }
-
     {
         std::lock_guard<std::mutex> lock(teleMutex_);
         updateCpuSnapshotLocked();
@@ -672,10 +643,8 @@ void Emulator::workerLoop() {
     u64 observedGen = stateGeneration_.load(std::memory_order_acquire);
     u64 spinSteps = 0;
     VAddr prevRip = ~0ULL;
-    u64 lastBackEdgeExec = 0;
     std::array<u64, 16> spinGprSnap{};
     u64 spinRflagsSnap = 0;
-    u64 spinHleSnap = registry_.totalCalls();
 
     while (!quitWorker_.load()) {
         {
@@ -698,59 +667,17 @@ void Emulator::workerLoop() {
             lastFrameInstrs = cpu_.state().instructionsExecuted;
             spinSteps = 0;
             prevRip = ~0ULL;
-            lastBackEdgeExec = 0;
-            spinHleSnap = registry_.totalCalls();
         }
         u64 flipsBefore = ctx_.pendingVblankFlips.load(std::memory_order_relaxed);
         StepOutcome stopReason = StepOutcome::Ok;
-        u64 executed = 0;
-        lastBackEdgeExec = 0;
-        u64 sliceLimit = config_.instructionsPerSlice;
-        bool wdEnabled = watchdogEnabled_.load(std::memory_order_relaxed);
-        u64 wdLimit = config_.watchdogMaxSpinSteps;
-
-        while (executed < sliceLimit && !quitWorker_.load() && !paused_.load()) {
-            VAddr curRip = cpu_.state().rip;
-            bool backEdge = (curRip <= prevRip) && (prevRip - curRip <= 16);
-            prevRip = curRip;
-            stopReason = cpu_.step();
-            ++executed;
-            if (stopReason == StepOutcome::Halted || stopReason == StepOutcome::Fault || stopReason == StepOutcome::Breakpoint) {
-                break;
-            }
-            if (ctx_.pendingVblankFlips.load(std::memory_order_relaxed) != flipsBefore) {
-                spinSteps = 0;
-                spinHleSnap = registry_.totalCalls();
-                break;
-            }
-            if (backEdge && wdEnabled) {
-                u64 hleNow = registry_.totalCalls();
-                if (hleNow != spinHleSnap) {
-                    spinHleSnap = hleNow;
-                    spinSteps = 0;
-                } else if (spinSteps == 0 || (executed - lastBackEdgeExec) > 8) {
-                    spinGprSnap = cpu_.state().gpr;
-                    spinRflagsSnap = cpu_.state().rflags;
-                    spinSteps = 1;
-                } else {
-                    spinSteps += (executed - lastBackEdgeExec);
-                    if (cpu_.state().gpr != spinGprSnap || cpu_.state().rflags != spinRflagsSnap) {
-                        spinGprSnap = cpu_.state().gpr;
-                        spinRflagsSnap = cpu_.state().rflags;
-                        spinSteps = 1;
-                    } else if (spinSteps >= wdLimit) {
-                        cpu_.state().faulted = true;
-                        cpu_.state().faultReason = "Watchdog halted tight spin loop at " + toHex(curRip);
-                        {
-                            std::lock_guard<std::mutex> lock(teleMutex_);
-                            watchdogTriggers_++;
-                        }
-                        stopReason = StepOutcome::Fault;
-                        break;
-                    }
-                }
-                lastBackEdgeExec = executed;
-            }
+        bool wdFired = false;
+        cpu_.runBatch(config_.instructionsPerSlice, &stopReason, &quitWorker_, &paused_,
+                      &ctx_.pendingVblankFlips, flipsBefore,
+                      watchdogEnabled_.load(std::memory_order_relaxed), config_.watchdogMaxSpinSteps,
+                      spinSteps, prevRip, spinGprSnap, spinRflagsSnap, wdFired);
+        if (wdFired) {
+            std::lock_guard<std::mutex> lock(teleMutex_);
+            watchdogTriggers_++;
         }
 
         // Publish thread-safe snapshot for UI polling
@@ -899,8 +826,18 @@ TelemetrySnapshot Emulator::telemetry() const {
     t.speedMultiplier = speedMultiplier_.load(std::memory_order_relaxed);
     t.avgFrameMs = prof.avgFrameMs;
     t.jitterMs = prof.jitterMs;
+    t.p95FrameMs = prof.p95FrameMs;
+    t.maxFrameMs = prof.maxFrameMs;
+    t.onePctLowFps = (prof.p95FrameMs > 0.01f) ? (1000.0f / prof.p95FrameMs) : 0.0f;
     t.stabilityScore = prof.stabilityScore;
     t.watchdogEnabled = watchdogEnabled_.load(std::memory_order_relaxed);
+    t.decodeCacheEnabled = cpu_.decodeCacheEnabled();
+    {
+        u64 hits = cpu_.decodeCacheHits();
+        u64 misses = cpu_.decodeCacheMisses();
+        u64 total = hits + misses;
+        t.cacheHitPct = total > 0 ? (static_cast<f32>(hits) * 100.0f / static_cast<f32>(total)) : 0.0f;
+    }
     {
         std::lock_guard<std::mutex> lock(rewindMutex_);
         t.rewindCount = rewind_.size();

@@ -22,6 +22,19 @@ inline f32 edgeFunc(f32 ax, f32 ay, f32 bx, f32 by, f32 px, f32 py) {
     return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
 }
 
+// Fast 64-bit pair fill for framebuffer RGBA and depth clears (1.0f == 0x3F800000u).
+inline void fastFillU32(u32* dst, std::size_t count, u32 val) {
+    const u64 pair = static_cast<u64>(val) | (static_cast<u64>(val) << 32);
+    u64* d64 = reinterpret_cast<u64*>(dst);
+    std::size_t n64 = count >> 1;
+    for (std::size_t i = 0; i < n64; ++i) d64[i] = pair;
+    if (count & 1) dst[count - 1] = val;
+}
+
+inline void fastClearDepth1(f32* dst, std::size_t count) {
+    fastFillU32(reinterpret_cast<u32*>(dst), count, 0x3F800000u);
+}
+
 } // namespace
 
 LiverpoolGpu::LiverpoolGpu(MemoryManager& mem) : mem_(mem) {
@@ -41,8 +54,8 @@ void LiverpoolGpu::reset() {
     stats_ = GpuStats{};
     stats_.fbWidth = fbWidth_;
     stats_.fbHeight = fbHeight_;
-    std::fill(backBuffer_.begin(), backBuffer_.end(), 0xFF1A120Bu);
-    std::fill(depthBuffer_.begin(), depthBuffer_.end(), 1.0f);
+    fastFillU32(backBuffer_.data(), backBuffer_.size(), 0xFF1A120Bu);
+    fastClearDepth1(depthBuffer_.data(), depthBuffer_.size());
     swapToFrontLocked();
 }
 
@@ -73,8 +86,8 @@ i32 LiverpoolGpu::registerBuffer(i32 index, VAddr addr, u32 width, u32 height, u
 
 void LiverpoolGpu::clearFramebuffer(u32 rgbaColor) {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::fill(backBuffer_.begin(), backBuffer_.end(), rgbaColor);
-    std::fill(depthBuffer_.begin(), depthBuffer_.end(), 1.0f);
+    fastFillU32(backBuffer_.data(), backBuffer_.size(), rgbaColor);
+    fastClearDepth1(depthBuffer_.data(), depthBuffer_.size());
     stats_.clearOps++;
     stats_.lastClearColor = rgbaColor;
 }
@@ -147,8 +160,8 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                     (reg + count - 1) > LiverpoolReg::CB_COLOR0_CLEAR_WORD0) {
                     u32 clearColor = contextRegs_[LiverpoolReg::CB_COLOR0_CLEAR_WORD0];
                     if ((clearColor & 0xFF000000u) == 0) clearColor |= 0xFF000000u;
-                    std::fill(backBuffer_.begin(), backBuffer_.end(), clearColor);
-                    std::fill(depthBuffer_.begin(), depthBuffer_.end(), 1.0f);
+                    fastFillU32(backBuffer_.data(), backBuffer_.size(), clearColor);
+                    fastClearDepth1(depthBuffer_.data(), depthBuffer_.size());
                     stats_.clearOps++;
                     stats_.lastClearColor = clearColor;
                 }
@@ -458,12 +471,11 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     computeScissorLocked(minX, minY, maxX, maxY);
     if (minX > maxX || minY > maxY) return;
 
-    f32 r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2;
-    unpackRGBA(v0.colorRGBA, r0, g0, b0, a0);
-    unpackRGBA(v1.colorRGBA, r1, g1, b1, a1);
-    unpackRGBA(v2.colorRGBA, r2, g2, b2, a2);
+    // Fast path for flat-shaded triangles (identical vertex colors — avoids 3x per-pixel color interpolation)
+    const bool flatColor = (v0.colorRGBA == v1.colorRGBA) && (v1.colorRGBA == v2.colorRGBA);
+    const u32 flatRGBA = v0.colorRGBA | 0xFF000000u;
 
-    // Incremental barycentric edge stepping (avoids recomputing edgeFunc per pixel)
+    // Incremental barycentric edge stepping + incremental depth/color stepping
     const f32 dw0dx = (y2 - y1) * invArea, dw0dy = (x1 - x2) * invArea;
     const f32 dw1dx = (y0 - y2) * invArea, dw1dy = (x2 - x0) * invArea;
     const f32 dw2dx = (y1 - y0) * invArea, dw2dy = (x0 - x1) * invArea;
@@ -473,28 +485,120 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     f32 w1Row = edgeFunc(x2, y2, x0, y0, startX, startY) * invArea;
     f32 w2Row = edgeFunc(x0, y0, x1, y1, startX, startY) * invArea;
 
+    const f32 dzdx = dw0dx * z0 + dw1dx * z1 + dw2dx * z2;
+    const f32 dzdy = dw0dy * z0 + dw1dy * z1 + dw2dy * z2;
+    f32 zRow = w0Row * z0 + w1Row * z1 + w2Row * z2;
+    const bool zAlwaysInRange = (z0 >= 0.0f && z0 <= 1.0f && z1 >= 0.0f && z1 <= 1.0f && z2 >= 0.0f && z2 <= 1.0f);
+
+    u32* __restrict fb = backBuffer_.data();
+    f32* __restrict db = depthBuffer_.data();
+    const std::size_t fbW = static_cast<std::size_t>(fbWidth_);
+
+    if (flatColor) {
+        if (depthTest && zAlwaysInRange) {
+            for (i32 y = minY; y <= maxY; ++y) {
+                std::size_t row = static_cast<std::size_t>(y) * fbW;
+                f32 w0 = w0Row, w1 = w1Row, w2 = w2Row, z = zRow;
+                bool entered = false;
+                for (i32 x = minX; x <= maxX; ++x) {
+                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                        entered = true;
+                        std::size_t idx = row + static_cast<std::size_t>(x);
+                        if (z < db[idx]) {
+                            db[idx] = z;
+                            fb[idx] = flatRGBA;
+                        }
+                    } else if (entered) {
+                        break;
+                    }
+                    w0 += dw0dx;
+                    w1 += dw1dx;
+                    w2 += dw2dx;
+                    z += dzdx;
+                }
+                w0Row += dw0dy;
+                w1Row += dw1dy;
+                w2Row += dw2dy;
+                zRow += dzdy;
+            }
+            return;
+        }
+        for (i32 y = minY; y <= maxY; ++y) {
+            std::size_t row = static_cast<std::size_t>(y) * fbW;
+            f32 w0 = w0Row, w1 = w1Row, w2 = w2Row, z = zRow;
+            bool entered = false;
+            for (i32 x = minX; x <= maxX; ++x) {
+                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                    entered = true;
+                    std::size_t idx = row + static_cast<std::size_t>(x);
+                    if ((!depthTest || z < db[idx]) && z >= 0.0f && z <= 1.0f) {
+                        db[idx] = z;
+                        fb[idx] = flatRGBA;
+                    }
+                } else if (entered) {
+                    break;
+                }
+                w0 += dw0dx;
+                w1 += dw1dx;
+                w2 += dw2dx;
+                z += dzdx;
+            }
+            w0Row += dw0dy;
+            w1Row += dw1dy;
+            w2Row += dw2dy;
+            zRow += dzdy;
+        }
+        return;
+    }
+
+    f32 r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2;
+    unpackRGBA(v0.colorRGBA, r0, g0, b0, a0);
+    unpackRGBA(v1.colorRGBA, r1, g1, b1, a1);
+    unpackRGBA(v2.colorRGBA, r2, g2, b2, a2);
+    const f32 drdx = dw0dx * r0 + dw1dx * r1 + dw2dx * r2;
+    const f32 drdy = dw0dy * r0 + dw1dy * r1 + dw2dy * r2;
+    const f32 dgdx = dw0dx * g0 + dw1dx * g1 + dw2dx * g2;
+    const f32 dgdy = dw0dy * g0 + dw1dy * g1 + dw2dy * g2;
+    const f32 dbdx = dw0dx * b0 + dw1dx * b1 + dw2dx * b2;
+    const f32 dbdy = dw0dy * b0 + dw1dy * b1 + dw2dy * b2;
+    f32 rRow = w0Row * r0 + w1Row * r1 + w2Row * r2;
+    f32 gRow = w0Row * g0 + w1Row * g1 + w2Row * g2;
+    f32 bRow = w0Row * b0 + w1Row * b1 + w2Row * b2;
+
     for (i32 y = minY; y <= maxY; ++y) {
-        std::size_t row = static_cast<std::size_t>(y) * fbWidth_;
-        f32 w0 = w0Row, w1 = w1Row, w2 = w2Row;
+        std::size_t row = static_cast<std::size_t>(y) * fbW;
+        f32 w0 = w0Row, w1 = w1Row, w2 = w2Row, z = zRow;
+        f32 r = rRow, g = gRow, b = bRow;
+        bool entered = false;
         for (i32 x = minX; x <= maxX; ++x) {
             if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                f32 z = w0 * z0 + w1 * z1 + w2 * z2;
+                entered = true;
                 std::size_t idx = row + static_cast<std::size_t>(x);
-                if ((!depthTest || z < depthBuffer_[idx]) && z >= 0.0f && z <= 1.0f) {
-                    depthBuffer_[idx] = z;
-                    u32 ri = std::min(255u, static_cast<u32>(w0 * r0 + w1 * r1 + w2 * r2));
-                    u32 gi = std::min(255u, static_cast<u32>(w0 * g0 + w1 * g1 + w2 * g2));
-                    u32 bi = std::min(255u, static_cast<u32>(w0 * b0 + w1 * b1 + w2 * b2));
-                    backBuffer_[idx] = ri | (gi << 8) | (bi << 16) | 0xFF000000u;
+                if ((!depthTest || z < db[idx]) && z >= 0.0f && z <= 1.0f) {
+                    db[idx] = z;
+                    u32 ri = r <= 0.0f ? 0u : (r >= 255.0f ? 255u : static_cast<u32>(r));
+                    u32 gi = g <= 0.0f ? 0u : (g >= 255.0f ? 255u : static_cast<u32>(g));
+                    u32 bi = b <= 0.0f ? 0u : (b >= 255.0f ? 255u : static_cast<u32>(b));
+                    fb[idx] = ri | (gi << 8) | (bi << 16) | 0xFF000000u;
                 }
+            } else if (entered) {
+                break;
             }
             w0 += dw0dx;
             w1 += dw1dx;
             w2 += dw2dx;
+            z += dzdx;
+            r += drdx;
+            g += dgdx;
+            b += dbdx;
         }
         w0Row += dw0dy;
         w1Row += dw1dy;
         w2Row += dw2dy;
+        zRow += dzdy;
+        rRow += drdy;
+        gRow += dgdy;
+        bRow += dbdy;
     }
 }
 
@@ -545,20 +649,27 @@ void LiverpoolGpu::presentVideoOutBuffer(i32 bufferIndex, bool preferGuestMemory
             bool isBgra = (db.pixelFormat == 0x80000000u);
             rowScratch_.resize(srcW);
             u32* rowPtr = rowScratch_.data();
+            const std::size_t rowBytes = static_cast<std::size_t>(srcW) * 4u;
+            const u64 tlbGen = mem_.tlbGeneration();
             for (u32 y = 0; y < srcH; ++y) {
                 VAddr rowAddr = db.address + static_cast<u64>(y) * pitch * 4u;
-                if (!mem_.readBytes(rowAddr, rowPtr, static_cast<std::size_t>(srcW) * 4u)) {
+                const u32* srcRow = rowPtr;
+                if ((rowAddr & kPageMask) + rowBytes <= kPageSize) {
+                    if (u8* hp = mem_.tlbLookupFast(rowAddr >> 12, tlbGen)) {
+                        srcRow = reinterpret_cast<const u32*>(hp + (rowAddr & kPageMask));
+                    } else break;
+                } else if (!mem_.readBytes(rowAddr, rowPtr, rowBytes)) {
                     break;
                 }
-                u32* dst = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
+                u32* __restrict dst = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
                 if (isBgra) {
                     for (u32 x = 0; x < srcW; ++x) {
-                        u32 px = rowPtr[x];
+                        u32 px = srcRow[x];
                         dst[x] = ((px >> 16) & 0xFFu) | (px & 0x0000FF00u) | ((px & 0xFFu) << 16) | 0xFF000000u;
                     }
                 } else {
                     for (u32 x = 0; x < srcW; ++x) {
-                        dst[x] = rowPtr[x] | 0xFF000000u;
+                        dst[x] = srcRow[x] | 0xFF000000u;
                     }
                 }
             }

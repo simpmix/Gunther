@@ -65,6 +65,9 @@ object EmulatorBridge {
     external fun nativeRewind(steps: Int): String
     external fun nativeGetRewindCount(): Int
     external fun nativeSetWatchdogEnabled(enabled: Boolean)
+    external fun nativeSetDecodeCacheEnabled(enabled: Boolean)
+    external fun nativeReadGuestMemoryHex(addr: Long, length: Int): String
+    external fun nativeRunQuickBenchmark(): String
     external fun nativeGetDiagnosticsText(): String
     external fun nativeGetProfilerJson(): String
     external fun nativeCaptureScreenshotArgb(): IntArray?

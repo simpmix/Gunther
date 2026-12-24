@@ -1,6 +1,7 @@
 package com.gunther.ps4emu.ui.screens
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Bitmap
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -10,9 +11,13 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,8 +33,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -46,6 +53,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.EmulatorSettings
 import com.gunther.ps4emu.native.ProfilerData
+import com.gunther.ps4emu.native.SaveSlotInfo
 import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.Telemetry
 import com.gunther.ps4emu.ui.components.DualShockOverlay
@@ -74,6 +82,10 @@ fun EmulatorScreen(
     var profiler by remember { mutableStateOf(ProfilerData()) }
     var showDebugger by remember { mutableStateOf(false) }
     var showDrawer by remember { mutableStateOf(false) }
+    var selectedSlot by remember { mutableIntStateOf(0) }
+    var slots by remember(activeTitle) { mutableStateOf<List<SaveSlotInfo>>(emptyList()) }
+    var showBootFlash by remember(activeTitle) { mutableStateOf(true) }
+    var fastForwarding by remember { mutableStateOf(false) }
     var hleTrace by remember { mutableStateOf("") }
     var logsText by remember { mutableStateOf("") }
     var paused by remember { mutableStateOf(false) }
@@ -85,9 +97,19 @@ fun EmulatorScreen(
     val haptics = LocalHapticFeedback.current
 
     val context = LocalContext.current
-    val statePath = remember(activeTitle) { SettingsStore.quickSavePath(context, activeTitle) }
+    val statePath = remember(activeTitle, selectedSlot) { SettingsStore.slotPath(context, activeTitle, selectedSlot) }
     val autoSavePath = remember(activeTitle) { SettingsStore.autoSavePath(context, activeTitle) }
     val thumbPath = remember(activeTitle) { SettingsStore.thumbPath(context, activeTitle) }
+
+    fun refreshSlots() {
+        slots = SettingsStore.listSaveSlots(context, activeTitle)
+    }
+
+    LaunchedEffect(activeTitle) {
+        refreshSlots()
+        delay(320)
+        showBootFlash = false
+    }
 
     suspend fun saveThumbnailQuietly() = withContext(Dispatchers.IO) {
         try {
@@ -110,6 +132,10 @@ fun EmulatorScreen(
         if (exiting) return
         exiting = true
         scope.launch {
+            if (fastForwarding) {
+                EmulatorBridge.nativeSetSpeed(settings.speedMultiplier)
+                fastForwarding = false
+            }
             saveThumbnailQuietly()
             if (settings.autoSaveOnExit && activeTitle.isNotEmpty()) {
                 withContext(Dispatchers.IO) { EmulatorBridge.nativeSaveState(autoSavePath) }
@@ -128,6 +154,7 @@ fun EmulatorScreen(
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
+            EmulatorBridge.nativeSetSpeed(settings.speedMultiplier)
             controller?.show(WindowInsetsCompat.Type.systemBars())
         }
     }
@@ -194,6 +221,19 @@ fun EmulatorScreen(
             }
         )
 
+        // Optional subtle CRT micro-scanline overlay
+        if (settings.crtScanlines) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val step = 3.dp.toPx()
+                var y = 0f
+                val scanColor = Color.Black.copy(alpha = 0.20f)
+                while (y < size.height) {
+                    drawLine(scanColor, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
+                    y += step
+                }
+            }
+        }
+
         // Subtle CRT/viewfinder registration ticks in outer corners
         Box(
             modifier = Modifier
@@ -201,6 +241,32 @@ fun EmulatorScreen(
                 .padding(start = 6.dp, end = 6.dp, top = 50.dp, bottom = 6.dp)
         ) {
             CornerRegistrationTicks(color = PureWhite.copy(alpha = 0.22f), armDp = 12f, strokeDp = 1.2f)
+        }
+
+        // Compact corner telemetry pill (when enabled & full HUD closed)
+        if (settings.compactHud && !showDebugger) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 10.dp, top = 52.dp)
+                    .background(Color(0xCC000000))
+                    .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "${"%.0f".format(telemetry.fps)} FPS  1%L ${"%.0f".format(telemetry.onePctLowFps)}  HIT ${"%.0f".format(telemetry.cacheHitPct)}%",
+                    style = MonoTabularStyle,
+                    color = PureWhite,
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                // Micro audio peak VU bar
+                val peak = telemetry.audioPeak.coerceIn(0f, 1f)
+                Box(modifier = Modifier.width(120.dp).height(2.5.dp).background(SurfaceElevated)) {
+                    Box(modifier = Modifier.fillMaxWidth(peak).fillMaxHeight().background(PureWhite))
+                }
+            }
         }
 
         // Geometric monochrome DualShock 4 touch overlay
@@ -224,7 +290,7 @@ fun EmulatorScreen(
             )
         }
 
-        // Sleek uncluttered hardware top bar (4 crisp controls instead of 11 crowded icons)
+        // Sleek uncluttered hardware top bar with Hold-to-FF turbo button
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -246,7 +312,7 @@ fun EmulatorScreen(
                     IconButton(onClick = { exitBack() }, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = PureWhite, modifier = Modifier.size(20.dp))
                     }
-                    Column(modifier = Modifier.padding(end = 8.dp)) {
+                    Column(modifier = Modifier.padding(end = 6.dp)) {
                         Text(
                             text = if (activeTitle.isNotEmpty()) activeTitle else telemetry.appName.ifEmpty { "GUNTHER" },
                             color = PureWhite,
@@ -257,7 +323,7 @@ fun EmulatorScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${telemetry.stateLabel}  ${"%.0f".format(telemetry.fps)} FPS  ${"%.1f".format(telemetry.mips)} MIPS  [$gradeLetter]",
+                            text = "${if (fastForwarding) "TURBO" else telemetry.stateLabel}  ${"%.0f".format(telemetry.fps)} FPS  ${"%.1f".format(telemetry.mips)} MIPS  [$gradeLetter]",
                             style = MonoTabularStyle,
                             color = TextMuted,
                             fontSize = 8.5.sp,
@@ -267,6 +333,34 @@ fun EmulatorScreen(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    // Hold-to-Fast-Forward Turbo pill!
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(RadiusBadge))
+                            .background(if (fastForwarding) PureWhite else SurfaceElevated)
+                            .border(1.dp, if (fastForwarding) PureWhite else HairlineStrong, RoundedCornerShape(RadiusBadge))
+                            .pointerInput(settings.speedMultiplier) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    fastForwarding = true
+                                    if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    EmulatorBridge.nativeSetSpeed(0f) // MAX Turbo
+                                    waitForUpOrCancellation()
+                                    fastForwarding = false
+                                    EmulatorBridge.nativeSetSpeed(settings.speedMultiplier)
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "FF▸",
+                            style = MonoTabularStyle,
+                            color = if (fastForwarding) VoidBlack else OffWhite,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Black
+                        )
+                    }
                     TopIconButton(
                         onClick = {
                             if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -289,14 +383,12 @@ fun EmulatorScreen(
                         },
                         active = false
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                GuntherIcons.Rewind,
-                                contentDescription = "Rewind",
-                                tint = if (telemetry.rewindCount > 0) PureWhite else ZincDim,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                        Icon(
+                            GuntherIcons.Rewind,
+                            contentDescription = "Rewind",
+                            tint = if (telemetry.rewindCount > 0) PureWhite else ZincDim,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                     TopIconButton(
                         onClick = { showDebugger = !showDebugger },
@@ -310,7 +402,10 @@ fun EmulatorScreen(
                         )
                     }
                     TopIconButton(
-                        onClick = { showDrawer = !showDrawer },
+                        onClick = {
+                            refreshSlots()
+                            showDrawer = !showDrawer
+                        },
                         active = showDrawer
                     ) {
                         Icon(
@@ -324,7 +419,7 @@ fun EmulatorScreen(
             }
             Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(HairlineStrong))
 
-            // Animated slide-down Quick Control Drawer
+            // Animated slide-down Quick Control Drawer with Multi-Slot Save State Manager
             AnimatedVisibility(
                 visible = showDrawer,
                 enter = expandVertically() + fadeIn(),
@@ -337,33 +432,63 @@ fun EmulatorScreen(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Row 1: Core execution & state actions
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        DrawerBtn("STEP +1", Modifier.weight(1f)) {
-                            EmulatorBridge.nativeStepOnce()
-                            statusPill = "STEPPED +1"
+                    // Multi-Slot Save State Selector (S0..S3)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text("SLOT", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(36.dp))
+                        (0..3).forEach { sIdx ->
+                            val info = slots.firstOrNull { it.slot == sIdx }
+                            val occupied = info?.exists == true
+                            val sel = selectedSlot == sIdx
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .background(if (sel) PureWhite else SurfaceCard)
+                                    .border(1.dp, if (sel) PureWhite else if (occupied) OffWhite else Hairline, RoundedCornerShape(RadiusBadge))
+                                    .clickable { selectedSlot = sIdx }
+                                    .padding(vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (occupied) "S$sIdx ● ${info?.sizeKB ?: 0}K" else "S$sIdx ○",
+                                    style = MonoTabularStyle,
+                                    color = if (sel) VoidBlack else if (occupied) PureWhite else ZincDim,
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
                         }
-                        DrawerBtn("SAVE", Modifier.weight(1f)) {
+                    }
+
+                    // Row 1: Core state & slot actions
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        DrawerBtn("SAVE S$selectedSlot", Modifier.weight(1f), active = true) {
                             scope.launch {
                                 saveThumbnailQuietly()
                                 val err = withContext(Dispatchers.IO) { EmulatorBridge.nativeSaveState(statePath) }
-                                statusPill = if (err.isEmpty()) "STATE SAVED" else "SAVE ERR: $err"
-                                showDrawer = false
+                                refreshSlots()
+                                statusPill = if (err.isEmpty()) "SAVED SLOT S$selectedSlot" else "SAVE ERR: $err"
                             }
                         }
-                        DrawerBtn("LOAD", Modifier.weight(1f)) {
+                        DrawerBtn("LOAD S$selectedSlot", Modifier.weight(1f)) {
                             scope.launch {
                                 val err = withContext(Dispatchers.IO) { EmulatorBridge.nativeLoadState(statePath) }
-                                statusPill = if (err.isEmpty()) "STATE LOADED" else "LOAD ERR: $err"
+                                statusPill = if (err.isEmpty()) "LOADED SLOT S$selectedSlot" else "LOAD ERR: $err"
                                 showDrawer = false
                             }
                         }
-                        DrawerBtn("SHOT", Modifier.weight(1f)) {
-                            scope.launch {
-                                saveThumbnailQuietly()
-                                statusPill = "THUMBNAIL SAVED"
-                                showDrawer = false
-                            }
+                        DrawerBtn("DEL S$selectedSlot", Modifier.weight(0.75f)) {
+                            try { File(statePath).delete() } catch (_: Exception) {}
+                            refreshSlots()
+                            statusPill = "CLEARED S$selectedSlot"
+                        }
+                        DrawerBtn("STEP", Modifier.weight(0.65f)) {
+                            EmulatorBridge.nativeStepOnce()
+                            statusPill = "STEP +1"
                         }
                     }
 
@@ -371,9 +496,9 @@ fun EmulatorScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Text("SPEED", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(42.dp))
+                        Text("SPEED", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(36.dp))
                         listOf(0.5f to "0.5x", 1.0f to "1x", 2.0f to "2x", 0.0f to "MAX").forEach { (spd, lbl) ->
                             val sel = settings.speedMultiplier == spd
                             Box(
@@ -388,22 +513,36 @@ fun EmulatorScreen(
                                     .padding(vertical = 6.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(lbl, style = MonoTabularStyle, color = if (sel) VoidBlack else OffWhite, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                Text(lbl, style = MonoTabularStyle, color = if (sel) VoidBlack else OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
 
-                    // Row 3: Scaling filter + Touch overlay toggles
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // Row 3: Quick display toggles
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         DrawerBtn(
-                            label = if (settings.filterLinear) "SCALE: LINEAR" else "SCALE: NEAREST",
+                            label = if (settings.filterLinear) "LINEAR" else "NEAREST",
                             modifier = Modifier.weight(1f)
                         ) {
                             onUpdateSettings(settings.copy(filterLinear = !settings.filterLinear))
                             statusPill = if (!settings.filterLinear) "LINEAR FILTER" else "NEAREST FILTER"
                         }
                         DrawerBtn(
-                            label = if (settings.showTouchControls) "TOUCH: ON" else "TOUCH: OFF",
+                            label = if (settings.crtScanlines) "CRT: ON" else "CRT: OFF",
+                            active = settings.crtScanlines,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            onUpdateSettings(settings.copy(crtScanlines = !settings.crtScanlines))
+                        }
+                        DrawerBtn(
+                            label = if (settings.compactHud) "PILL: ON" else "PILL: OFF",
+                            active = settings.compactHud,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            onUpdateSettings(settings.copy(compactHud = !settings.compactHud))
+                        }
+                        DrawerBtn(
+                            label = if (settings.showTouchControls) "PAD: ON" else "PAD: OFF",
                             active = settings.showTouchControls,
                             modifier = Modifier.weight(1f)
                         ) {
@@ -469,13 +608,13 @@ fun EmulatorScreen(
             }
         }
 
-        // Fault Recovery Sheet featuring Günther in FAULT mode!
+        // Fault Recovery Sheet featuring Günther in FAULT mode + Share Report!
         val errMsg = errorBanner ?: telemetry.fault.ifEmpty { null }
         if (errMsg != null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(22.dp)
+                    .padding(20.dp)
                     .widthIn(max = 360.dp)
                     .background(Color(0xF5070709))
                     .border(1.5.dp, PureWhite, RoundedCornerShape(RadiusPanel))
@@ -501,7 +640,7 @@ fun EmulatorScreen(
                             style = MonoTabularStyle,
                             color = PureWhite,
                             fontSize = 9.5.sp,
-                            letterSpacing = 1.2.sp,
+                            letterSpacing = 1.sp,
                             fontWeight = FontWeight.Black
                         )
                         Spacer(Modifier.height(2.dp))
@@ -522,7 +661,7 @@ fun EmulatorScreen(
                 ) {
                     Text(errMsg, style = MonoTabularStyle, color = OffWhite, fontSize = 10.sp, lineHeight = 14.sp)
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     if (telemetry.rewindCount > 0) {
                         Box(
                             modifier = Modifier
@@ -535,7 +674,7 @@ fun EmulatorScreen(
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("REWIND 1", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.5.sp, fontWeight = FontWeight.Black)
+                            Text("REWIND", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.sp, fontWeight = FontWeight.Black)
                         }
                     } else if (File(statePath).exists()) {
                         Box(
@@ -545,36 +684,47 @@ fun EmulatorScreen(
                                 .clickable {
                                     scope.launch {
                                         val err = withContext(Dispatchers.IO) { EmulatorBridge.nativeLoadState(statePath) }
-                                        statusPill = if (err.isEmpty()) "STATE LOADED" else err.uppercase()
+                                        statusPill = if (err.isEmpty()) "LOADED S$selectedSlot" else err.uppercase()
                                     }
                                 }
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("LOAD STATE", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.5.sp, fontWeight = FontWeight.Black)
+                            Text("LOAD S$selectedSlot", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.sp, fontWeight = FontWeight.Black)
                         }
                     }
-                    DrawerBtn("RESET", Modifier.weight(1f)) {
+                    DrawerBtn("RESET", Modifier.weight(0.85f)) {
                         EmulatorBridge.nativeReset()
                         statusPill = "COLD RESET"
                     }
-                    DrawerBtn("COPY RPT", Modifier.weight(1f)) {
+                    DrawerBtn("COPY", Modifier.weight(0.75f)) {
                         val rpt = "Title: $activeTitle\nRIP: ${telemetry.rip}\nFault: $errMsg\n\n${EmulatorBridge.nativeGetDiagnosticsText()}"
                         clipboard.setText(AnnotatedString(rpt))
-                        statusPill = "REPORT COPIED"
+                        statusPill = "COPIED"
+                    }
+                    DrawerBtn("SHARE", Modifier.weight(0.85f)) {
+                        val rpt = "Gunther Crash Report\nTitle: $activeTitle\nRIP: ${telemetry.rip}\nFault: $errMsg\n\n${EmulatorBridge.nativeGetDiagnosticsText()}"
+                        try {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, rpt)
+                            }
+                            context.startActivity(Intent.createChooser(send, "Share Gunther Report"))
+                        } catch (_: Exception) {
+                        }
                     }
                 }
             }
         }
 
-        // Crisp live HUD with sparkline profiler & 2-col register matrix
+        // Enhanced Live Telemetry HUD with Frame Budget Bar, 1% Low FPS, Cache Hit %, Audio VU
         if (showDebugger) {
             Column(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = 50.dp, end = 6.dp)
-                    .width(292.dp)
-                    .heightIn(max = 390.dp)
+                    .width(296.dp)
+                    .heightIn(max = 410.dp)
                     .background(Color(0xF0050507))
                     .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
                     .verticalScroll(rememberScrollState())
@@ -590,6 +740,18 @@ fun EmulatorScreen(
                     Text("STAB ${telemetry.stability}% [$gradeLetter]", style = MonoTabularStyle, color = OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }
 
+                // Frame budget bar vs 16.6ms (60Hz) target
+                val budgetFrac = (profiler.avgMs / 16.67f).coerceIn(0.02f, 1f)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("FRAME BUDGET (16.6ms)", style = MonoTabularStyle, color = ZincDim, fontSize = 8.sp)
+                        Text("p95 ${"%.1f".format(profiler.p95Ms)} | 1%L ${"%.0f".format(telemetry.onePctLowFps)} FPS", style = MonoTabularStyle, color = PureWhite, fontSize = 8.sp)
+                    }
+                    Box(modifier = Modifier.fillMaxWidth().height(5.dp).background(SurfaceElevated)) {
+                        Box(modifier = Modifier.fillMaxWidth(budgetFrac).fillMaxHeight().background(PureWhite))
+                    }
+                }
+
                 SparklineChart(
                     label = "FRAME MS",
                     values = profiler.frameMs,
@@ -601,14 +763,25 @@ fun EmulatorScreen(
                     readout = "${"%.1f".format(telemetry.mips)} MIPS"
                 )
 
+                // Audio peak VU bar
+                val peak = telemetry.audioPeak.coerceIn(0f, 1f)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("AUDIO VU", style = MonoTabularStyle, color = ZincDim, fontSize = 8.sp)
+                    Box(modifier = Modifier.weight(1f).height(4.dp).background(SurfaceElevated)) {
+                        Box(modifier = Modifier.fillMaxWidth(peak).fillMaxHeight().background(PureWhite))
+                    }
+                    Text("${(peak * 100).toInt()}%", style = MonoTabularStyle, color = OffWhite, fontSize = 8.sp)
+                }
+
                 Text(
-                    text = "GPU  ${telemetry.vkDevice} (${telemetry.vkApi}${if (telemetry.vkFallback) " SW" else ""})\n" +
-                        "PM4  ${telemetry.pm4Packets} | DRW ${telemetry.drawCalls} | PRM ${telemetry.primitives}\n" +
-                        "HLE  ${telemetry.hleCalls} | STUB ${telemetry.stubHits} | RWND ${telemetry.rewindCount}",
+                    text = "CACHE ${if (telemetry.decodeCacheOn) "ON" else "OFF"} (${"%.1f".format(telemetry.cacheHitPct)}% HIT)\n" +
+                        "GPU   ${telemetry.vkDevice} (${telemetry.vkApi}${if (telemetry.vkFallback) " SW" else ""})\n" +
+                        "PM4   ${telemetry.pm4Packets} | DRW ${telemetry.drawCalls} | PRM ${telemetry.primitives}\n" +
+                        "HLE   ${telemetry.hleCalls} | STUB ${telemetry.stubHits} | RWND ${telemetry.rewindCount}",
                     style = MonoTabularStyle,
                     color = OffWhite,
-                    fontSize = 8.8.sp,
-                    lineHeight = 12.5.sp
+                    fontSize = 8.4.sp,
+                    lineHeight = 12.sp
                 )
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
                 Text("REGISTERS", style = MonoTabularStyle, color = PureWhite, fontSize = 8.5.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
@@ -652,6 +825,42 @@ fun EmulatorScreen(
                 }
             }
         }
+
+        // Crisp 320ms CRT-Lock Boot Splash Transition
+        AnimatedVisibility(
+            visible = showBootFlash,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(VoidBlack),
+                contentAlignment = Alignment.Center
+            ) {
+                BlueprintDotGrid(dotColor = Color(0xFF1A1A1E))
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    GuntherMascot(mood = GuntherMood.RUNNING, size = 100.dp)
+                    Text(
+                        text = "0x4F // BOOTING",
+                        style = MonoTabularStyle,
+                        color = ZincDim,
+                        fontSize = 10.sp,
+                        letterSpacing = 2.sp
+                    )
+                    Text(
+                        text = activeTitle.uppercase().ifEmpty { "ORBIS BINARY" },
+                        color = PureWhite,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 2.sp
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -685,14 +894,14 @@ private fun DrawerBtn(
             .background(if (active) PureWhite else SurfaceCard)
             .border(1.dp, if (active) PureWhite else HairlineStrong, RoundedCornerShape(RadiusBadge))
             .clickable { onClick() }
-            .padding(vertical = 7.dp, horizontal = 6.dp),
+            .padding(vertical = 7.dp, horizontal = 5.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
             style = MonoTabularStyle,
             color = if (active) VoidBlack else OffWhite,
-            fontSize = 9.sp,
+            fontSize = 8.5.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1
         )

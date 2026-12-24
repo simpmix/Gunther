@@ -999,6 +999,27 @@ static void testReviewRegressionsAndEdgeCases(const std::string& assetsDir) {
 
     // 8. Multi-threaded Emulator save/load/rewind/configure/telemetry hammer
     {
+        // Decode cache self-modifying code (SMC) exact invalidation check
+        MemoryManager mem;
+        X86_64Cpu cpu(mem);
+        cpu.setDecodeCacheEnabled(true);
+        mem.mapRegion(0x400000, 0x4000, MemProt::RWX, "smc");
+        // mov eax, 11; ret
+        const u8 prog1[] = { 0xB8, 11, 0, 0, 0, 0xF4 };
+        mem.writeBytes(0x400000, prog1, sizeof(prog1));
+        cpu.state().rip = 0x400000;
+        cpu.run(10);
+        u64 firstVal = cpu.state().gpr[RAX];
+        // Modify immediate directly inside the executed code page -> must bump codeGen!
+        u8 newImm = 77;
+        mem.fastWriteBytes(0x400001, &newImm, 1);
+        cpu.state().halted = false;
+        cpu.state().rip = 0x400000;
+        cpu.run(10);
+        u64 secondVal = cpu.state().gpr[RAX];
+        CHECK(firstVal == 11 && secondVal == 77,
+              "Pre-decoded instruction cache invalidates cleanly on self-modifying code write");
+
         auto elf = readFile(assetsDir + "/orbis_cube.elf");
         if (!elf.empty()) {
             Emulator emu;

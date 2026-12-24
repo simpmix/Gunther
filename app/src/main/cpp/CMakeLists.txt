@@ -15,7 +15,7 @@ add_library(gunther SHARED
 )
 
 target_include_directories(gunther PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_options(gunther PRIVATE -Wall -Wextra -Wno-unused-parameter -O3 -ffunction-sections -fdata-sections -fvisibility=hidden)
+target_compile_options(gunther PRIVATE -Wall -Wextra -Wno-unused-parameter -O3 -DNDEBUG -fomit-frame-pointer -fno-rtti -fno-exceptions -ffunction-sections -fdata-sections -fvisibility=hidden)
 target_link_options(gunther PRIVATE -Wl,--gc-sections)
 target_link_libraries(gunther PRIVATE
     gunther_core

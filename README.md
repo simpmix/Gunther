@@ -5,8 +5,8 @@
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v4.0.0-000000)
-![APK Size](https://img.shields.io/badge/APK%20size-3.46%20MiB-18181B)
+![Version](https://img.shields.io/badge/release-v5.0.0-000000)
+![APK Size](https://img.shields.io/badge/APK%20size-3.48%20MiB-18181B)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
@@ -49,9 +49,13 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ---
 
-## Key Features & Innovations (v4.0.0)
+## Key Features & Innovations (v5.0.0)
 
-- **Lean Monochrome Android Release APK:** **3.46 MiB** (`3,632,567 bytes`) — `libgunther.so`: 294 KiB (`301,363 B`) compressed on `arm64-v8a`, 306 KiB (`313,497 B`) on `x86_64`, R8 minified + resource shrunk.
+- **Leaner & Faster Native Core (`3.48 MiB` APK / `3,651,759 bytes`):** Compiled with `-O3 -DNDEBUG -fomit-frame-pointer -fno-rtti -fno-exceptions`, shrinking `libgunther.so` raw size **-13.5%** on `arm64-v8a` (`286,009 B` / `279 KiB` compressed, `684,120 B` raw) and **-9.1%** on `x86_64` (`301,671 B` / `295 KiB` compressed, `776,872 B` raw) while adding an 8K pre-decoded super-cache.
+- **Up to 3.34× Faster x86-64 Interpreter (`X86_64Cpu::DecodedInst`):** 8,192-entry direct-mapped pre-decoded instruction cache (`100.0%` hit rate on bundled demos) with exact per-page self-modifying code (`isCode` / `codeGen_`) invalidation, 64-instruction burst loop, `kEvenParity[256]` lookup table, and slice-cached `tlbLookupFast` (eliminates per-instruction `ldar` acquire barriers on ARM64).
+- **Accelerated Liverpool PM4 GPU & Zero-Wait Presenter:** Flat-shaded triangle fast path, incremental `z`/`r`/`g`/`b` stepping, hoisted frustum `z` checks, convex scanline early-exit, 64-bit pair clears, zero-lock TLB `VideoOut` row reads, and condition-variable Vulkan presentation (`frameCv_.notify_one()`, replacing `4ms` polling).
+- **Multi-Slot Saves, Per-Title Config & Live Hex Lab:** `S0`–`S3` save slots + `AUTO` inside the Quick Control Drawer, per-cartridge overrides (`TitleConfigStore`: res/FPS/speed/filter/audio), live 128-byte guest Hex & ASCII viewer (`02 LAB → MEM → HEX`), and an on-device Cache OFF vs ON micro-benchmark (`02 LAB → DOC` & `04 SYS`).
+- **Gameplay & Deck Polish:** Hold-to-Fast-Forward (`FF▸`), optional CRT micro-scanlines, `320ms` CRT-lock boot splash, Frame Budget Bar + `1% Low FPS` + Cache Hit % + Audio Peak VU bar, Compact Corner Pill, native `ACTION_SEND` crash report sharing, one-tap performance presets (`BATTERY 30Hz | BALANCED 60Hz | MAX TURBO`), pulsing status LED, and `SORT: IDX / RECENT / PLAYS / A-Z`.
 - **Günther Mascot Identity (`UNIT // 0x4F`):** Live animated monochrome Compose vector anime mascot (`GuntherMascot.kt`) with spring-hop tap interaction, deadpan `GuntherQuips`, reactive moods (`IDLE`, `RUNNING`, `PAUSED`, `FAULT`, `INSPECT`, `HAPPY`, `GLUM`), monochrome adaptive launcher icon, and standalone poster art ([`docs/images/gunther_mascot.svg`](docs/images/gunther_mascot.svg) / [`gunther_mascot.png`](docs/images/gunther_mascot.png)).
 - **Brutalist Monochrome Hardware UI:** Sharp `2.dp–4.dp` corners, `1.dp` hairlines, blueprint dot-matrix canvas, corner registration brackets, tabular monospace counters (`tnum`), custom inverted bottom deck (`01 DECK`, `02 LAB`, `03 LOGS`, `04 SYS`), 2-column cartridge sleeve grid with procedural monochrome artwork (`CartridgeArt.kt`), Quick-Resume auto-save strip, uncluttered gameplay bar with slide-down Quick Control Drawer, Fault Recovery Sheet, and Canvas-drawn DualShock 4 glyphs (preserving live `scePadSetLightBar` strip).
 - **Persistent User Library & Live `LOGS` Console:** Imported `.elf`/`.self` files persist in `filesDir/library/` with play count, last-played metadata, and deletion (`LibraryStore`). Dedicated `03 LOGS` tab filters `ALL` | `HLE` | `WARN/ERR` | `STDOUT` (`nativeGetStdoutText()`), search, auto-scroll, Copy All, and Clear.
@@ -60,16 +64,16 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 - **Time-Travel Rewind Ring Buffer:** Automatic copy-on-write deduplicated 4 KiB page snapshots (zero pages stored as `nullptr`) enabling instant rollback mid-gameplay or fault recovery.
 - **CRC32C `.gstate` v2 Save States & Auto-Save Resume:** Atomic write-then-rename, zero-page compression, full CPU/memory/heap/GPU/HLE persistence (v1 compatible), tamper rejection, and automatic `.auto.gstate` + PNG thumbnail on exit / system Back gesture.
 - **Orbis Flight Recorder, Live Sparkline Profiler & Watchdog:** Rolling 60-sample frame latency/MIPS sparklines inside the HUD, `avg`/`p95`/`max`/`jitter` metrics, unresolved NID stub tracker, PM4 opcode histogram, `A+`–`F` stability grade, copyable report, speed cycle (`0.5x`/`1x`/`2x`/`MAX`), and tight-spin runaway loop watchdog.
-- **97/97 Passing Host C++20 Tests & Benchmarks (`-O3`, Clang 23.1.8, Intel Core i7-8665U @ 1.90GHz):**
+- **98/98 Passing Host C++20 Tests & Back-to-Back Benchmarks (`v5.0.0` vs `v4.0.0`, identical machine/clock, Clang 23.1.8 `-O3`):**
 
-| Homebrew ELF | Workload | `gunther_tests` (200k / 1.2M instrs, warmed) | A/B `bench.exe` Median (2M / 5M instrs, v3 vs v2.1.0) |
-| :--- | :--- | :---: | :---: |
-| `orbis_starfield.elf` | PM4 `IT_INDIRECT_BUFFER` + batched `IT_DRAW_INDEX_2` + `EOP` (320×180) | **4,425–4,436 FPS** (`1.69 MIPS`) | **4,695 FPS** (`1.79 MIPS`) vs `4,593 FPS` |
-| `orbis_cube.elf` | PM4 `IT_DRAW_INDEX_AUTO` + SSE2 3D cube (320×180) | **2,400–2,820 FPS** (`2.70–3.17 MIPS`) | **2,744 FPS** (`3.09 MIPS`) vs `2,854 FPS` |
-| `orbis_selftest.elf` | Pixel-by-pixel x86-64 software framebuffer (guest 160×90, host 320×180) | **15.04–17.92 MIPS** (`37.6–44.8 FPS`) | **18.67 MIPS** (`33.6 FPS`) vs `19.43 MIPS` |
-| `orbis_plasma.elf` | Pixel-by-pixel x86-64 plasma + live audio synth (guest 160×90, host 320×180) | **13.86–19.30 MIPS** (`34.7–48.2 FPS`) | **15.39 MIPS** (`36.9 FPS`) vs `16.18 MIPS` |
+| Homebrew ELF | Workload | `v4.0.0` | `v5.0.0` (Cache OFF) | `v5.0.0` (Cache ON, 100.0% hit) | Speedup vs `v4.0.0` |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `orbis_selftest.elf` | Pixel-by-pixel x86-64 framebuffer (5M instrs) | `418.06 ms` (`11.96 MIPS`) | `573.43 ms` (`8.72 MIPS`) | **`125.25 ms` (`39.92 MIPS` / `71.9 FPS`)** | **`3.34×` faster** |
+| `orbis_plasma.elf` | Pixel-by-pixel plasma + audio synth (5M instrs) | `517.19 ms` (`9.67 MIPS`) | `552.18 ms` (`9.06 MIPS`) | **`181.69 ms` (`27.52 MIPS` / `66.0 FPS`)** | **`2.85×` faster** |
+| `orbis_starfield.elf` | PM4 `IB` + `DRAW_INDEX_2` + `EOP` (2M instrs) | `2,050.99 ms` (`2,560 FPS`) | `1,759.90 ms` (`2,983 FPS`) | **`1,504.72 ms` (`3,489 FPS`)** | **`1.36×` (+36.3% FPS)** |
+| `orbis_cube.elf` | PM4 `DRAW_INDEX_AUTO` + SSE2 3D cube (2M instrs) | `1,020.92 ms` (`1,739 FPS`) | `1,062.10 ms` (`1,671 FPS`) | **`866.62 ms` (`2,048 FPS`)** | **`1.18×` (+17.8% FPS)** |
 
-*(5-round alternating A/B test comparing v3 — after fixing the v3 `IMUL` `__int128`, cold `fault(const char*)`, and out-of-line `readReg`/`mod==3` regressions — against `HEAD`/v2.1.0 compiled with identical Clang 23.1.8 `-O3` flags shows parity within ~4% laptop turbo/scheduler variance: v3 ranges `4,318–4,868 FPS` starfield, `2,462–2,855 FPS` cube, `15.12–21.26 MIPS` selftest, `14.04–19.18 MIPS` plasma vs v2.1.0 ranges `3,807–5,042 FPS`, `2,694–2,966 FPS`, `17.66–22.24 MIPS`, `14.34–18.81 MIPS`. On a cold/throttled ~1.5 GHz battery clock, **both** v3 and v2.1.0 drop proportionally (e.g., `~2,424–2,863 FPS` starfield, `~1,618–1,838 FPS` cube, `~10.4–11.3 MIPS` selftest, `~8.2–8.4 MIPS` plasma). `gunther_tests` also runs shorter instruction budgets than `bench.exe` — 200k vs 2M for cube/starfield and 1.2M vs 5M for selftest/plasma — and `selftest` averages more frames/M instructions early in its 1.2M window.)*
+*(Measured back-to-back on the same throttled laptop CPU clock in the same run; peak AC/desktop clocks scale proportionally higher. `v5.0.0` also achieves **4.58×** on `orbis_selftest` and **3.04×** on `orbis_plasma` vs its own Cache OFF baseline.)*
 
 - **x86-64 CPU Interpreter (`core/src/cpu/x86_64_cpu.cpp`)**
   - Direct-mapped 64-entry Software TLB (`MemoryManager::tlbLookup`), zero-copy instruction fetch pointer, and O(1) `kLegacyPrefix[256]` lookup table
@@ -116,7 +120,7 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ## Installing on Android
 
-1. Build from source below (output: `app/build/outputs/apk/release/app-release.apk`, **3.46 MiB**), or grab the latest published build from [Releases](https://github.com/simpmix/Gunther/releases).
+1. Build from source below (output: `app/build/outputs/apk/release/app-release.apk`, **3.48 MiB**), or grab the latest published build from [Releases](https://github.com/simpmix/Gunther/releases).
 2. Sideload via ADB or file manager on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`):
    ```bash
    adb install -r app/build/outputs/apk/release/app-release.apk

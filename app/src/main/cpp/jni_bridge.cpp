@@ -13,7 +13,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <jni.h>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -30,8 +33,15 @@ struct EngineHolder {
     std::atomic<bool> presentThreadRunning{false};
     std::thread presentThread;
     std::atomic<gunther::u64> lastPresentedFrameId{0};
+    std::mutex frameCvMutex_;
+    std::condition_variable frameCv_;
+    std::atomic<bool> frameReadyFlag_{false};
 
     EngineHolder() : audioSink(emulator.audio()) {
+        emulator.setFrameReadyCallback([this]() {
+            frameReadyFlag_.store(true, std::memory_order_release);
+            frameCv_.notify_one();
+        });
         gunther::Logger::instance().setCallback([](const gunther::LogEntry& e) {
             int prio = ANDROID_LOG_INFO;
             switch (e.level) {
@@ -46,6 +56,7 @@ struct EngineHolder {
     }
 
     ~EngineHolder() {
+        emulator.setFrameReadyCallback(nullptr);
         stopPresenter();
         audioSink.stop();
         emulator.stop();
@@ -55,7 +66,7 @@ struct EngineHolder {
         if (presentThreadRunning.exchange(true)) return;
         presentThread = std::thread([this] {
             std::vector<gunther::u8> frameBuf;
-            while (presentThreadRunning.load()) {
+            while (presentThreadRunning.load(std::memory_order_relaxed)) {
                 gunther::u32 w = 0, h = 0;
                 gunther::u64 fid = 0;
                 emulator.copyFrameRGBA(frameBuf, w, h, fid);
@@ -63,7 +74,11 @@ struct EngineHolder {
                     renderer.presentFrame(frameBuf.data(), w, h);
                     lastPresentedFrameId.store(fid, std::memory_order_relaxed);
                 } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                    std::unique_lock<std::mutex> lk(frameCvMutex_);
+                    frameCv_.wait_for(lk, std::chrono::milliseconds(16), [this] {
+                        return !presentThreadRunning.load(std::memory_order_relaxed) ||
+                               frameReadyFlag_.exchange(false, std::memory_order_acq_rel);
+                    });
                 }
             }
         });
@@ -71,6 +86,7 @@ struct EngineHolder {
 
     void stopPresenter() {
         if (!presentThreadRunning.exchange(false)) return;
+        frameCv_.notify_all();
         if (presentThread.joinable()) presentThread.join();
     }
 };
@@ -276,6 +292,11 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env
        << "\"guardedFaults\":" << t.guardedFaults << ","
        << "\"watchdogHits\":" << t.watchdogTriggers << ","
        << "\"watchdogEnabled\":" << (t.watchdogEnabled ? "true" : "false") << ","
+       << "\"decodeCacheOn\":" << (t.decodeCacheEnabled ? "true" : "false") << ","
+       << "\"cacheHitPct\":" << finiteF(t.cacheHitPct) << ","
+       << "\"p95Ms\":" << finiteF(t.p95FrameMs) << ","
+       << "\"maxMs\":" << finiteF(t.maxFrameMs) << ","
+       << "\"onePctLowFps\":" << finiteF(t.onePctLowFps) << ","
        << "\"vkDevice\":\"" << escapeJson(vi.deviceName) << "\","
        << "\"vkApi\":\"" << escapeJson(vi.apiVersion) << "\","
        << "\"vkFallback\":" << (vi.usingFallback ? "true" : "false")
@@ -467,6 +488,102 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetRewindCount(JNIEnv*, jobj
 JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetWatchdogEnabled(JNIEnv*, jobject, jboolean enabled) {
     engine().emulator.setWatchdogEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetDecodeCacheEnabled(JNIEnv*, jobject, jboolean enabled) {
+    engine().emulator.setDecodeCacheEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeReadGuestMemoryHex(
+    JNIEnv* env, jobject, jlong addr, jint length) {
+    gunther::VAddr base = static_cast<gunther::VAddr>(addr);
+    std::size_t len = static_cast<std::size_t>(std::clamp(static_cast<int>(length), 16, 256));
+    std::vector<gunther::u8> buf(len, 0);
+    if (!engine().emulator.memory().readBytes(base, buf.data(), len)) {
+        return env->NewStringUTF("UNMAPPED OR FAULTED ADDRESS RANGE");
+    }
+    std::ostringstream ss;
+    for (std::size_t off = 0; off < len; off += 8) {
+        char line[128];
+        std::size_t n = std::min<std::size_t>(8, len - off);
+        int p = std::snprintf(line, sizeof(line), "%012llX: ", static_cast<unsigned long long>(base + off));
+        for (std::size_t i = 0; i < 8; ++i) {
+            if (i < n) p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p), "%02X ", buf[off + i]);
+            else p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p), "   ");
+        }
+        p += std::snprintf(line + p, sizeof(line) - static_cast<std::size_t>(p), " ");
+        for (std::size_t i = 0; i < n; ++i) {
+            char c = (buf[off + i] >= 32 && buf[off + i] <= 126) ? static_cast<char>(buf[off + i]) : '.';
+            line[p++] = c;
+        }
+        line[p] = '\0';
+        ss << line << "\n";
+    }
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeRunQuickBenchmark(JNIEnv* env, jobject) {
+    // Runs a clean isolated CPU + PM4 micro-benchmark (does not disturb active loaded title).
+    auto runLoop = [](bool cacheOn) -> std::pair<double, double> {
+        gunther::MemoryManager mem;
+        gunther::X86_64Cpu cpu(mem);
+        cpu.setDecodeCacheEnabled(cacheOn);
+        mem.mapRegion(0x400000, 0x4000, gunther::MemProt::RWX, "bench_code");
+        // Tight ALU + branch loop (5 instructions/iter * 200k = 1M instrs):
+        //   mov ecx, 200000; xor eax, eax
+        // loop: add eax, ecx; sub ecx, 1; jne loop; hlt
+        const gunther::u8 code[] = {
+            0xB9, 0x40, 0x0D, 0x03, 0x00, // mov ecx, 200000
+            0x31, 0xC0,                   // xor eax, eax
+            0x01, 0xC8,                   // add eax, ecx
+            0x83, 0xE9, 0x01,             // sub ecx, 1
+            0x75, 0xF9,                   // jne -7
+            0xF4                          // hlt
+        };
+        mem.writeBytes(0x400000, code, sizeof(code));
+        cpu.state().rip = 0x400000;
+        auto t0 = std::chrono::steady_clock::now();
+        gunther::u64 executed = cpu.run(1000000);
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        double mips = (ms > 0.001) ? (static_cast<double>(executed) / (ms * 1000.0)) : 0.0;
+        return {ms, mips};
+    };
+
+    auto [offMs, offMips] = runLoop(false);
+    auto [onMs, onMips] = runLoop(true);
+
+    // PM4 flat-triangle rasterizer benchmark (320x180, 1200 triangles)
+    gunther::MemoryManager gmem;
+    gunther::LiverpoolGpu gpu(gmem);
+    gpu.resizeFramebuffer(320, 180);
+    gunther::GpuVertex tri[3] = {
+        {0.0f, 0.7f, 0.4f, 0xFFFFFFFFu},
+        {-0.6f, -0.5f, 0.4f, 0xFFFFFFFFu},
+        {0.6f, -0.5f, 0.4f, 0xFFFFFFFFu},
+    };
+    auto gt0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 100; ++f) {
+        gpu.clearFramebuffer(0xFF000000u);
+        for (int t = 0; t < 12; ++t) gpu.drawTriangleList(tri, 3, true);
+        gpu.presentDirect();
+    }
+    auto gt1 = std::chrono::steady_clock::now();
+    double gpuMs = std::chrono::duration<double, std::milli>(gt1 - gt0).count();
+    double gpuFps = (gpuMs > 0.001) ? (100000.0 / gpuMs) : 0.0;
+    double speedup = (offMs > 0.001 && onMs > 0.001) ? (offMs / onMs) : 1.0;
+
+    char out[320];
+    std::snprintf(out, sizeof(out),
+        "CPU CACHE OFF : %.1f MIPS (%.2f ms)\n"
+        "CPU CACHE ON  : %.1f MIPS (%.2f ms)\n"
+        "DECODE SPEEDUP: %.2fx FASTER\n"
+        "PM4 320x180   : %.0f FPS (%.2f ms / 100 frames)",
+        offMips, offMs, onMips, onMs, speedup, gpuFps, gpuMs);
+    return env->NewStringUTF(out);
 }
 
 JNIEXPORT jstring JNICALL

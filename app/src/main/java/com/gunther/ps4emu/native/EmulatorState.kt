@@ -20,6 +20,11 @@ data class Telemetry(
     val guardedFaults: Long = 0L,
     val watchdogHits: Long = 0L,
     val watchdogEnabled: Boolean = true,
+    val decodeCacheOn: Boolean = true,
+    val cacheHitPct: Float = 0f,
+    val p95Ms: Float = 0f,
+    val maxMs: Float = 0f,
+    val onePctLowFps: Float = 0f,
     val instrs: Long = 0L,
     val frames: Long = 0L,
     val hleCalls: Long = 0L,
@@ -76,6 +81,11 @@ data class Telemetry(
                     guardedFaults = o.optLong("guardedFaults", 0L),
                     watchdogHits = o.optLong("watchdogHits", 0L),
                     watchdogEnabled = o.optBoolean("watchdogEnabled", true),
+                    decodeCacheOn = o.optBoolean("decodeCacheOn", true),
+                    cacheHitPct = o.optDouble("cacheHitPct", 0.0).toFloat(),
+                    p95Ms = o.optDouble("p95Ms", 0.0).toFloat(),
+                    maxMs = o.optDouble("maxMs", 0.0).toFloat(),
+                    onePctLowFps = o.optDouble("onePctLowFps", 0.0).toFloat(),
                     instrs = o.optLong("instrs", 0L),
                     frames = o.optLong("frames", 0L),
                     hleCalls = o.optLong("hleCalls", 0L),
@@ -312,7 +322,79 @@ data class EmulatorSettings(
     val rewindIntervalMs: Int = 1200,
     val autoSaveOnExit: Boolean = true,
     val watchdogEnabled: Boolean = true,
+    val decodeCacheEnabled: Boolean = true,
+    val compactHud: Boolean = false,
+    val crtScanlines: Boolean = false,
     val userName: String = "GuntherPlayer"
+)
+
+data class TitleOverride(
+    val titleId: String,
+    val renderWidth: Int = 0, // 0 = inherit global
+    val renderHeight: Int = 0,
+    val targetFps: Int = 0,
+    val speedMultiplier: Float = -1f, // -1f = inherit global
+    val filterLinear: Int = -1, // -1 = inherit, 0 = nearest, 1 = linear
+    val audioEnabled: Int = -1  // -1 = inherit, 0 = off, 1 = on
+) {
+    val hasAnyOverride: Boolean
+        get() = renderWidth > 0 || targetFps > 0 || speedMultiplier >= 0f || filterLinear >= 0 || audioEnabled >= 0
+
+    fun applyTo(base: EmulatorSettings): EmulatorSettings = base.copy(
+        renderWidth = if (renderWidth > 0) renderWidth else base.renderWidth,
+        renderHeight = if (renderHeight > 0) renderHeight else base.renderHeight,
+        targetFps = if (targetFps > 0) targetFps else base.targetFps,
+        speedMultiplier = if (speedMultiplier >= 0f) speedMultiplier else base.speedMultiplier,
+        filterLinear = if (filterLinear >= 0) (filterLinear == 1) else base.filterLinear,
+        audioEnabled = if (audioEnabled >= 0) (audioEnabled == 1) else base.audioEnabled
+    )
+}
+
+object TitleConfigStore {
+    private const val PREF_NAME = "gunther_title_cfg_v5"
+
+    fun load(context: Context, titleId: String): TitleOverride {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getString(titleId, null)
+            ?: return TitleOverride(titleId)
+        return try {
+            val o = JSONObject(raw)
+            TitleOverride(
+                titleId = titleId,
+                renderWidth = o.optInt("w", 0),
+                renderHeight = o.optInt("h", 0),
+                targetFps = o.optInt("fps", 0),
+                speedMultiplier = o.optDouble("spd", -1.0).toFloat(),
+                filterLinear = o.optInt("lin", -1),
+                audioEnabled = o.optInt("aud", -1)
+            )
+        } catch (_: Exception) {
+            TitleOverride(titleId)
+        }
+    }
+
+    fun save(context: Context, ov: TitleOverride) {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+        if (!ov.hasAnyOverride) {
+            prefs.remove(ov.titleId).apply()
+            return
+        }
+        val o = JSONObject().apply {
+            put("w", ov.renderWidth)
+            put("h", ov.renderHeight)
+            put("fps", ov.targetFps)
+            put("spd", ov.speedMultiplier.toDouble())
+            put("lin", ov.filterLinear)
+            put("aud", ov.audioEnabled)
+        }
+        prefs.putString(ov.titleId, o.toString()).apply()
+    }
+}
+
+data class SaveSlotInfo(
+    val slot: Int,
+    val exists: Boolean,
+    val sizeKB: Long,
+    val modifiedMs: Long
 )
 
 object SettingsStore {
@@ -335,6 +417,9 @@ object SettingsStore {
             rewindIntervalMs = p.getInt("rewindIntervalMs", 1200),
             autoSaveOnExit = p.getBoolean("autoSaveOnExit", true),
             watchdogEnabled = p.getBoolean("watchdogEnabled", true),
+            decodeCacheEnabled = p.getBoolean("decodeCacheEnabled", true),
+            compactHud = p.getBoolean("compactHud", false),
+            crtScanlines = p.getBoolean("crtScanlines", false),
             userName = p.getString("userName", "GuntherPlayer") ?: "GuntherPlayer"
         )
     }
@@ -355,6 +440,9 @@ object SettingsStore {
             .putInt("rewindIntervalMs", s.rewindIntervalMs)
             .putBoolean("autoSaveOnExit", s.autoSaveOnExit)
             .putBoolean("watchdogEnabled", s.watchdogEnabled)
+            .putBoolean("decodeCacheEnabled", s.decodeCacheEnabled)
+            .putBoolean("compactHud", s.compactHud)
+            .putBoolean("crtScanlines", s.crtScanlines)
             .putString("userName", s.userName)
             .apply()
     }
@@ -362,5 +450,17 @@ object SettingsStore {
     fun safeSlug(name: String): String = name.replace(Regex("[^A-Za-z0-9_-]"), "_").ifEmpty { "slot0" }
     fun autoSavePath(context: Context, name: String): String = "${context.filesDir.absolutePath}/${safeSlug(name)}.auto.gstate"
     fun quickSavePath(context: Context, name: String): String = "${context.filesDir.absolutePath}/${safeSlug(name)}.gstate"
+    fun slotPath(context: Context, name: String, slot: Int): String =
+        if (slot == 0) quickSavePath(context, name)
+        else "${context.filesDir.absolutePath}/${safeSlug(name)}.s$slot.gstate"
+    fun listSaveSlots(context: Context, name: String): List<SaveSlotInfo> = (0..3).map { s ->
+        val f = java.io.File(slotPath(context, name, s))
+        SaveSlotInfo(
+            slot = s,
+            exists = f.exists(),
+            sizeKB = if (f.exists()) (f.length() / 1024L).coerceAtLeast(1L) else 0L,
+            modifiedMs = if (f.exists()) f.lastModified() else 0L
+        )
+    }
     fun thumbPath(context: Context, name: String): String = "${context.filesDir.absolutePath}/${safeSlug(name)}.thumb.png"
 }

@@ -319,6 +319,7 @@ bool MemoryManager::writeBytes(VAddr addr, const void* src, std::size_t size) {
     const u8* in = static_cast<const u8*>(src);
     std::size_t remaining = size;
     VAddr cur = addr;
+    bool hitCode = false;
     while (remaining > 0) {
         u64 pageIdx = cur >> 12;
         u64 off = cur & kPageMask;
@@ -326,13 +327,16 @@ bool MemoryManager::writeBytes(VAddr addr, const void* src, std::size_t size) {
         auto it = pages_.find(pageIdx);
         if (it == pages_.end()) {
             lastFaultAddr_ = cur;
+            if (hitCode) codeGen_.fetch_add(1, std::memory_order_release);
             return false;
         }
+        if (it->second.isCode) hitCode = true;
         std::memcpy(it->second.data->data() + off, in, chunk);
         in += chunk;
         cur += chunk;
         remaining -= chunk;
     }
+    if (hitCode) codeGen_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -342,6 +346,7 @@ bool MemoryManager::fillBytes(VAddr addr, u8 value, u64 size) {
     std::lock_guard<std::mutex> lock(mutex_);
     u64 remaining = size;
     VAddr cur = addr;
+    bool hitCode = false;
     while (remaining > 0) {
         u64 pageIdx = cur >> 12;
         u64 pageOff = cur & kPageMask;
@@ -349,12 +354,15 @@ bool MemoryManager::fillBytes(VAddr addr, u8 value, u64 size) {
         auto it = pages_.find(pageIdx);
         if (it == pages_.end()) {
             lastFaultAddr_ = cur;
+            if (hitCode) codeGen_.fetch_add(1, std::memory_order_release);
             return false;
         }
+        if (it->second.isCode) hitCode = true;
         std::memset(it->second.data->data() + pageOff, value, static_cast<std::size_t>(chunk));
         cur += chunk;
         remaining -= chunk;
     }
+    if (hitCode) codeGen_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -375,16 +383,22 @@ bool MemoryManager::zeroRange(VAddr addr, u64 size) {
     std::lock_guard<std::mutex> lock(mutex_);
     u64 remaining = size;
     VAddr cur = addr;
+    bool hitCode = false;
     while (remaining > 0) {
         u64 pageIdx = cur >> 12;
         u64 pageOff = cur & kPageMask;
         u64 chunk = std::min<u64>(remaining, kPageSize - pageOff);
         auto it = pages_.find(pageIdx);
-        if (it == pages_.end()) return false;
+        if (it == pages_.end()) {
+            if (hitCode) codeGen_.fetch_add(1, std::memory_order_release);
+            return false;
+        }
+        if (it->second.isCode) hitCode = true;
         std::memset(it->second.data->data() + pageOff, 0, static_cast<std::size_t>(chunk));
         cur += chunk;
         remaining -= chunk;
     }
+    if (hitCode) codeGen_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -404,8 +418,20 @@ u8* MemoryManager::tlbFill(u64 pageIdx) const {
     auto& e = tlb_[pageIdx & kTlbMask];
     e.pageIdx = pageIdx;
     e.ptr = ptr;
+    e.isCode = it->second.isCode;
     e.gen = tlbGen_.load(std::memory_order_acquire);
     return ptr;
+}
+
+void MemoryManager::markPageCode(u64 pageIdx) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = pages_.find(pageIdx);
+    if (it == pages_.end()) return;
+    it->second.isCode = 1;
+    auto& e = tlb_[pageIdx & kTlbMask];
+    if (e.pageIdx == pageIdx && e.gen == tlbGen_.load(std::memory_order_relaxed)) {
+        e.isCode = 1;
+    }
 }
 
 std::size_t MemoryManager::readUpTo(VAddr addr, u8* dst, std::size_t maxBytes) const {

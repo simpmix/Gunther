@@ -90,6 +90,11 @@ struct TelemetrySnapshot {
     std::string faultReason;
     std::string currentDisasm;
     bool watchdogEnabled = true;
+    bool decodeCacheEnabled = true;
+    f32 cacheHitPct = 0.0f;
+    f32 p95FrameMs = 0.0f;
+    f32 maxFrameMs = 0.0f;
+    f32 onePctLowFps = 0.0f;
     u64 guardedFaults = 0;
     u64 watchdogTriggers = 0;
 };
@@ -126,6 +131,8 @@ public:
     f32 speedMultiplier() const { return speedMultiplier_.load(std::memory_order_relaxed); }
     void setRewindConfig(bool enabled, u32 intervalMs = 1200);
     void setWatchdogEnabled(bool enabled);
+    void setDecodeCacheEnabled(bool enabled);
+    bool decodeCacheEnabled() const { return cpu_.decodeCacheEnabled(); }
 
     // Time-Travel Rewind Ring Buffer (thread-safe)
     void captureRewindPoint();

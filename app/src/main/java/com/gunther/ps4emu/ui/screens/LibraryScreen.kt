@@ -1,6 +1,12 @@
 package com.gunther.ps4emu.ui.screens
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -27,9 +34,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.gunther.ps4emu.native.HomebrewTitle
 import com.gunther.ps4emu.native.SettingsStore
+import com.gunther.ps4emu.native.TitleConfigStore
 import com.gunther.ps4emu.native.TitleMeta
+import com.gunther.ps4emu.native.TitleOverride
 import com.gunther.ps4emu.ui.components.CartridgeArt
 import com.gunther.ps4emu.ui.components.GuntherMascot
 import com.gunther.ps4emu.ui.components.GuntherMood
@@ -38,6 +48,13 @@ import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private enum class DeckSort(val label: String) {
+    ORDER("IDX"),
+    RECENT("RECENT"),
+    PLAYS("PLAYS"),
+    NAME("A-Z")
+}
 
 @Composable
 fun LibraryScreen(
@@ -53,18 +70,35 @@ fun LibraryScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     var selectedFilter by remember { mutableStateOf("ALL") }
+    var sortMode by remember { mutableStateOf(DeckSort.ORDER) }
     var quipIndex by remember { mutableIntStateOf(0) }
+    var configTarget by remember { mutableStateOf<HomebrewTitle?>(null) }
+    var configVersion by remember { mutableIntStateOf(0) }
     val filters = listOf("ALL", "PM4", "VIDEO", "DIAG", "USER")
 
-    val visibleTitles = remember(titles, selectedFilter) {
-        if (selectedFilter == "ALL") titles
+    // Subtle pulsing status LED alpha
+    val ledAnim = rememberInfiniteTransition(label = "deck_led")
+    val ledAlpha by ledAnim.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.28f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse),
+        label = "led_a"
+    )
+
+    val visibleTitles = remember(titles, selectedFilter, sortMode, titleMeta) {
+        val filtered = if (selectedFilter == "ALL") titles
         else titles.filter { it.category == selectedFilter }
+        when (sortMode) {
+            DeckSort.ORDER -> filtered
+            DeckSort.RECENT -> filtered.sortedByDescending { titleMeta[it.title]?.lastPlayedMs ?: 0L }
+            DeckSort.PLAYS -> filtered.sortedByDescending { titleMeta[it.title]?.playCount ?: 0 }
+            DeckSort.NAME -> filtered.sortedBy { it.title.lowercase() }
+        }
     }
 
-    // Check which titles have an .auto.gstate + saved thumbnail off the UI thread
     var autoSaves by remember { mutableStateOf<Set<String>>(emptySet()) }
     var thumbs by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
-    LaunchedEffect(titles, resumeVersion) {
+    LaunchedEffect(titles, resumeVersion, configVersion) {
         val (autos, decodedMap) = withContext(Dispatchers.IO) {
             val a = mutableSetOf<String>()
             val t = mutableMapOf<String, ImageBitmap>()
@@ -88,14 +122,12 @@ fun LibraryScreen(
         thumbs = decodedMap
     }
 
-    // Pick most recently played title that has an auto-save for the quick-resume strip
     val quickResumeTitle = remember(titles, autoSaves, titleMeta) {
         titles
             .filter { autoSaves.contains(it.title) }
             .maxByOrNull { titleMeta[it.title]?.lastPlayedMs ?: 0L }
     }
 
-    // Pair visible titles into clean 2-column cartridge sleeve rows
     val rows = remember(visibleTitles) { visibleTitles.chunked(2) }
 
     Box(
@@ -112,7 +144,7 @@ fun LibraryScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp)
         ) {
-            // Editorial masthead featuring Günther (interactive tap-to-hop + quips!)
+            // Editorial masthead featuring Günther
             item {
                 Column(
                     modifier = Modifier
@@ -147,11 +179,18 @@ fun LibraryScreen(
                                     )
                                 }
                                 Text(
-                                    text = "ORBIS // 04",
+                                    text = "ORBIS // 05",
                                     style = MonoTabularStyle,
                                     color = ZincDim,
                                     fontSize = 9.5.sp,
                                     letterSpacing = 1.8.sp
+                                )
+                                // Live pulsing hardware status LED
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.dp)
+                                        .alpha(ledAlpha)
+                                        .background(PureWhite)
                                 )
                             }
                             Spacer(Modifier.height(4.dp))
@@ -172,7 +211,6 @@ fun LibraryScreen(
                                 letterSpacing = 1.1.sp
                             )
                             Spacer(Modifier.height(8.dp))
-                            // Deadpan quip speech strip
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -198,7 +236,6 @@ fun LibraryScreen(
 
                         Spacer(Modifier.width(8.dp))
 
-                        // Interactive framed anime mascot badge
                         Box(
                             modifier = Modifier
                                 .size(98.dp)
@@ -218,7 +255,6 @@ fun LibraryScreen(
                         }
                     }
 
-                    // Bottom spec ticker strip
                     Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
                     Row(
                         modifier = Modifier
@@ -229,14 +265,14 @@ fun LibraryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "%02d READY  //  12 HLE  //  PM4+GCN".format(titles.size),
+                            text = "%02d READY  //  12 HLE  //  8K DECODE CACHE".format(titles.size),
                             style = MonoTabularStyle,
                             color = TextMuted,
                             fontSize = 8.5.sp,
-                            letterSpacing = 0.8.sp
+                            letterSpacing = 0.7.sp
                         )
                         Text(
-                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v4.0",
+                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v5.0",
                             style = MonoTabularStyle,
                             color = PureWhite,
                             fontSize = 8.5.sp,
@@ -247,7 +283,6 @@ fun LibraryScreen(
                 }
             }
 
-            // Quick-Resume cartridge banner (shown only when an auto-save exists)
             if (quickResumeTitle != null) {
                 item {
                     val qrThumb = thumbs[quickResumeTitle.title]
@@ -315,7 +350,6 @@ fun LibraryScreen(
                 }
             }
 
-            // Sharp hardware utility actions
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -363,23 +397,41 @@ fun LibraryScreen(
                 }
             }
 
-            // Category filter strip
+            // Category filter + Sort cycle row
             item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "CARTRIDGES [%02d]".format(visibleTitles.size),
-                        style = MonoTabularStyle,
-                        color = ZincDim,
-                        fontSize = 9.sp,
-                        letterSpacing = 1.4.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "CARTRIDGES [%02d]".format(visibleTitles.size),
+                            style = MonoTabularStyle,
+                            color = ZincDim,
+                            fontSize = 9.sp,
+                            letterSpacing = 1.4.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Box(
+                            modifier = Modifier
+                                .background(SurfaceCard)
+                                .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
+                                .clickable {
+                                    val all = DeckSort.entries
+                                    sortMode = all[(sortMode.ordinal + 1) % all.size]
+                                }
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "SORT: ${sortMode.label} ↻",
+                                style = MonoTabularStyle,
+                                color = OffWhite,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         filters.forEach { f ->
                             val active = selectedFilter == f
@@ -388,7 +440,7 @@ fun LibraryScreen(
                                     .background(if (active) PureWhite else SurfaceCard)
                                     .border(1.dp, if (active) PureWhite else Hairline, RoundedCornerShape(RadiusBadge))
                                     .clickable { selectedFilter = f }
-                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
                             ) {
                                 Text(
                                     text = f,
@@ -403,7 +455,6 @@ fun LibraryScreen(
                 }
             }
 
-            // Empty USER category state
             if (visibleTitles.isEmpty()) {
                 item {
                     Column(
@@ -433,7 +484,6 @@ fun LibraryScreen(
                 }
             }
 
-            // 2-column bespoke cartridge sleeve grid
             items(rows) { pair ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -441,14 +491,19 @@ fun LibraryScreen(
                 ) {
                     pair.forEach { item ->
                         val indexNum = (titles.indexOf(item) + 1).coerceAtLeast(1)
+                        val hasCustomCfg = remember(item.id, configVersion) {
+                            TitleConfigStore.load(context, item.id).hasAnyOverride
+                        }
                         CartridgeSleeve(
                             indexNum = indexNum,
                             item = item,
                             meta = titleMeta[item.title],
                             hasAutoSave = autoSaves.contains(item.title),
+                            hasCustomCfg = hasCustomCfg,
                             thumbBitmap = thumbs[item.title],
                             onLaunch = { onLaunchTitle(item, false) },
                             onResume = { onLaunchTitle(item, true) },
+                            onConfig = { configTarget = item },
                             onDelete = if (item.isUserImported) ({ onDeleteUserTitle(item) }) else null,
                             modifier = Modifier.weight(1f)
                         )
@@ -459,7 +514,6 @@ fun LibraryScreen(
                 }
             }
 
-            // Honest scope footnote
             item {
                 Column(
                     modifier = Modifier
@@ -488,6 +542,163 @@ fun LibraryScreen(
             }
         }
     }
+
+    // Sharp Monochrome Per-Title Override Config Dialog
+    val cfgItem = configTarget
+    if (cfgItem != null) {
+        TitleOverrideDialog(
+            item = cfgItem,
+            hasAutoSave = autoSaves.contains(cfgItem.title),
+            onDismiss = { configTarget = null },
+            onSaved = {
+                configVersion++
+                configTarget = null
+            },
+            onDeleteAutoSave = {
+                try { File(SettingsStore.autoSavePath(context, cfgItem.title)).delete() } catch (_: Exception) {}
+                configVersion++
+            }
+        )
+    }
+}
+
+@Composable
+private fun TitleOverrideDialog(
+    item: HomebrewTitle,
+    hasAutoSave: Boolean,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit,
+    onDeleteAutoSave: () -> Unit
+) {
+    val context = LocalContext.current
+    var ov by remember(item.id) { mutableStateOf(TitleConfigStore.load(context, item.id)) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(CarbonBg)
+                .border(1.5.dp, PureWhite, RoundedCornerShape(RadiusPanel))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("PER-TITLE OVERRIDE // ${item.id}", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp)
+                    Text(item.title, color = PureWhite, fontSize = 15.sp, fontWeight = FontWeight.Black)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(26.dp)
+                        .border(1.dp, HairlineStrong)
+                        .clickable { onDismiss() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(GuntherIcons.Close, contentDescription = "Close", tint = PureWhite, modifier = Modifier.size(14.dp))
+                }
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+
+            Text("RESOLUTION", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf(Triple("AUTO", 0, 0), Triple("320p", 320, 180), Triple("480p", 480, 270), Triple("640p", 640, 360)).forEach { (lbl, w, h) ->
+                    OvPill(lbl, ov.renderWidth == w, Modifier.weight(1f)) {
+                        ov = ov.copy(renderWidth = w, renderHeight = h)
+                    }
+                }
+            }
+
+            Text("TARGET FPS", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("AUTO" to 0, "30" to 30, "60" to 60).forEach { (lbl, f) ->
+                    OvPill(lbl, ov.targetFps == f, Modifier.weight(1f)) {
+                        ov = ov.copy(targetFps = f)
+                    }
+                }
+            }
+
+            Text("SPEED", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("AUTO" to -1f, "1x" to 1f, "2x" to 2f, "MAX" to 0f).forEach { (lbl, spd) ->
+                    OvPill(lbl, ov.speedMultiplier == spd, Modifier.weight(1f)) {
+                        ov = ov.copy(speedMultiplier = spd)
+                    }
+                }
+            }
+
+            Text("SCALING & AUDIO", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                OvPill("FLT:AUTO", ov.filterLinear == -1, Modifier.weight(1f)) { ov = ov.copy(filterLinear = -1) }
+                OvPill("LIN", ov.filterLinear == 1, Modifier.weight(0.75f)) { ov = ov.copy(filterLinear = 1) }
+                OvPill("NEAR", ov.filterLinear == 0, Modifier.weight(0.75f)) { ov = ov.copy(filterLinear = 0) }
+                OvPill(if (ov.audioEnabled == 0) "MUTE" else if (ov.audioEnabled == 1) "AUD:ON" else "AUD:AUTO", false, Modifier.weight(1f)) {
+                    val nxt = when (ov.audioEnabled) { -1 -> 1; 1 -> 0; else -> -1 }
+                    ov = ov.copy(audioEnabled = nxt)
+                }
+            }
+
+            if (hasAutoSave) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SurfaceCard)
+                        .border(1.dp, HairlineStrong)
+                        .clickable { onDeleteAutoSave() }
+                        .padding(vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("DELETE AUTO-SAVE STATE", style = MonoTabularStyle, color = OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .border(1.dp, HairlineStrong)
+                        .clickable {
+                            TitleConfigStore.save(context, TitleOverride(item.id))
+                            onSaved()
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("RESET GLOBAL", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(PureWhite)
+                        .clickable {
+                            TitleConfigStore.save(context, ov)
+                            onSaved()
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("SAVE", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.5.sp, fontWeight = FontWeight.Black)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OvPill(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(
+        modifier = modifier
+            .background(if (selected) PureWhite else VoidBlack)
+            .border(1.dp, if (selected) PureWhite else HairlineStrong, RoundedCornerShape(RadiusBadge))
+            .clickable { onClick() }
+            .padding(vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, style = MonoTabularStyle, color = if (selected) VoidBlack else OffWhite, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+    }
 }
 
 @Composable
@@ -496,9 +707,11 @@ private fun CartridgeSleeve(
     item: HomebrewTitle,
     meta: TitleMeta?,
     hasAutoSave: Boolean,
+    hasCustomCfg: Boolean,
     thumbBitmap: ImageBitmap?,
     onLaunch: () -> Unit,
     onResume: () -> Unit,
+    onConfig: () -> Unit,
     onDelete: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
@@ -508,7 +721,6 @@ private fun CartridgeSleeve(
             .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
             .clickable { onLaunch() }
     ) {
-        // Artwork window with index stamp + corner ticks
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -525,7 +737,6 @@ private fun CartridgeSleeve(
             } else {
                 CartridgeArt(item.id)
             }
-            // Corner index stamp
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -541,18 +752,38 @@ private fun CartridgeSleeve(
                     fontWeight = FontWeight.Black
                 )
             }
-            if (onDelete != null) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(22.dp)
-                        .background(VoidBlack.copy(alpha = 0.85f))
-                        .border(1.dp, HairlineStrong)
-                        .clickable { onDelete() },
+                        .size(21.dp)
+                        .background(if (hasCustomCfg) PureWhite else VoidBlack.copy(alpha = 0.85f))
+                        .border(1.dp, if (hasCustomCfg) PureWhite else HairlineStrong)
+                        .clickable { onConfig() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(GuntherIcons.Trash, contentDescription = "Remove", tint = OffWhite, modifier = Modifier.size(13.dp))
+                    Icon(
+                        GuntherIcons.Sliders,
+                        contentDescription = "Per-title config",
+                        tint = if (hasCustomCfg) VoidBlack else OffWhite,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+                if (onDelete != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(21.dp)
+                            .background(VoidBlack.copy(alpha = 0.85f))
+                            .border(1.dp, HairlineStrong)
+                            .clickable { onDelete() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(GuntherIcons.Trash, contentDescription = "Remove", tint = OffWhite, modifier = Modifier.size(12.dp))
+                    }
                 }
             }
         }
@@ -607,7 +838,6 @@ private fun CartridgeSleeve(
 
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
 
-        // Crisp action bar at base of sleeve
         Row(modifier = Modifier.fillMaxWidth().height(28.dp)) {
             Box(
                 modifier = Modifier

@@ -28,6 +28,7 @@ import com.gunther.ps4emu.native.EmulatorSettings
 import com.gunther.ps4emu.native.HomebrewTitle
 import com.gunther.ps4emu.native.LibraryStore
 import com.gunther.ps4emu.native.SettingsStore
+import com.gunther.ps4emu.native.TitleConfigStore
 import com.gunther.ps4emu.ui.screens.EmulatorScreen
 import com.gunther.ps4emu.ui.screens.InspectorScreen
 import com.gunther.ps4emu.ui.screens.LibraryScreen
@@ -111,22 +112,27 @@ fun GuntherApp() {
 
     val allTitles = remember(bundledTitles, userTitles) { bundledTitles + userTitles }
 
+    fun applyNativeConfig(cfg: EmulatorSettings) {
+        EmulatorBridge.nativeSetFilterLinear(cfg.filterLinear)
+        EmulatorBridge.nativeSetSpeed(cfg.speedMultiplier)
+        EmulatorBridge.nativeSetRewindConfig(cfg.rewindEnabled, cfg.rewindIntervalMs)
+        EmulatorBridge.nativeSetWatchdogEnabled(cfg.watchdogEnabled)
+        EmulatorBridge.nativeSetDecodeCacheEnabled(cfg.decodeCacheEnabled)
+        EmulatorBridge.nativeConfigure(
+            width = cfg.renderWidth,
+            height = cfg.renderHeight,
+            targetFps = cfg.targetFps,
+            audioEnabled = cfg.audioEnabled,
+            volume = cfg.masterVolume,
+            dataDir = context.filesDir.absolutePath,
+            userName = cfg.userName
+        )
+    }
+
     fun applySettings(newSettings: EmulatorSettings) {
         settings = newSettings
         SettingsStore.save(context, newSettings)
-        EmulatorBridge.nativeSetFilterLinear(newSettings.filterLinear)
-        EmulatorBridge.nativeSetSpeed(newSettings.speedMultiplier)
-        EmulatorBridge.nativeSetRewindConfig(newSettings.rewindEnabled, newSettings.rewindIntervalMs)
-        EmulatorBridge.nativeSetWatchdogEnabled(newSettings.watchdogEnabled)
-        EmulatorBridge.nativeConfigure(
-            width = newSettings.renderWidth,
-            height = newSettings.renderHeight,
-            targetFps = newSettings.targetFps,
-            audioEnabled = newSettings.audioEnabled,
-            volume = newSettings.masterVolume,
-            dataDir = context.filesDir.absolutePath,
-            userName = newSettings.userName
-        )
+        applyNativeConfig(newSettings)
     }
 
     LaunchedEffect(Unit) {
@@ -135,7 +141,8 @@ fun GuntherApp() {
 
     fun launchBytes(bytes: ByteArray, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
-        applySettings(settings)
+        val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
+        applyNativeConfig(effective)
         titleMeta = LibraryStore.recordLaunch(context, name)
         val err = EmulatorBridge.nativeLoadElfBytes(bytes, name, titleId)
         activeTitle = name

@@ -25,11 +25,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
+import com.gunther.ps4emu.native.Telemetry
 import com.gunther.ps4emu.ui.components.GuntherMascot
 import com.gunther.ps4emu.ui.components.GuntherMood
 import com.gunther.ps4emu.ui.components.GuntherQuips
 import com.gunther.ps4emu.ui.theme.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class InspectorTab(val label: String) {
     BINARY("BIN"),
@@ -67,9 +71,22 @@ fun InspectorScreen(
     var gcnReport by remember { mutableStateOf("") }
     var glslReport by remember { mutableStateOf("") }
     var memMapReport by remember { mutableStateOf("") }
+    var memMode by remember { mutableStateOf("MAP") }
+    var hexAddrInput by remember { mutableStateOf("0x400000") }
+    var hexDumpText by remember { mutableStateOf("") }
     var diagReport by remember { mutableStateOf(EmulatorBridge.nativeGetDiagnosticsText()) }
+    var benchResult by remember { mutableStateOf("") }
+    var benchRunning by remember { mutableStateOf(false) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
+    fun loadHexAt(raw: String) {
+        val clean = raw.trim().removePrefix("0x").removePrefix("0X")
+        val addr = clean.toLongOrNull(16)
+        hexDumpText = if (addr == null) "INVALID HEX ADDRESS"
+        else EmulatorBridge.nativeReadGuestMemoryHex(addr, 128)
+    }
 
     // Live as-you-type SHA-1 Orbis NID calculation
     val nidResult = remember(symbolInput) {
@@ -394,42 +411,112 @@ fun InspectorScreen(
                     }
 
                     InspectorTab.MEMORY -> {
-                        LabPanel("64-BIT VIRTUAL ADDRESS SPACE") {
-                            LabActionBtn("REFRESH REGIONS", inverted = false) {
-                                memMapReport = EmulatorBridge.nativeGetMemoryMapText()
-                            }
-                            if (parsedMemRegions.isEmpty()) {
-                                EmptyLabCard(GuntherMood.PAUSED, memMapReport.ifEmpty { "BOOT A HOMEBREW BINARY TO INSPECT MAPPED PAGES." })
-                            } else {
-                                val maxSize = parsedMemRegions.maxOf { it.sizeKiB }.coerceAtLeast(1L)
-                                parsedMemRegions.forEach { reg ->
-                                    val frac = (reg.sizeKiB.toFloat() / maxSize.toFloat()).coerceIn(0.03f, 1f)
-                                    Column(
+                        LabPanel("64-BIT VIRTUAL ADDRESS SPACE & LIVE HEX") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
+                            ) {
+                                listOf("MAP", "HEX").forEachIndexed { i, mode ->
+                                    val sel = memMode == mode
+                                    Box(
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(VoidBlack)
-                                            .border(1.dp, Hairline, RoundedCornerShape(RadiusBadge))
-                                            .padding(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            .weight(1f)
+                                            .background(if (sel) PureWhite else VoidBlack)
+                                            .clickable {
+                                                memMode = mode
+                                                if (mode == "MAP") memMapReport = EmulatorBridge.nativeGetMemoryMapText()
+                                                else loadHexAt(hexAddrInput)
+                                            }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        Text(mode, style = MonoTabularStyle, color = if (sel) VoidBlack else OffWhite, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    if (i == 0) Box(Modifier.width(1.dp).height(28.dp).background(HairlineStrong))
+                                }
+                            }
+                            if (memMode == "MAP") {
+                                LabActionBtn("REFRESH REGIONS", inverted = false) {
+                                    memMapReport = EmulatorBridge.nativeGetMemoryMapText()
+                                }
+                                if (parsedMemRegions.isEmpty()) {
+                                    EmptyLabCard(GuntherMood.PAUSED, memMapReport.ifEmpty { "BOOT A HOMEBREW BINARY TO INSPECT MAPPED PAGES." })
+                                } else {
+                                    val maxSize = parsedMemRegions.maxOf { it.sizeKiB }.coerceAtLeast(1L)
+                                    parsedMemRegions.forEach { reg ->
+                                        val frac = (reg.sizeKiB.toFloat() / maxSize.toFloat()).coerceIn(0.03f, 1f)
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(VoidBlack)
+                                                .border(1.dp, Hairline, RoundedCornerShape(RadiusBadge))
+                                                .clickable {
+                                                    hexAddrInput = reg.start
+                                                    memMode = "HEX"
+                                                    loadHexAt(reg.start)
+                                                }
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
-                                            Text(reg.name, style = MonoTabularStyle, color = PureWhite, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                            Text("${reg.sizeKiB} KiB", style = MonoTabularStyle, color = OffWhite, fontSize = 9.5.sp)
-                                        }
-                                        Text("${reg.start}  ..  ${reg.end}", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp)
-                                        Box(modifier = Modifier.fillMaxWidth().height(5.dp).background(SurfaceElevated)) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth(frac)
-                                                    .fillMaxHeight()
-                                                    .background(PureWhite)
-                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(reg.name, style = MonoTabularStyle, color = PureWhite, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                Text("${reg.sizeKiB} KiB", style = MonoTabularStyle, color = OffWhite, fontSize = 9.5.sp)
+                                            }
+                                            Text("${reg.start}  ..  ${reg.end}  [TAP HEX]", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp)
+                                            Box(modifier = Modifier.fillMaxWidth().height(5.dp).background(SurfaceElevated)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth(frac)
+                                                        .fillMaxHeight()
+                                                        .background(PureWhite)
+                                                )
+                                            }
                                         }
                                     }
                                 }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    OutlinedTextField(
+                                        value = hexAddrInput,
+                                        onValueChange = { hexAddrInput = it },
+                                        label = { Text("Guest Hex Address", style = MonoTabularStyle, fontSize = 9.5.sp) },
+                                        singleLine = true,
+                                        textStyle = MonoTabularStyle.copy(color = PureWhite, fontSize = 11.sp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = PureWhite,
+                                            unfocusedBorderColor = HairlineStrong,
+                                            cursorColor = PureWhite
+                                        ),
+                                        shape = RoundedCornerShape(RadiusBadge),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    LabActionBtn("PEEK", inverted = true) { loadHexAt(hexAddrInput) }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                    listOf("0x400000" to "CODE", "RIP" to "RIP", "RSP" to "RSP", "0x2000000000" to "HEAP").forEach { (addrOrKey, lbl) ->
+                                        LabActionBtn(lbl, inverted = false, modifier = Modifier.weight(1f)) {
+                                            val t = Telemetry.fromJson(EmulatorBridge.nativeGetTelemetryJson())
+                                            val target = when (addrOrKey) {
+                                                "RIP" -> t.rip
+                                                "RSP" -> t.rsp
+                                                else -> addrOrKey
+                                            }
+                                            hexAddrInput = target
+                                            loadHexAt(target)
+                                        }
+                                    }
+                                }
+                                NumberedCodeBox(
+                                    title = "GUEST MEMORY // 128 BYTES",
+                                    content = hexDumpText.ifEmpty { "Tap PEEK or a quick-jump chip above." },
+                                    onCopy = if (hexDumpText.isNotEmpty()) {
+                                        { clipboard.setText(AnnotatedString(hexDumpText)); statusNotice = "COPIED" }
+                                    } else null
+                                )
                             }
                         }
                     }
@@ -474,14 +561,36 @@ fun InspectorScreen(
                                 diagReport = EmulatorBridge.nativeGetDiagnosticsText()
                                 statusNotice = "UPDATED"
                             }
-                            LabActionBtn("COPY RPT", inverted = false, modifier = Modifier.weight(1f)) {
+                            LabActionBtn(if (benchRunning) "RUNNING..." else "BENCH", inverted = false, modifier = Modifier.weight(1f)) {
+                                if (!benchRunning) {
+                                    benchRunning = true
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) { EmulatorBridge.nativeRunQuickBenchmark() }
+                                        benchResult = res
+                                        benchRunning = false
+                                        statusNotice = "BENCH DONE"
+                                    }
+                                }
+                            }
+                            LabActionBtn("COPY", inverted = false, modifier = Modifier.weight(0.8f)) {
                                 clipboard.setText(AnnotatedString(diagReport))
                                 statusNotice = "COPIED"
                             }
-                            LabActionBtn("CLR LOGS", inverted = false, modifier = Modifier.weight(1f)) {
+                            LabActionBtn("CLR", inverted = false, modifier = Modifier.weight(0.65f)) {
                                 EmulatorBridge.nativeClearLogs()
                                 statusNotice = "CLEARED"
                             }
+                        }
+
+                        if (benchResult.isNotEmpty()) {
+                            NumberedCodeBox(
+                                title = "ON-DEVICE MICRO-BENCHMARK (CACHE OFF vs ON)",
+                                content = benchResult,
+                                onCopy = {
+                                    clipboard.setText(AnnotatedString(benchResult))
+                                    statusNotice = "COPIED"
+                                }
+                            )
                         }
 
                         NumberedCodeBox(

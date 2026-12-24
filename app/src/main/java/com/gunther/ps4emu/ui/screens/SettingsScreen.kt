@@ -32,7 +32,10 @@ import com.gunther.ps4emu.native.EmulatorSettings
 import com.gunther.ps4emu.ui.components.GuntherMascot
 import com.gunther.ps4emu.ui.components.GuntherMood
 import com.gunther.ps4emu.ui.theme.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SettingsScreen(
@@ -43,7 +46,10 @@ fun SettingsScreen(
     val vkInfo = remember { EmulatorBridge.nativeGetVulkanInfo() }
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     var notice by remember { mutableStateOf<String?>(null) }
+    var benchOut by remember { mutableStateOf("") }
+    var benchRunning by remember { mutableStateOf(false) }
 
     LaunchedEffect(notice) {
         if (notice != null) {
@@ -93,6 +99,22 @@ fun SettingsScreen(
 
             Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
 
+            // One-tap performance presets
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                MonoSegment("BATTERY 30Hz", settings.targetFps == 30 && settings.renderWidth == 320, Modifier.weight(1f)) {
+                    onUpdateSettings(settings.copy(renderWidth = 320, renderHeight = 180, targetFps = 30, speedMultiplier = 1f, decodeCacheEnabled = true))
+                    notice = "BATTERY PRESET"
+                }
+                MonoSegment("BALANCED 60Hz", settings.targetFps == 60 && settings.renderWidth == 480 && settings.speedMultiplier == 1f, Modifier.weight(1f)) {
+                    onUpdateSettings(settings.copy(renderWidth = 480, renderHeight = 270, targetFps = 60, speedMultiplier = 1f, decodeCacheEnabled = true))
+                    notice = "BALANCED PRESET"
+                }
+                MonoSegment("MAX TURBO", settings.speedMultiplier == 0f, Modifier.weight(1f)) {
+                    onUpdateSettings(settings.copy(renderWidth = 320, renderHeight = 180, targetFps = 60, speedMultiplier = 0f, decodeCacheEnabled = true, filterLinear = false))
+                    notice = "MAX TURBO PRESET"
+                }
+            }
+
             HardwareSection("01", "DISPLAY & VULKAN") {
                 Text("INTERNAL PM4 RESOLUTION", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
@@ -126,6 +148,12 @@ fun SettingsScreen(
                     MonoSegment("NEAREST", !settings.filterLinear, Modifier.weight(1f)) {
                         onUpdateSettings(settings.copy(filterLinear = false))
                     }
+                }
+                SettingToggleRow("CRT Micro-Scanlines", settings.crtScanlines) {
+                    onUpdateSettings(settings.copy(crtScanlines = it))
+                }
+                SettingToggleRow("Compact Corner FPS Pill", settings.compactHud) {
+                    onUpdateSettings(settings.copy(compactHud = it))
                 }
                 Box(
                     modifier = Modifier
@@ -222,6 +250,9 @@ fun SettingsScreen(
             }
 
             HardwareSection("04", "ENGINE & STABILITY") {
+                SettingToggleRow("Pre-Decode Super-Cache (8K)", settings.decodeCacheEnabled) {
+                    onUpdateSettings(settings.copy(decodeCacheEnabled = it))
+                }
                 SettingToggleRow("Time-Travel Rewind Buffer", settings.rewindEnabled) {
                     onUpdateSettings(settings.copy(rewindEnabled = it))
                 }
@@ -240,6 +271,43 @@ fun SettingsScreen(
                 }
                 SettingToggleRow("Runaway Spin Watchdog", settings.watchdogEnabled) {
                     onUpdateSettings(settings.copy(watchdogEnabled = it))
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PureWhite)
+                        .clickable {
+                            if (!benchRunning) {
+                                benchRunning = true
+                                scope.launch {
+                                    benchOut = withContext(Dispatchers.IO) { EmulatorBridge.nativeRunQuickBenchmark() }
+                                    benchRunning = false
+                                    notice = "BENCHMARK COMPLETE"
+                                }
+                            }
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (benchRunning) "RUNNING BENCHMARK..." else "RUN ON-DEVICE BENCHMARK",
+                        style = MonoTabularStyle,
+                        color = VoidBlack,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+                if (benchOut.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(VoidBlack)
+                            .border(1.dp, HairlineStrong)
+                            .padding(8.dp)
+                    ) {
+                        Text(benchOut, style = MonoTabularStyle, color = PureWhite, fontSize = 9.sp, lineHeight = 13.5.sp)
+                    }
                 }
             }
 
@@ -303,7 +371,7 @@ fun SettingsScreen(
                         GuntherMascot(mood = GuntherMood.IDLE, size = 74.dp)
                     }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("GUNTHER v4.0.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                        Text("GUNTHER v5.0.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                         Text(
                             text = "UNIT // 0x4F — weird monochrome PS4 homebrew mascot. Clean-room C++20 Orbis OS emulator core + Vulkan/AAudio Android shell.",
                             color = TextMuted,
