@@ -1,5 +1,8 @@
 package com.gunther.ps4emu.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.view.InputDevice
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -7,218 +10,397 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.EmulatorSettings
+import com.gunther.ps4emu.ui.components.GuntherMascot
+import com.gunther.ps4emu.ui.components.GuntherMood
 import com.gunther.ps4emu.ui.theme.*
+import kotlinx.coroutines.delay
 
 @Composable
 fun SettingsScreen(
     settings: EmulatorSettings,
+    connectedGamepadNames: List<String>,
     onUpdateSettings: (EmulatorSettings) -> Unit
 ) {
     val vkInfo = remember { EmulatorBridge.nativeGetVulkanInfo() }
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    var notice by remember { mutableStateOf<String?>(null) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(VoidBlack)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Column {
-            Text(
-                text = "PREFERENCES (PERSISTED)",
-                color = TextMuted,
-                fontSize = 10.sp,
-                letterSpacing = 2.sp,
-                fontFamily = FontFamily.Monospace
-            )
-            Text(
-                text = "Settings",
-                color = PureWhite,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Black
-            )
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            delay(1400)
+            notice = null
         }
+    }
 
-        SettingsCard("DISPLAY & GRAPHICS") {
-            Text("Internal PM4 Resolution", color = OffWhite, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(Triple("320x180", 320, 180), Triple("480x270", 480, 270), Triple("640x360", 640, 360)).forEach { (lbl, w, h) ->
-                    MonoChoicePill(lbl, settings.renderWidth == w) {
-                        onUpdateSettings(settings.copy(renderWidth = w, renderHeight = h))
-                    }
-                }
-            }
-            Text("Target Frame Rate", color = OffWhite, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(30, 60).forEach { fps ->
-                    MonoChoicePill("$fps FPS", settings.targetFps == fps) {
-                        onUpdateSettings(settings.copy(targetFps = fps))
-                    }
-                }
-            }
-            Text("Playback Speed", color = OffWhite, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0.5f to "0.5x", 1.0f to "1.0x", 2.0f to "2.0x", 0.0f to "MAX").forEach { (spd, lbl) ->
-                    MonoChoicePill(lbl, settings.speedMultiplier == spd) {
-                        onUpdateSettings(settings.copy(speedMultiplier = spd))
-                    }
-                }
-            }
-            Text("Vulkan Scaling Filter", color = OffWhite, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MonoChoicePill("LINEAR", settings.filterLinear) {
-                    onUpdateSettings(settings.copy(filterLinear = true))
-                }
-                MonoChoicePill("NEAREST", !settings.filterLinear) {
-                    onUpdateSettings(settings.copy(filterLinear = false))
-                }
-            }
-            Text(
-                text = vkInfo,
-                color = ZincDim,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
+    Box(modifier = Modifier.fillMaxSize().background(VoidBlack)) {
+        BlueprintDotGrid(dotColor = Color(0xFF1A1A1E))
 
-        SettingsCard("STABILITY & INNOVATIONS") {
-            SettingToggleRow("Time-Travel Rewind Buffer", settings.rewindEnabled) {
-                onUpdateSettings(settings.copy(rewindEnabled = it))
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Masthead
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                Column {
+                    Text(
+                        text = "04 // HARDWARE DECK",
+                        style = MonoTabularStyle,
+                        color = ZincDim,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.8.sp
+                    )
+                    Text(
+                        text = "SYSTEM",
+                        color = PureWhite,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 1.5.sp
+                    )
+                }
+                if (notice != null) {
+                    Box(modifier = Modifier.background(PureWhite).padding(horizontal = 8.dp, vertical = 3.dp)) {
+                        Text(notice ?: "", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.sp, fontWeight = FontWeight.Black)
+                    }
+                }
             }
-            if (settings.rewindEnabled) {
-                Text("Rewind Capture Interval", color = TextMuted, fontSize = 11.5.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(600 to "0.6s", 1200 to "1.2s", 2500 to "2.5s").forEach { (ms, lbl) ->
-                        MonoChoicePill(lbl, settings.rewindIntervalMs == ms) {
-                            onUpdateSettings(settings.copy(rewindIntervalMs = ms))
+
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+
+            HardwareSection("01", "DISPLAY & VULKAN") {
+                Text("INTERNAL PM4 RESOLUTION", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(Triple("320×180", 320, 180), Triple("480×270", 480, 270), Triple("640×360", 640, 360)).forEach { (lbl, w, h) ->
+                        MonoSegment(lbl, settings.renderWidth == w, Modifier.weight(1f)) {
+                            onUpdateSettings(settings.copy(renderWidth = w, renderHeight = h))
                         }
                     }
                 }
+                Text("TARGET FRAME RATE", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(30, 60).forEach { fps ->
+                        MonoSegment("$fps FPS", settings.targetFps == fps, Modifier.weight(1f)) {
+                            onUpdateSettings(settings.copy(targetFps = fps))
+                        }
+                    }
+                }
+                Text("PLAYBACK SPEED", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(0.5f to "0.5x", 1.0f to "1x", 2.0f to "2x", 0.0f to "MAX").forEach { (spd, lbl) ->
+                        MonoSegment(lbl, settings.speedMultiplier == spd, Modifier.weight(1f)) {
+                            onUpdateSettings(settings.copy(speedMultiplier = spd))
+                        }
+                    }
+                }
+                Text("VULKAN SCALING FILTER", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                    MonoSegment("LINEAR", settings.filterLinear, Modifier.weight(1f)) {
+                        onUpdateSettings(settings.copy(filterLinear = true))
+                    }
+                    MonoSegment("NEAREST", !settings.filterLinear, Modifier.weight(1f)) {
+                        onUpdateSettings(settings.copy(filterLinear = false))
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(VoidBlack)
+                        .border(1.dp, Hairline)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                ) {
+                    Text(vkInfo, style = MonoTabularStyle, color = ZincDim, fontSize = 9.sp)
+                }
             }
-            SettingToggleRow("Auto-Save State on Exit", settings.autoSaveOnExit) {
-                onUpdateSettings(settings.copy(autoSaveOnExit = it))
-            }
-            SettingToggleRow("Runaway Spin Watchdog", settings.watchdogEnabled) {
-                onUpdateSettings(settings.copy(watchdogEnabled = it))
-            }
-        }
 
-        SettingsCard("AUDIO (AAUDIO 48 KHZ)") {
-            SettingToggleRow("Enable AudioOut", settings.audioEnabled) {
-                onUpdateSettings(settings.copy(audioEnabled = it))
-            }
-            Text("Master Volume: ${(settings.masterVolume * 100).toInt()}%", color = TextMuted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-            Slider(
-                value = settings.masterVolume,
-                onValueChange = { onUpdateSettings(settings.copy(masterVolume = it)) },
-                valueRange = 0f..1f,
-                colors = SliderDefaults.colors(
-                    thumbColor = PureWhite,
-                    activeTrackColor = PureWhite,
-                    inactiveTrackColor = HairlineStrong
+            HardwareSection("02", "AUDIO // AAUDIO 48 KHZ") {
+                SettingToggleRow("Enable AudioOut Sink", settings.audioEnabled) {
+                    onUpdateSettings(settings.copy(audioEnabled = it))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("MASTER VOLUME", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                    Text("${(settings.masterVolume * 100).toInt()}%", style = MonoTabularStyle, color = PureWhite, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                }
+                Slider(
+                    value = settings.masterVolume,
+                    onValueChange = { onUpdateSettings(settings.copy(masterVolume = it)) },
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = PureWhite,
+                        activeTrackColor = PureWhite,
+                        inactiveTrackColor = HairlineStrong
+                    )
                 )
-            )
-        }
+            }
 
-        SettingsCard("DUALSHOCK 4 CONTROLS") {
-            SettingToggleRow("On-Screen Touch Overlay", settings.showTouchControls) {
-                onUpdateSettings(settings.copy(showTouchControls = it))
-            }
-            SettingToggleRow("Haptic Feedback", settings.hapticsEnabled) {
-                onUpdateSettings(settings.copy(hapticsEnabled = it))
-            }
-            Text("Overlay Opacity: ${(settings.touchOpacity * 100).toInt()}%", color = TextMuted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-            Slider(
-                value = settings.touchOpacity,
-                onValueChange = { onUpdateSettings(settings.copy(touchOpacity = it)) },
-                valueRange = 0.25f..1f,
-                colors = SliderDefaults.colors(
-                    thumbColor = PureWhite,
-                    activeTrackColor = PureWhite,
-                    inactiveTrackColor = HairlineStrong
+            HardwareSection("03", "INPUT // DUALSHOCK 4") {
+                // Live hardware controller detection badge
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (connectedGamepadNames.isNotEmpty()) PureWhite else VoidBlack)
+                        .border(1.dp, if (connectedGamepadNames.isNotEmpty()) PureWhite else HairlineStrong)
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (connectedGamepadNames.isEmpty()) "NO BT/USB GAMEPAD DETECTED"
+                        else "CONNECTED: ${connectedGamepadNames.joinToString(", ")}",
+                        style = MonoTabularStyle,
+                        color = if (connectedGamepadNames.isEmpty()) ZincDim else VoidBlack,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "x${connectedGamepadNames.size}",
+                        style = MonoTabularStyle,
+                        color = if (connectedGamepadNames.isEmpty()) ZincDim else VoidBlack,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Black
+                    )
+                }
+                SettingToggleRow("On-Screen Touch Overlay", settings.showTouchControls) {
+                    onUpdateSettings(settings.copy(showTouchControls = it))
+                }
+                SettingToggleRow("Haptic Feedback", settings.hapticsEnabled) {
+                    onUpdateSettings(settings.copy(hapticsEnabled = it))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("OVERLAY OPACITY", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                    Text("${(settings.touchOpacity * 100).toInt()}%", style = MonoTabularStyle, color = PureWhite, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                }
+                Slider(
+                    value = settings.touchOpacity,
+                    onValueChange = { onUpdateSettings(settings.copy(touchOpacity = it)) },
+                    valueRange = 0.25f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = PureWhite,
+                        activeTrackColor = PureWhite,
+                        inactiveTrackColor = HairlineStrong
+                    )
                 )
-            )
-            Text(
-                text = "Bluetooth / USB gamepads are mapped automatically via Android InputDevice events.",
-                color = ZincDim,
-                fontSize = 11.sp
-            )
-        }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SurfaceElevated)
+                        .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
+                        .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            notice = "HAPTIC PULSE SENT"
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("TEST HAPTICS", style = MonoTabularStyle, color = PureWhite, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+                }
+            }
 
-        SettingsCard("ORBIS USER PROFILE") {
-            OutlinedTextField(
-                value = settings.userName,
-                onValueChange = { onUpdateSettings(settings.copy(userName = it.take(16))) },
-                label = { Text("sceUserService User Name") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
+            HardwareSection("04", "ENGINE & STABILITY") {
+                SettingToggleRow("Time-Travel Rewind Buffer", settings.rewindEnabled) {
+                    onUpdateSettings(settings.copy(rewindEnabled = it))
+                }
+                if (settings.rewindEnabled) {
+                    Text("CAPTURE INTERVAL", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(600 to "0.6s", 1200 to "1.2s", 2500 to "2.5s").forEach { (ms, lbl) ->
+                            MonoSegment(lbl, settings.rewindIntervalMs == ms, Modifier.weight(1f)) {
+                                onUpdateSettings(settings.copy(rewindIntervalMs = ms))
+                            }
+                        }
+                    }
+                }
+                SettingToggleRow("Auto-Save State on Exit", settings.autoSaveOnExit) {
+                    onUpdateSettings(settings.copy(autoSaveOnExit = it))
+                }
+                SettingToggleRow("Runaway Spin Watchdog", settings.watchdogEnabled) {
+                    onUpdateSettings(settings.copy(watchdogEnabled = it))
+                }
+            }
 
-        OutlinedButton(
-            onClick = { onUpdateSettings(EmulatorSettings()) },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(10.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, HairlineStrong),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = OffWhite)
-        ) {
-            Text("RESET TO DEFAULTS", fontSize = 11.sp, letterSpacing = 1.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-        }
+            HardwareSection("05", "ORBIS USER PROFILE") {
+                OutlinedTextField(
+                    value = settings.userName,
+                    onValueChange = { onUpdateSettings(settings.copy(userName = it.take(16))) },
+                    label = { Text("sceUserService Name", style = MonoTabularStyle, fontSize = 10.sp) },
+                    singleLine = true,
+                    textStyle = MonoTabularStyle.copy(color = PureWhite, fontSize = 12.sp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = PureWhite,
+                        unfocusedBorderColor = HairlineStrong,
+                        focusedLabelColor = PureWhite,
+                        unfocusedLabelColor = TextMuted,
+                        cursorColor = PureWhite
+                    ),
+                    shape = RoundedCornerShape(RadiusBadge),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
-        Spacer(Modifier.height(72.dp))
+            // Reset Defaults button
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(VoidBlack)
+                    .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
+                    .clickable {
+                        onUpdateSettings(EmulatorSettings())
+                        notice = "DEFAULTS RESTORED"
+                    }
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "RESET ALL SETTINGS TO DEFAULTS",
+                    style = MonoTabularStyle,
+                    color = OffWhite,
+                    fontSize = 9.5.sp,
+                    letterSpacing = 1.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            // 06 ABOUT GUNTHER card featuring mascot identity!
+            HardwareSection("06", "ABOUT GUNTHER") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(80.dp)
+                            .background(VoidBlack)
+                            .border(1.dp, HairlineStrong),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CornerRegistrationTicks(color = HairlineStrong, armDp = 5f, strokeDp = 1f)
+                        GuntherMascot(mood = GuntherMood.IDLE, size = 74.dp)
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("GUNTHER v4.0.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                        Text(
+                            text = "UNIT // 0x4F — weird monochrome PS4 homebrew mascot. Clean-room C++20 Orbis OS emulator core + Vulkan/AAudio Android shell.",
+                            color = TextMuted,
+                            fontSize = 10.5.sp,
+                            lineHeight = 14.5.sp
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PureWhite)
+                        .clickable {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/simpmix/Gunther"))
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "GITHUB.COM/SIMPMIX/GUNTHER ▸",
+                        style = MonoTabularStyle,
+                        color = VoidBlack,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+        }
     }
 }
 
 @Composable
-private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+private fun HardwareSection(
+    index: String,
+    title: String,
+    content: @Composable ColumnScope.() -> Unit
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
             .background(SurfaceCard)
-            .border(1.dp, Hairline, RoundedCornerShape(14.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
     ) {
-        Text(
-            text = title,
-            color = OffWhite,
-            fontSize = 10.sp,
-            letterSpacing = 1.6.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold
-        )
-        content()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(VoidBlack)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .background(PureWhite)
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+            ) {
+                Text(index, style = MonoTabularStyle, color = VoidBlack, fontSize = 8.sp, fontWeight = FontWeight.Black)
+            }
+            Text(title, style = MonoTabularStyle, color = OffWhite, fontSize = 9.5.sp, letterSpacing = 1.4.sp, fontWeight = FontWeight.Bold)
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            content()
+        }
     }
 }
 
 @Composable
-private fun MonoChoicePill(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun MonoSegment(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
     Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(7.dp))
+        modifier = modifier
             .background(if (selected) PureWhite else VoidBlack)
-            .border(1.dp, if (selected) PureWhite else HairlineStrong, RoundedCornerShape(7.dp))
+            .border(1.dp, if (selected) PureWhite else HairlineStrong, RoundedCornerShape(RadiusBadge))
             .clickable { onClick() }
-            .padding(horizontal = 11.dp, vertical = 6.dp)
+            .padding(vertical = 7.dp),
+        contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
+            style = MonoTabularStyle,
             color = if (selected) VoidBlack else OffWhite,
-            fontSize = 10.5.sp,
-            fontFamily = FontFamily.Monospace,
+            fontSize = 9.5.sp,
             fontWeight = FontWeight.Bold
         )
     }
@@ -231,7 +413,7 @@ private fun SettingToggleRow(label: String, checked: Boolean, onCheckedChange: (
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(text = label, color = TextPrimary, fontSize = 12.5.sp)
+        Text(text = label, color = TextPrimary, fontSize = 12.sp)
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
@@ -244,4 +426,19 @@ private fun SettingToggleRow(label: String, checked: Boolean, onCheckedChange: (
             )
         )
     }
+}
+
+internal fun detectConnectedGamepads(): List<String> {
+    val result = mutableListOf<String>()
+    val ids = InputDevice.getDeviceIds()
+    for (id in ids) {
+        val dev = InputDevice.getDevice(id) ?: continue
+        val sources = dev.sources
+        val isGamepad = (sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        if (isGamepad && !dev.isVirtual) {
+            result.add(dev.name.ifBlank { "Gamepad #$id" })
+        }
+    }
+    return result
 }

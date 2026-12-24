@@ -3,11 +3,15 @@ package com.gunther.ps4emu.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -17,9 +21,13 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
+import com.gunther.ps4emu.ui.components.GuntherMascot
+import com.gunther.ps4emu.ui.components.GuntherMood
+import com.gunther.ps4emu.ui.components.GuntherQuips
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.delay
 
@@ -28,8 +36,24 @@ private enum class InspectorTab(val label: String) {
     NID("NID"),
     SHADER("GCN"),
     MEMORY("MEM"),
-    DOCTOR("DOCTOR")
+    DOCTOR("DOC")
 }
+
+private data class MemRegionRow(
+    val start: String,
+    val end: String,
+    val sizeKiB: Long,
+    val name: String
+)
+
+private val PRESET_ORBIS_SYMBOLS = listOf(
+    "sceGnmSubmitAndFlipCommandBuffers",
+    "sceVideoOutOpen",
+    "scePadReadState",
+    "sceKernelAllocateDirectMemory",
+    "sceAudioOutOutput",
+    "sceRtcGetCurrentClock"
+)
 
 @Composable
 fun InspectorScreen(
@@ -39,13 +63,19 @@ fun InspectorScreen(
 ) {
     var activeTab by remember { mutableStateOf(InspectorTab.BINARY) }
     var symbolInput by remember { mutableStateOf("sceGnmSubmitAndFlipCommandBuffers") }
-    var nidResult by remember { mutableStateOf(EmulatorBridge.nativeComputeNid("sceGnmSubmitAndFlipCommandBuffers")) }
+    var gcnMode by remember { mutableStateOf("DISASM") }
     var gcnReport by remember { mutableStateOf("") }
     var glslReport by remember { mutableStateOf("") }
     var memMapReport by remember { mutableStateOf("") }
     var diagReport by remember { mutableStateOf(EmulatorBridge.nativeGetDiagnosticsText()) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
+
+    // Live as-you-type SHA-1 Orbis NID calculation
+    val nidResult = remember(symbolInput) {
+        val trimmed = symbolInput.trim()
+        if (trimmed.isEmpty()) "" else EmulatorBridge.nativeComputeNid(trimmed)
+    }
 
     LaunchedEffect(statusNotice) {
         if (statusNotice != null) {
@@ -54,307 +84,540 @@ fun InspectorScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(VoidBlack)
-            .padding(horizontal = 16.dp, vertical = 18.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column {
-                Text(
-                    text = "TOOLS & DIAGNOSTICS",
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                    letterSpacing = 2.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-                Text(
-                    text = "Orbis Inspector",
-                    color = PureWhite,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Black
-                )
+    // Parse key-value metadata lines from BIN inspection report
+    val parsedSpecs = remember(inspectionReport) {
+        inspectionReport.lines()
+            .filter { it.contains(':') && !it.trim().startsWith("[") && !it.trim().startsWith("-") }
+            .take(8)
+            .mapNotNull { line ->
+                val idx = line.indexOf(':')
+                if (idx <= 0) null
+                else line.substring(0, idx).trim() to line.substring(idx + 1).trim()
             }
-            if (statusNotice != null) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(PureWhite)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                ) {
-                    Text(statusNotice ?: "", color = VoidBlack, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                }
-            }
+            .filter { it.first.length <= 18 && it.second.isNotEmpty() }
+    }
+
+    // Parse structured Memory Map rows for visual proportional bars
+    val parsedMemRegions = remember(memMapReport) {
+        val rx = Regex("""(0x[0-9a-fA-F]+)\s+\.\.\s+(0x[0-9a-fA-F]+)\s+\((\d+)\s+KiB\)\s+(.+)""")
+        memMapReport.lines().mapNotNull { line ->
+            val m = rx.find(line) ?: return@mapNotNull null
+            MemRegionRow(
+                start = m.groupValues[1],
+                end = m.groupValues[2],
+                sizeKiB = m.groupValues[3].toLongOrNull() ?: 0L,
+                name = m.groupValues[4].trim()
+            )
         }
+    }
 
-        Spacer(Modifier.height(14.dp))
+    // Parse Stability Score & Grade from Flight Recorder diagnostics report
+    val stabilityScore = remember(diagReport) {
+        val rx = Regex("""(?:Stability|Score)[^\d]*(\d{1,3})""", RegexOption.IGNORE_CASE)
+        rx.find(diagReport)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(0, 100) ?: 100
+    }
+    val gradeLetter = when {
+        stabilityScore >= 95 -> "A+"
+        stabilityScore >= 85 -> "A"
+        stabilityScore >= 70 -> "B"
+        stabilityScore >= 50 -> "C"
+        stabilityScore >= 30 -> "D"
+        else -> "F"
+    }
+    val docMood = when {
+        stabilityScore >= 85 -> GuntherMood.HAPPY
+        stabilityScore >= 70 -> GuntherMood.IDLE
+        stabilityScore >= 40 -> GuntherMood.GLUM
+        else -> GuntherMood.FAULT
+    }
 
-        // Crisp monochrome segmented tab bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(SurfaceCard)
-                .border(1.dp, Hairline, RoundedCornerShape(10.dp))
-                .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
-        ) {
-            InspectorTab.entries.forEach { tab ->
-                val sel = activeTab == tab
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(if (sel) PureWhite else Color.Transparent)
-                        .clickable {
-                            activeTab = tab
-                            if (tab == InspectorTab.MEMORY) memMapReport = EmulatorBridge.nativeGetMemoryMapText()
-                            if (tab == InspectorTab.DOCTOR) diagReport = EmulatorBridge.nativeGetDiagnosticsText()
-                        }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = tab.label,
-                        color = if (sel) VoidBlack else TextMuted,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
+    Box(modifier = Modifier.fillMaxSize().background(VoidBlack)) {
+        BlueprintDotGrid(dotColor = Color(0xFF1A1A1E))
 
         Column(
             modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .fillMaxSize()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            when (activeTab) {
-                InspectorTab.BINARY -> {
+            // Masthead
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                Column {
                     Text(
-                        text = "Inspect ELF64, unencrypted Orbis SELF, PARAM.SFO, and PS4 \\x7FCNT PKG containers.",
-                        color = TextMuted,
-                        fontSize = 12.sp
+                        text = "02 // REVERSE LAB",
+                        style = MonoTabularStyle,
+                        color = ZincDim,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.8.sp
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = onPickFileToInspect,
-                            colors = ButtonDefaults.buttonColors(containerColor = PureWhite, contentColor = VoidBlack),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(GuntherIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("OPEN FILE", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                        OutlinedButton(
-                            onClick = onInspectSamplePkg,
-                            shape = RoundedCornerShape(10.dp),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, HairlineStrong),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = OffWhite)
-                        ) {
-                            Text("SAMPLE fPKG", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    CodeBox(
-                        content = inspectionReport.ifEmpty { "No binary selected. Open an ELF64, SELF, PARAM.SFO, or PKG file above." },
-                        onCopy = if (inspectionReport.isNotEmpty()) {
-                            { clipboard.setText(AnnotatedString(inspectionReport)); statusNotice = "COPIED" }
-                        } else null
+                    Text(
+                        text = "INSPECTOR",
+                        color = PureWhite,
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 1.5.sp
                     )
                 }
+                if (statusNotice != null) {
+                    Box(
+                        modifier = Modifier
+                            .background(PureWhite)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(statusNotice ?: "", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.sp, fontWeight = FontWeight.Black)
+                    }
+                }
+            }
 
-                InspectorTab.NID -> {
-                    MonoPanel("SHA-1 + ORBIS SUFFIX NID CALCULATOR") {
-                        OutlinedTextField(
-                            value = symbolInput,
-                            onValueChange = { symbolInput = it },
-                            label = { Text("Symbol Name") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Button(
-                                onClick = { nidResult = EmulatorBridge.nativeComputeNid(symbolInput.trim()) },
-                                colors = ButtonDefaults.buttonColors(containerColor = PureWhite, contentColor = VoidBlack),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Icon(GuntherIcons.Calculate, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("COMPUTE", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+
+            // Sharp segmented hairline tab bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
+            ) {
+                InspectorTab.entries.forEachIndexed { idx, tab ->
+                    val sel = activeTab == tab
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(if (sel) PureWhite else SurfaceCard)
+                            .clickable {
+                                activeTab = tab
+                                if (tab == InspectorTab.MEMORY) memMapReport = EmulatorBridge.nativeGetMemoryMapText()
+                                if (tab == InspectorTab.DOCTOR) diagReport = EmulatorBridge.nativeGetDiagnosticsText()
+                                if (tab == InspectorTab.SHADER && gcnReport.isEmpty()) {
+                                    gcnReport = EmulatorBridge.nativeAnalyzeSampleGcn()
+                                    glslReport = EmulatorBridge.nativeTranslateSampleGcnToGlsl()
+                                }
                             }
-                            if (nidResult.isNotEmpty()) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(VoidBlack)
-                                        .border(1.dp, HairlineStrong, RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            clipboard.setText(AnnotatedString(nidResult))
-                                            statusNotice = "COPIED"
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = tab.label,
+                            style = MonoTabularStyle,
+                            color = if (sel) VoidBlack else TextMuted,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
+                    if (idx < InspectorTab.entries.lastIndex) {
+                        Box(Modifier.width(1.dp).height(30.dp).background(HairlineStrong))
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (activeTab) {
+                    InspectorTab.BINARY -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            LabActionBtn("OPEN ELF / SELF / PKG", inverted = true, modifier = Modifier.weight(1.3f)) {
+                                onPickFileToInspect()
+                            }
+                            LabActionBtn("SAMPLE fPKG", inverted = false, modifier = Modifier.weight(0.9f)) {
+                                onInspectSamplePkg()
+                            }
+                        }
+
+                        if (parsedSpecs.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(SurfaceCard)
+                                    .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
+                            ) {
+                                Text(
+                                    text = "PARSED HEADER MATRIX",
+                                    style = MonoTabularStyle,
+                                    color = ZincDim,
+                                    fontSize = 8.5.sp,
+                                    letterSpacing = 1.2.sp,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                                Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+                                parsedSpecs.chunked(2).forEach { pair ->
+                                    Row(modifier = Modifier.fillMaxWidth()) {
+                                        pair.forEachIndexed { ci, (k, v) ->
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            ) {
+                                                Text(k.uppercase(), style = MonoTabularStyle, color = ZincDim, fontSize = 8.sp)
+                                                Text(v, style = MonoTabularStyle, color = PureWhite, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            if (ci == 0 && pair.size == 2) {
+                                                Box(Modifier.width(1.dp).height(38.dp).background(Hairline))
+                                            }
                                         }
-                                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                    }
+                                    Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+                                }
+                            }
+                        }
+
+                        if (inspectionReport.isEmpty()) {
+                            EmptyLabCard(GuntherMood.INSPECT, "DROP AN ELF64, fSELF, SFO OR \\x7FCNT PKG TO INSPECT.")
+                        } else {
+                            NumberedCodeBox(
+                                title = "RAW PARSER OUTPUT",
+                                content = inspectionReport,
+                                onCopy = {
+                                    clipboard.setText(AnnotatedString(inspectionReport))
+                                    statusNotice = "COPIED"
+                                }
+                            )
+                        }
+                    }
+
+                    InspectorTab.NID -> {
+                        LabPanel("SHA-1 + ORBIS SUFFIX NID CALCULATOR (LIVE)") {
+                            OutlinedTextField(
+                                value = symbolInput,
+                                onValueChange = { symbolInput = it },
+                                label = { Text("Orbis Symbol Name", style = MonoTabularStyle, fontSize = 10.sp) },
+                                singleLine = true,
+                                textStyle = MonoTabularStyle.copy(color = PureWhite, fontSize = 12.sp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = PureWhite,
+                                    unfocusedBorderColor = HairlineStrong,
+                                    focusedLabelColor = PureWhite,
+                                    unfocusedLabelColor = TextMuted,
+                                    cursorColor = PureWhite
+                                ),
+                                shape = RoundedCornerShape(RadiusBadge),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            // Live huge NID output bar
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(PureWhite)
+                                    .clickable {
+                                        if (nidResult.isNotEmpty()) {
+                                            clipboard.setText(AnnotatedString(nidResult))
+                                            statusNotice = "NID COPIED"
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text("RESULTING 11-CHAR NID", style = MonoTabularStyle, color = VoidBlack.copy(alpha = 0.6f), fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = nidResult.ifEmpty { "-----------" },
+                                        style = MonoTabularStyle,
+                                        color = VoidBlack,
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.Black,
+                                        letterSpacing = 2.sp
+                                    )
+                                }
+                                Icon(GuntherIcons.Copy, contentDescription = "Copy NID", tint = VoidBlack, modifier = Modifier.size(18.dp))
+                            }
+
+                            Text("QUICK PRESETS", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp, letterSpacing = 1.2.sp)
+                            PRESET_ORBIS_SYMBOLS.forEach { sym ->
+                                val active = symbolInput == sym
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(if (active) SurfaceElevated else VoidBlack)
+                                        .border(1.dp, if (active) PureWhite else Hairline, RoundedCornerShape(RadiusBadge))
+                                        .clickable { symbolInput = sym }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(nidResult, color = PureWhite, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                                    Text(sym, style = MonoTabularStyle, color = if (active) PureWhite else OffWhite, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(if (active) "●" else "›", style = MonoTabularStyle, color = if (active) PureWhite else ZincDim, fontSize = 10.sp)
                                 }
                             }
                         }
                     }
-                }
 
-                InspectorTab.SHADER -> {
-                    MonoPanel("AMD GCN 1.1 DISASSEMBLER & GLSL 450 LIFTER") {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { gcnReport = EmulatorBridge.nativeAnalyzeSampleGcn() },
-                                shape = RoundedCornerShape(8.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, HairlineStrong),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = PureWhite)
+                    InspectorTab.SHADER -> {
+                        LabPanel("AMD GCN 1.1 DISASSEMBLER & GLSL 450 LIFTER") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
                             ) {
-                                Text("DISASSEMBLE", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                listOf("DISASM", "GLSL 450").forEachIndexed { i, mode ->
+                                    val sel = gcnMode == mode
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .background(if (sel) PureWhite else VoidBlack)
+                                            .clickable {
+                                                gcnMode = mode
+                                                if (mode == "DISASM" && gcnReport.isEmpty()) gcnReport = EmulatorBridge.nativeAnalyzeSampleGcn()
+                                                if (mode == "GLSL 450" && glslReport.isEmpty()) glslReport = EmulatorBridge.nativeTranslateSampleGcnToGlsl()
+                                            }
+                                            .padding(vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(mode, style = MonoTabularStyle, color = if (sel) VoidBlack else OffWhite, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    if (i == 0) Box(Modifier.width(1.dp).height(28.dp).background(HairlineStrong))
+                                }
                             }
-                            Button(
-                                onClick = { glslReport = EmulatorBridge.nativeTranslateSampleGcnToGlsl() },
-                                colors = ButtonDefaults.buttonColors(containerColor = PureWhite, contentColor = VoidBlack),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text("LIFT TO GLSL 450", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            val textToShow = if (gcnMode == "DISASM") {
+                                gcnReport.ifEmpty { EmulatorBridge.nativeAnalyzeSampleGcn().also { gcnReport = it } }
+                            } else {
+                                glslReport.ifEmpty { EmulatorBridge.nativeTranslateSampleGcnToGlsl().also { glslReport = it } }
+                            }
+                            NumberedCodeBox(
+                                title = if (gcnMode == "DISASM") "SEA ISLANDS / LIVERPOOL ISA" else "LIFTED GLSL 450 FRAGMENT",
+                                content = textToShow,
+                                onCopy = {
+                                    clipboard.setText(AnnotatedString(textToShow))
+                                    statusNotice = "COPIED"
+                                }
+                            )
+                        }
+                    }
+
+                    InspectorTab.MEMORY -> {
+                        LabPanel("64-BIT VIRTUAL ADDRESS SPACE") {
+                            LabActionBtn("REFRESH REGIONS", inverted = false) {
+                                memMapReport = EmulatorBridge.nativeGetMemoryMapText()
+                            }
+                            if (parsedMemRegions.isEmpty()) {
+                                EmptyLabCard(GuntherMood.PAUSED, memMapReport.ifEmpty { "BOOT A HOMEBREW BINARY TO INSPECT MAPPED PAGES." })
+                            } else {
+                                val maxSize = parsedMemRegions.maxOf { it.sizeKiB }.coerceAtLeast(1L)
+                                parsedMemRegions.forEach { reg ->
+                                    val frac = (reg.sizeKiB.toFloat() / maxSize.toFloat()).coerceIn(0.03f, 1f)
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(VoidBlack)
+                                            .border(1.dp, Hairline, RoundedCornerShape(RadiusBadge))
+                                            .padding(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(reg.name, style = MonoTabularStyle, color = PureWhite, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                            Text("${reg.sizeKiB} KiB", style = MonoTabularStyle, color = OffWhite, fontSize = 9.5.sp)
+                                        }
+                                        Text("${reg.start}  ..  ${reg.end}", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp)
+                                        Box(modifier = Modifier.fillMaxWidth().height(5.dp).background(SurfaceElevated)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(frac)
+                                                    .fillMaxHeight()
+                                                    .background(PureWhite)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
-                        if (gcnReport.isNotEmpty()) CodeBox(gcnReport)
-                        if (glslReport.isNotEmpty()) {
-                            CodeBox(glslReport) {
-                                clipboard.setText(AnnotatedString(glslReport))
+                    }
+
+                    InspectorTab.DOCTOR -> {
+                        // Brutalist monochrome Stability Grade Stamp + reactive Günther!
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SurfaceCard)
+                                .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .background(PureWhite),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(gradeLetter, color = VoidBlack, fontSize = 28.sp, fontWeight = FontWeight.Black, lineHeight = 28.sp)
+                                    Text("$stabilityScore/100", style = MonoTabularStyle, color = VoidBlack.copy(alpha = 0.7f), fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text("STABILITY DOCTOR", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp, letterSpacing = 1.4.sp)
+                                Text(
+                                    text = "\"${GuntherQuips.pick(docMood, stabilityScore)}\"",
+                                    style = MonoTabularStyle,
+                                    color = PureWhite,
+                                    fontSize = 10.sp,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                            GuntherMascot(mood = docMood, size = 64.dp)
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LabActionBtn("REFRESH", inverted = true, modifier = Modifier.weight(1f)) {
+                                diagReport = EmulatorBridge.nativeGetDiagnosticsText()
+                                statusNotice = "UPDATED"
+                            }
+                            LabActionBtn("COPY RPT", inverted = false, modifier = Modifier.weight(1f)) {
+                                clipboard.setText(AnnotatedString(diagReport))
                                 statusNotice = "COPIED"
                             }
+                            LabActionBtn("CLR LOGS", inverted = false, modifier = Modifier.weight(1f)) {
+                                EmulatorBridge.nativeClearLogs()
+                                statusNotice = "CLEARED"
+                            }
                         }
-                    }
-                }
 
-                InspectorTab.MEMORY -> {
-                    MonoPanel("GUEST 64-BIT VIRTUAL MEMORY MAP") {
-                        OutlinedButton(
-                            onClick = { memMapReport = EmulatorBridge.nativeGetMemoryMapText() },
-                            shape = RoundedCornerShape(8.dp),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, HairlineStrong),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = PureWhite)
-                        ) {
-                            Text("REFRESH REGIONS", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                        CodeBox(memMapReport.ifEmpty { "No guest binary loaded yet." })
+                        NumberedCodeBox(
+                            title = "ORBIS FLIGHT RECORDER REPORT",
+                            content = diagReport,
+                            onCopy = {
+                                clipboard.setText(AnnotatedString(diagReport))
+                                statusNotice = "COPIED"
+                            }
+                        )
                     }
                 }
-
-                InspectorTab.DOCTOR -> {
-                    MonoPanel("ORBIS FLIGHT RECORDER & STABILITY DOCTOR") {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { diagReport = EmulatorBridge.nativeGetDiagnosticsText() },
-                                colors = ButtonDefaults.buttonColors(containerColor = PureWhite, contentColor = VoidBlack),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Icon(GuntherIcons.Shield, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("REFRESH", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    clipboard.setText(AnnotatedString(diagReport))
-                                    statusNotice = "COPIED"
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, HairlineStrong),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = OffWhite)
-                            ) {
-                                Icon(GuntherIcons.Copy, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(5.dp))
-                                Text("COPY", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    EmulatorBridge.nativeClearLogs()
-                                    statusNotice = "LOGS CLEARED"
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, Hairline),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = TextMuted)
-                            ) {
-                                Text("CLEAR LOGS", fontSize = 10.sp)
-                            }
-                        }
-                        CodeBox(diagReport)
-                    }
-                }
+                Spacer(Modifier.height(24.dp))
             }
-            Spacer(Modifier.height(72.dp))
         }
     }
 }
 
 @Composable
-private fun MonoPanel(title: String, content: @Composable ColumnScope.() -> Unit) {
+private fun LabPanel(title: String, content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
             .background(SurfaceCard)
-            .border(1.dp, Hairline, RoundedCornerShape(14.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Text(
-            text = title,
-            color = OffWhite,
-            fontSize = 10.sp,
-            letterSpacing = 1.5.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold
-        )
+        Text(title, style = MonoTabularStyle, color = OffWhite, fontSize = 9.sp, letterSpacing = 1.4.sp, fontWeight = FontWeight.Bold)
         content()
     }
 }
 
 @Composable
-private fun CodeBox(content: String, onCopy: (() -> Unit)? = null) {
+private fun LabActionBtn(
+    label: String,
+    inverted: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .background(if (inverted) PureWhite else SurfaceCard)
+            .border(1.dp, if (inverted) PureWhite else HairlineStrong, RoundedCornerShape(RadiusControl))
+            .clickable { onClick() }
+            .padding(vertical = 8.dp, horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MonoTabularStyle,
+            color = if (inverted) VoidBlack else OffWhite,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.6.sp,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun EmptyLabCard(mood: GuntherMood, message: String) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(VoidBlack)
-            .border(1.dp, Hairline, RoundedCornerShape(10.dp))
-            .padding(12.dp)
+            .background(CarbonBg)
+            .border(1.dp, Hairline, RoundedCornerShape(RadiusControl))
+            .padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        if (onCopy != null) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        GuntherMascot(mood = mood, size = 78.dp)
+        Text(message, style = MonoTabularStyle, color = TextMuted, fontSize = 9.5.sp, letterSpacing = 0.8.sp)
+    }
+}
+
+@Composable
+private fun NumberedCodeBox(
+    title: String,
+    content: String,
+    onCopy: (() -> Unit)? = null
+) {
+    val lines = remember(content) { content.lines() }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(VoidBlack)
+            .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(SurfaceCard)
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold)
+            if (onCopy != null) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(SurfaceElevated)
+                        .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
                         .clickable { onCopy() }
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
-                    Text("COPY", color = OffWhite, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text("COPY", style = MonoTabularStyle, color = PureWhite, fontSize = 8.sp, fontWeight = FontWeight.Bold)
                 }
             }
-            Spacer(Modifier.height(4.dp))
         }
-        Text(
-            text = content,
-            color = OffWhite,
-            fontSize = 10.5.sp,
-            fontFamily = FontFamily.Monospace,
-            lineHeight = 15.sp
-        )
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            lines.forEachIndexed { idx, line ->
+                Row {
+                    Text(
+                        text = "%03d ".format((idx + 1) % 1000),
+                        style = MonoTabularStyle,
+                        color = ZincDim,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = line,
+                        style = MonoTabularStyle,
+                        color = OffWhite,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 13.5.sp
+                    )
+                }
+            }
+        }
     }
 }

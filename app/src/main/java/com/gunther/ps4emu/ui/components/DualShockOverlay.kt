@@ -16,17 +16,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.PadButton
+import com.gunther.ps4emu.ui.theme.MonoTabularStyle
+import com.gunther.ps4emu.ui.theme.RadiusBadge
 import kotlin.math.hypot
 
 @Composable
@@ -34,6 +39,7 @@ fun DualShockOverlay(
     opacity: Float,
     hapticsEnabled: Boolean,
     lightBarColor: Color,
+    connectedGamepads: Int = 0,
     onButtonChange: (Int, Boolean) -> Unit,
     onLeftStickChange: (Int, Int) -> Unit,
     onRightStickChange: (Int, Int) -> Unit,
@@ -45,12 +51,12 @@ fun DualShockOverlay(
             .alpha(opacity.coerceIn(0.18f, 1.0f))
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        // Minimalist shoulder controls & DS4 lightbar capsule
+        // Minimalist shoulder controls, live scePadSetLightBar strip & hardware gamepad indicator
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .padding(top = 46.dp),
+                .padding(top = 48.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -58,21 +64,33 @@ fun DualShockOverlay(
                 PadPillButton("L2", PadButton.L2, hapticsEnabled, onButtonChange, width = 56.dp)
                 PadPillButton("L1", PadButton.L1, hapticsEnabled, onButtonChange, width = 52.dp)
             }
-            Box(
-                modifier = Modifier
-                    .width(74.dp)
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp))
-                    .background(lightBarColor)
-                    .border(1.dp, Color.White.copy(alpha = 0.55f), RoundedCornerShape(3.dp))
-            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(
+                    modifier = Modifier
+                        .width(78.dp)
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(RadiusBadge))
+                        .background(lightBarColor)
+                        .border(1.dp, Color.White.copy(alpha = 0.65f), RoundedCornerShape(RadiusBadge))
+                )
+                if (connectedGamepads > 0) {
+                    Text(
+                        text = "HW PAD x$connectedGamepads",
+                        style = MonoTabularStyle,
+                        color = Color.White,
+                        fontSize = 7.5.sp,
+                        letterSpacing = 0.8.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PadPillButton("R1", PadButton.R1, hapticsEnabled, onButtonChange, width = 52.dp)
                 PadPillButton("R2", PadButton.R2, hapticsEnabled, onButtonChange, width = 56.dp)
             }
         }
 
-        // Bottom monochrome control clusters
+        // Bottom monochrome geometric control clusters
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -90,11 +108,11 @@ fun DualShockOverlay(
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.padding(bottom = 8.dp)
             ) {
-                PadPillButton("PAD", PadButton.TOUCHPAD, hapticsEnabled, onButtonChange, width = 48.dp, height = 26.dp)
-                PadPillButton("OPT", PadButton.OPTIONS, hapticsEnabled, onButtonChange, width = 48.dp, height = 26.dp)
+                PadPillButton("PAD", PadButton.TOUCHPAD, hapticsEnabled, onButtonChange, width = 46.dp, height = 24.dp)
+                PadPillButton("OPT", PadButton.OPTIONS, hapticsEnabled, onButtonChange, width = 46.dp, height = 24.dp)
             }
 
             Row(
@@ -108,29 +126,31 @@ fun DualShockOverlay(
     }
 }
 
+private enum class PadGlyph { UP, DOWN, LEFT, RIGHT, TRIANGLE, CIRCLE, CROSS, SQUARE }
+
 @Composable
 private fun DPadCluster(hapticsEnabled: Boolean, onButtonChange: (Int, Boolean) -> Unit) {
     Box(modifier = Modifier.size(120.dp), contentAlignment = Alignment.Center) {
-        PadCircleButton("▲", PadButton.UP, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.TopCenter))
-        PadCircleButton("▼", PadButton.DOWN, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.BottomCenter))
-        PadCircleButton("◀", PadButton.LEFT, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.CenterStart))
-        PadCircleButton("▶", PadButton.RIGHT, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.CenterEnd))
+        PadGlyphCircleButton(PadGlyph.UP, PadButton.UP, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.TopCenter))
+        PadGlyphCircleButton(PadGlyph.DOWN, PadButton.DOWN, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.BottomCenter))
+        PadGlyphCircleButton(PadGlyph.LEFT, PadButton.LEFT, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.CenterStart))
+        PadGlyphCircleButton(PadGlyph.RIGHT, PadButton.RIGHT, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.CenterEnd))
     }
 }
 
 @Composable
 private fun FaceButtonCluster(hapticsEnabled: Boolean, onButtonChange: (Int, Boolean) -> Unit) {
     Box(modifier = Modifier.size(124.dp), contentAlignment = Alignment.Center) {
-        PadCircleButton("△", PadButton.TRIANGLE, hapticsEnabled, onButtonChange, 41.dp, Modifier.align(Alignment.TopCenter))
-        PadCircleButton("✕", PadButton.CROSS, hapticsEnabled, onButtonChange, 41.dp, Modifier.align(Alignment.BottomCenter))
-        PadCircleButton("□", PadButton.SQUARE, hapticsEnabled, onButtonChange, 41.dp, Modifier.align(Alignment.CenterStart))
-        PadCircleButton("○", PadButton.CIRCLE, hapticsEnabled, onButtonChange, 41.dp, Modifier.align(Alignment.CenterEnd))
+        PadGlyphCircleButton(PadGlyph.TRIANGLE, PadButton.TRIANGLE, hapticsEnabled, onButtonChange, 42.dp, Modifier.align(Alignment.TopCenter))
+        PadGlyphCircleButton(PadGlyph.CROSS, PadButton.CROSS, hapticsEnabled, onButtonChange, 42.dp, Modifier.align(Alignment.BottomCenter))
+        PadGlyphCircleButton(PadGlyph.SQUARE, PadButton.SQUARE, hapticsEnabled, onButtonChange, 42.dp, Modifier.align(Alignment.CenterStart))
+        PadGlyphCircleButton(PadGlyph.CIRCLE, PadButton.CIRCLE, hapticsEnabled, onButtonChange, 42.dp, Modifier.align(Alignment.CenterEnd))
     }
 }
 
 @Composable
-private fun PadCircleButton(
-    symbol: String,
+private fun PadGlyphCircleButton(
+    glyph: PadGlyph,
     mask: Int,
     hapticsEnabled: Boolean,
     onButtonChange: (Int, Boolean) -> Unit,
@@ -144,8 +164,8 @@ private fun PadCircleButton(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
-            .background(if (pressed) Color.White else Color(0x99000000))
-            .border(1.dp, if (pressed) Color.White else Color.White.copy(alpha = 0.45f), CircleShape)
+            .background(if (pressed) Color.White else Color(0x88000000))
+            .border(1.1.dp, if (pressed) Color.White else Color.White.copy(alpha = 0.50f), CircleShape)
             .pointerInput(mask) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -159,12 +179,62 @@ private fun PadCircleButton(
             },
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = symbol,
-            color = if (pressed) Color.Black else Color.White,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.Medium
-        )
+        val fg = if (pressed) Color.Black else Color.White
+        Canvas(modifier = Modifier.size(size * 0.44f)) {
+            val w = this.size.width
+            val h = this.size.height
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val sw = 1.9.dp.toPx()
+            val stroke = Stroke(width = sw, cap = StrokeCap.Square, join = StrokeJoin.Miter)
+            when (glyph) {
+                PadGlyph.TRIANGLE -> {
+                    val p = Path().apply {
+                        moveTo(cx, h * 0.1f)
+                        lineTo(w * 0.92f, h * 0.88f)
+                        lineTo(w * 0.08f, h * 0.88f)
+                        close()
+                    }
+                    drawPath(p, color = fg, style = stroke)
+                }
+                PadGlyph.CIRCLE -> {
+                    drawCircle(color = fg, radius = minOf(w, h) * 0.4f, center = Offset(cx, cy), style = stroke)
+                }
+                PadGlyph.CROSS -> {
+                    val pad = w * 0.14f
+                    drawLine(fg, Offset(pad, pad), Offset(w - pad, h - pad), sw, StrokeCap.Square)
+                    drawLine(fg, Offset(w - pad, pad), Offset(pad, h - pad), sw, StrokeCap.Square)
+                }
+                PadGlyph.SQUARE -> {
+                    val pad = w * 0.14f
+                    drawRect(fg, topLeft = Offset(pad, pad), size = Size(w - pad * 2, h - pad * 2), style = stroke)
+                }
+                PadGlyph.UP -> {
+                    val p = Path().apply {
+                        moveTo(cx, h * 0.18f); lineTo(w * 0.85f, h * 0.78f); lineTo(w * 0.15f, h * 0.78f); close()
+                    }
+                    drawPath(p, color = fg)
+                }
+                PadGlyph.DOWN -> {
+                    val p = Path().apply {
+                        moveTo(cx, h * 0.82f); lineTo(w * 0.85f, h * 0.22f); lineTo(w * 0.15f, h * 0.22f); close()
+                    }
+                    drawPath(p, color = fg)
+                }
+                PadGlyph.LEFT -> {
+                    val p = Path().apply {
+                        moveTo(w * 0.18f, cy); lineTo(w * 0.78f, h * 0.15f); lineTo(w * 0.78f, h * 0.85f); close()
+                    }
+                    drawPath(p, color = fg)
+                }
+                PadGlyph.RIGHT -> {
+                    val p = Path().apply {
+                        moveTo(w * 0.82f, cy); lineTo(w * 0.22f, h * 0.15f); lineTo(w * 0.22f, h * 0.85f); close()
+                    }
+                    drawPath(p, color = fg)
+                }
+            }
+        }
     }
 }
 
@@ -175,7 +245,7 @@ private fun PadPillButton(
     hapticsEnabled: Boolean,
     onButtonChange: (Int, Boolean) -> Unit,
     width: Dp = 54.dp,
-    height: Dp = 30.dp
+    height: Dp = 28.dp
 ) {
     val haptics = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
@@ -184,9 +254,9 @@ private fun PadPillButton(
         modifier = Modifier
             .width(width)
             .height(height)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (pressed) Color.White else Color(0x99000000))
-            .border(1.dp, Color.White.copy(alpha = if (pressed) 1f else 0.42f), RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(RadiusBadge))
+            .background(if (pressed) Color.White else Color(0x88000000))
+            .border(1.dp, Color.White.copy(alpha = if (pressed) 1f else 0.48f), RoundedCornerShape(RadiusBadge))
             .pointerInput(mask) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -202,11 +272,11 @@ private fun PadPillButton(
     ) {
         Text(
             text = label,
+            style = MonoTabularStyle,
             color = if (pressed) Color.Black else Color.White,
-            fontSize = 11.sp,
+            fontSize = 10.sp,
             letterSpacing = 1.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold
+            fontWeight = FontWeight.Bold
         )
     }
 }
@@ -224,8 +294,8 @@ private fun AnalogStickPad(
         modifier = Modifier
             .size(size)
             .clip(CircleShape)
-            .background(Color(0x77000000))
-            .border(1.dp, Color.White.copy(alpha = if (active) 0.9f else 0.3f), CircleShape)
+            .background(Color(0x66000000))
+            .border(1.dp, Color.White.copy(alpha = if (active) 0.95f else 0.34f), CircleShape)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -264,29 +334,41 @@ private fun AnalogStickPad(
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(this.size.width / 2f, this.size.height / 2f)
+            val w = this.size.width
+            val h = this.size.height
+            val center = Offset(w / 2f, h / 2f)
+            val tickColor = Color.White.copy(alpha = 0.25f)
+            // Directional crosshair registration ticks on analog ring
+            drawLine(tickColor, Offset(center.x, 4f), Offset(center.x, 12f), 1.2f)
+            drawLine(tickColor, Offset(center.x, h - 12f), Offset(center.x, h - 4f), 1.2f)
+            drawLine(tickColor, Offset(4f, center.y), Offset(12f, center.y), 1.2f)
+            drawLine(tickColor, Offset(w - 12f, center.y), Offset(w - 4f, center.y), 1.2f)
+            // Deadzone ring
             drawCircle(
-                color = Color.White.copy(alpha = 0.08f),
+                color = Color.White.copy(alpha = 0.14f),
                 radius = this.size.minDimension * 0.34f,
-                center = center
+                center = center,
+                style = Stroke(width = 1f)
             )
+            // Thumb cap
             drawCircle(
-                color = if (active) Color.White else Color(0xFF27272A),
+                color = if (active) Color.White else Color(0xFF18181B),
                 radius = this.size.minDimension * 0.22f,
                 center = center + knob
             )
             drawCircle(
-                color = if (active) Color.Black else Color.White.copy(alpha = 0.6f),
+                color = if (active) Color.Black else Color.White.copy(alpha = 0.65f),
                 radius = this.size.minDimension * 0.22f,
                 center = center + knob,
-                style = Stroke(width = 2f)
+                style = Stroke(width = 1.8f)
             )
         }
         Text(
             text = label,
-            color = if (active) Color.Black else Color.White.copy(alpha = 0.4f),
-            fontSize = 9.sp,
-            fontFamily = FontFamily.Monospace
+            style = MonoTabularStyle,
+            color = if (active) Color.Black else Color.White.copy(alpha = 0.45f),
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.Bold
         )
     }
 }

@@ -151,9 +151,151 @@ data class HomebrewTitle(
     val sfoFile: String?,
     val tag: String,
     val category: String = "ALL",
-    val bytes: ByteArray? = null,
-    val fileUri: String? = null
+    val storedPath: String? = null,
+    val isUserImported: Boolean = false
 )
+
+data class TitleMeta(
+    val lastPlayedMs: Long = 0L,
+    val playCount: Int = 0
+)
+
+/**
+ * Persistent store for user-imported ELF/SELF binaries plus play counts / last-played timestamps.
+ * Files are copied into context.filesDir/library/ so titles remain launchable across app restarts.
+ */
+object LibraryStore {
+    private const val PREF_NAME = "gunther_library_v4"
+    private const val KEY_USER_TITLES = "user_titles"
+    private const val KEY_META = "title_meta"
+
+    fun loadUserTitles(context: Context): List<HomebrewTitle> {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_USER_TITLES, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val path = o.optString("storedPath", "")
+                    if (path.isNotEmpty() && java.io.File(path).exists()) {
+                        add(
+                            HomebrewTitle(
+                                id = o.optString("id", "USER00001"),
+                                title = o.optString("title", "Imported ELF"),
+                                subtitle = o.optString("subtitle", "User-imported unencrypted Orbis binary."),
+                                assetFile = null,
+                                sfoFile = null,
+                                tag = o.optString("tag", "USER ELF"),
+                                category = "USER",
+                                storedPath = path,
+                                isUserImported = true
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun importUserTitle(context: Context, fileName: String, bytes: ByteArray): HomebrewTitle {
+        val dir = java.io.File(context.filesDir, "library").apply { mkdirs() }
+        val existing = loadUserTitles(context).toMutableList()
+        val slug = SettingsStore.safeSlug(fileName)
+        val outFile = java.io.File(dir, slug)
+        outFile.writeBytes(bytes)
+
+        val sizeKiB = (bytes.size / 1024).coerceAtLeast(1)
+        val ext = fileName.substringAfterLast('.', "ELF").uppercase().take(6)
+        val existingIdx = existing.indexOfFirst { it.storedPath == outFile.absolutePath }
+        val titleNum = if (existingIdx >= 0) existingIdx + 1 else existing.size + 1
+        val item = HomebrewTitle(
+            id = "USER%05d".format(titleNum),
+            title = fileName.removeSuffix(".elf").removeSuffix(".ELF").removeSuffix(".self").removeSuffix(".SELF").ifEmpty { fileName },
+            subtitle = "$fileName ($sizeKiB KiB) — stored locally in app library.",
+            assetFile = null,
+            sfoFile = null,
+            tag = "USER $ext",
+            category = "USER",
+            storedPath = outFile.absolutePath,
+            isUserImported = true
+        )
+        if (existingIdx >= 0) existing[existingIdx] = item else existing.add(0, item)
+        saveUserTitles(context, existing)
+        return item
+    }
+
+    fun deleteUserTitle(context: Context, item: HomebrewTitle): List<HomebrewTitle> {
+        item.storedPath?.let { path ->
+            try { java.io.File(path).delete() } catch (_: Exception) {}
+        }
+        try { java.io.File(SettingsStore.autoSavePath(context, item.title)).delete() } catch (_: Exception) {}
+        try { java.io.File(SettingsStore.quickSavePath(context, item.title)).delete() } catch (_: Exception) {}
+        try { java.io.File(SettingsStore.thumbPath(context, item.title)).delete() } catch (_: Exception) {}
+        val updated = loadUserTitles(context).filterNot { it.storedPath == item.storedPath }
+        saveUserTitles(context, updated)
+        return updated
+    }
+
+    private fun saveUserTitles(context: Context, items: List<HomebrewTitle>) {
+        val arr = JSONArray()
+        items.forEach { it ->
+            arr.put(JSONObject().apply {
+                put("id", it.id)
+                put("title", it.title)
+                put("subtitle", it.subtitle)
+                put("tag", it.tag)
+                put("storedPath", it.storedPath ?: "")
+            })
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_USER_TITLES, arr.toString())
+            .apply()
+    }
+
+    fun loadMeta(context: Context): Map<String, TitleMeta> {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_META, null) ?: return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            val map = mutableMapOf<String, TitleMeta>()
+            obj.keys().forEach { k ->
+                val e = obj.optJSONObject(k)
+                if (e != null) {
+                    map[k] = TitleMeta(
+                        lastPlayedMs = e.optLong("lastPlayedMs", 0L),
+                        playCount = e.optInt("playCount", 0)
+                    )
+                }
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun recordLaunch(context: Context, titleKey: String): Map<String, TitleMeta> {
+        val current = loadMeta(context).toMutableMap()
+        val prev = current[titleKey] ?: TitleMeta()
+        current[titleKey] = TitleMeta(
+            lastPlayedMs = System.currentTimeMillis(),
+            playCount = prev.playCount + 1
+        )
+        val obj = JSONObject()
+        current.forEach { (k, v) ->
+            obj.put(k, JSONObject().apply {
+                put("lastPlayedMs", v.lastPlayedMs)
+                put("playCount", v.playCount)
+            })
+        }
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_META, obj.toString())
+            .apply()
+        return current
+    }
+}
 
 data class EmulatorSettings(
     val renderWidth: Int = 480,

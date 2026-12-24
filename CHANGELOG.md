@@ -1,5 +1,21 @@
 # Changelog
 
+## [4.0.0] - 2026-12-24
+
+### Added — Günther Mascot Identity & Brutalist Monochrome Hardware Redesign
+- **Meet Günther (`UNIT // 0x4F`):** Weird, avant-garde monochrome female anime mascot featuring an asymmetric choppy bob, broken oscilloscope ahoge, `0x4F` barcode hairclip, diamond earring, bolted CRT visor monocle with live reactive waveform/reticle/flatline/error states, hypnotic spiral deadpan right eye with sleepless hatching, crooked snaggletooth smirk, and oversized high-collar lab turtleneck.
+  - Live animated Compose vector mascot (`GuntherMascot.kt`, tap-to-hop spring physics + cycling deadpan `GuntherQuips`, reactive moods: `IDLE`, `RUNNING`, `PAUSED`, `FAULT`, `INSPECT`, `HAPPY`, `GLUM`).
+  - Redesigned monochrome adaptive launcher icon (`ic_launcher_foreground.xml` / `ic_launcher_background.xml`).
+  - High-resolution zine poster artwork in `docs/images/gunther_mascot.png` & `docs/images/gunther_mascot.svg`.
+- **Anti-Slop Industrial Hardware UI Overhaul:** Replaced rounded Material template cards and default `NavigationBar` with sharp `2.dp–4.dp` radii, `1.dp` hairlines, blueprint dot-matrix canvas, corner registration brackets, tabular monospace typography (`fontFeatureSettings = "tnum"`), and a custom numbered inverted bottom deck (`01 DECK`, `02 LAB`, `03 LOGS`, `04 SYS`).
+- **2-Column Tactile Cartridge Grid & Procedural Sleeve Art (`CartridgeArt.kt`):** Bespoke geometric monochrome sleeve artwork per Title ID (isometric cube, moiré interference waves, 8-bar matrix, faceted octahedron, hex reticle), index stamps, play-count badges, saved-thumbnail previews, and a Quick-Resume auto-save strip.
+- **Persistent User Library (`LibraryStore`):** Imported `.elf`/`.self` files are copied into `filesDir/library/` and persist across app restarts with play count, last-played timestamps, and one-tap deletion.
+- **Dedicated Live Console Tab (`03 LOGS` — `LogsScreen.kt`):** Real-time terminal viewer with `ALL` | `HLE` | `WARN/ERR` | `STDOUT` filter tabs (wired to new `nativeGetStdoutText()` JNI export), substring search, follow/auto-scroll toggle, Copy All, and Clear.
+- **Uncluttered Gameplay Chrome & Quick Control Drawer (`EmulatorScreen.kt`):** Replaced the cramped 11-icon portrait toolbar with 4 primary actions (`PAUSE/PLAY`, `REWIND`, `HUD`, `⋮`) plus a slide-down monochrome Quick Control Drawer (`STEP +1`, `SAVE`, `LOAD`, `SHOT`, `0.5x/1x/2x/MAX`, `LINEAR/NEAREST`, `TOUCH ON/OFF`, `COLD RESET`, `QUIT TO DECK`), CRT corner registration ticks, and a Fault Recovery Sheet featuring `GuntherMood.FAULT`.
+- **Canvas-Drawn DualShock 4 Overlay (`DualShockOverlay.kt`):** Crisp geometric `△ ○ ✕ □` and directional glyphs drawn directly on `Canvas`, crosshair analog ring ticks, and live Bluetooth/USB hardware gamepad indicator badge (`InputDevice.getDeviceIds()`).
+- **Upgraded Reverse Lab (`02 LAB` — `InspectorScreen.kt`):** Parsed key-value header matrix on `BIN`, live as-you-type SHA-1 NID calculator + quick Orbis symbol presets on `NID`, `DISASM` vs `GLSL 450` toggle with line numbers on `GCN`, proportional visual address-space bars on `MEM`, and a brutalist `A+`–`F` Stability Grade Stamp paired with reactive Günther on `DOC`.
+- **Hardware Settings Deck (`04 SYS` — `SettingsScreen.kt`):** Numbered hairline sections (`01`–`06`), live connected Bluetooth/USB controller names, `TEST HAPTICS` trigger, `RESET ALL SETTINGS`, and `06 ABOUT GUNTHER` card linking to GitHub.
+
 ## [3.0.0] - 2026-12-23
 
 ### Added — Personal Innovations & Monochrome Redesign

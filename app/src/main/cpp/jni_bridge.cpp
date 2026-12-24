@@ -294,6 +294,11 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetLogsText(JNIEnv* env, job
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetStdoutText(JNIEnv* env, jobject) {
+    return env->NewStringUTF(engine().emulator.stdoutOutput().c_str());
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetHleTraceText(JNIEnv* env, jobject, jint maxLines) {
     auto calls = engine().emulator.recentHleCalls(static_cast<std::size_t>(std::max(1, maxLines)));
     std::ostringstream ss;

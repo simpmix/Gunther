@@ -49,6 +49,7 @@ object EmulatorBridge {
     external fun nativeSetTriggers(l2: Int, r2: Int)
     external fun nativeGetTelemetryJson(): String
     external fun nativeGetLogsText(maxLines: Int): String
+    external fun nativeGetStdoutText(): String
     external fun nativeGetHleTraceText(maxLines: Int): String
     external fun nativeInspectBinaryBytes(data: ByteArray, fileName: String): String
     external fun nativeComputeNid(symbolName: String): String

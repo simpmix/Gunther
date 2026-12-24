@@ -6,61 +6,92 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.*
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.EmulatorSettings
 import com.gunther.ps4emu.native.HomebrewTitle
+import com.gunther.ps4emu.native.LibraryStore
 import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.ui.screens.EmulatorScreen
 import com.gunther.ps4emu.ui.screens.InspectorScreen
 import com.gunther.ps4emu.ui.screens.LibraryScreen
+import com.gunther.ps4emu.ui.screens.LogsScreen
 import com.gunther.ps4emu.ui.screens.SettingsScreen
+import com.gunther.ps4emu.ui.screens.detectConnectedGamepads
 import com.gunther.ps4emu.ui.theme.*
+import kotlinx.coroutines.delay
 import java.io.File
 
-private enum class AppTab { LIBRARY, INSPECTOR, SETTINGS, PLAYING }
+private enum class AppTab(val code: String, val label: String) {
+    LIBRARY("01", "DECK"),
+    INSPECTOR("02", "LAB"),
+    LOGS("03", "LOGS"),
+    SETTINGS("04", "SYS"),
+    PLAYING("00", "PLAY")
+}
 
 @Composable
 fun GuntherApp() {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     var tab by remember { mutableStateOf(AppTab.LIBRARY) }
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
+    var userTitles by remember { mutableStateOf(LibraryStore.loadUserTitles(context)) }
+    var titleMeta by remember { mutableStateOf(LibraryStore.loadMeta(context)) }
     var activeTitle by remember { mutableStateOf("") }
     var errorBanner by remember { mutableStateOf<String?>(null) }
     var inspectionReport by remember { mutableStateOf("") }
     var resumeVersion by remember { mutableIntStateOf(0) }
+    var connectedGamepads by remember { mutableStateOf(detectConnectedGamepads()) }
+
+    // Periodically refresh connected Bluetooth/USB gamepad list
+    LaunchedEffect(Unit) {
+        while (true) {
+            connectedGamepads = detectConnectedGamepads()
+            delay(2500)
+        }
+    }
 
     val bundledTitles = remember {
         listOf(
             HomebrewTitle(
                 id = "BREW00001",
-                title = "Orbis 3D Cube (PM4)",
-                subtitle = "x86-64 + SSE2 3D rotation submitting AMD GCN 1.1 PM4 Type-3 packets via libSceGnmDriver.",
+                title = "Orbis 3D Cube",
+                subtitle = "x86-64 + SSE2 3D rotation via PM4 DRAW_INDEX_AUTO.",
                 assetFile = "homebrew/orbis_cube.elf",
                 sfoFile = "homebrew/orbis_cube.sfo",
-                tag = "GNM/PM4",
+                tag = "GNM / PM4",
                 category = "PM4"
             ),
             HomebrewTitle(
                 id = "BREW00002",
-                title = "Orbis Plasma & Synth",
-                subtitle = "Real-time VideoOut pixel buffer plasma with interactive DualShock 4 chord synthesis on AAudio.",
+                title = "Plasma & Synth",
+                subtitle = "VideoOut plasma framebuffer + DualShock 4 AAudio chord synth.",
                 assetFile = "homebrew/orbis_plasma.elf",
                 sfoFile = "homebrew/orbis_plasma.sfo",
-                tag = "VIDEO/AUDIO",
+                tag = "VIDEO / AUDIO",
                 category = "VIDEO"
             ),
             HomebrewTitle(
                 id = "BREW00003",
-                title = "CPU & NID Self-Test",
-                subtitle = "Executes 8 live checks (ALU, IDIV, CPUID Jaguar, TLS fs:[0], SSE2 FP/INT, DirectMem, Libc).",
+                title = "CPU Self-Test",
+                subtitle = "8 live Orbis checks: ALU, IDIV, CPUID, TLS, SSE2, Libc.",
                 assetFile = "homebrew/orbis_selftest.elf",
                 sfoFile = "homebrew/orbis_selftest.sfo",
                 tag = "DIAGNOSTIC",
@@ -68,15 +99,17 @@ fun GuntherApp() {
             ),
             HomebrewTitle(
                 id = "BREW00004",
-                title = "Orbis Crystal 3D (IB)",
-                subtitle = "Indexed 3D octahedron driven by PM4 IT_INDIRECT_BUFFER chaining, IT_DRAW_INDEX_2, and EOP fences.",
+                title = "Crystal 3D (IB)",
+                subtitle = "Indexed octahedron via PM4 IT_INDIRECT_BUFFER & EOP fence.",
                 assetFile = "homebrew/orbis_starfield.elf",
                 sfoFile = "homebrew/orbis_starfield.sfo",
-                tag = "PM4/IB/EOP",
+                tag = "PM4 / IB / EOP",
                 category = "PM4"
             )
         )
     }
+
+    val allTitles = remember(bundledTitles, userTitles) { bundledTitles + userTitles }
 
     fun applySettings(newSettings: EmulatorSettings) {
         settings = newSettings
@@ -96,19 +129,6 @@ fun GuntherApp() {
         )
     }
 
-    fun cycleSpeed() {
-        val next = when {
-            settings.speedMultiplier == 1.0f -> 2.0f
-            settings.speedMultiplier == 2.0f -> 0.0f // MAX
-            settings.speedMultiplier <= 0.01f -> 0.5f
-            else -> 1.0f
-        }
-        val updated = settings.copy(speedMultiplier = next)
-        settings = updated
-        SettingsStore.save(context, updated)
-        EmulatorBridge.nativeSetSpeed(next)
-    }
-
     LaunchedEffect(Unit) {
         applySettings(settings)
     }
@@ -116,6 +136,7 @@ fun GuntherApp() {
     fun launchBytes(bytes: ByteArray, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
         applySettings(settings)
+        titleMeta = LibraryStore.recordLaunch(context, name)
         val err = EmulatorBridge.nativeLoadElfBytes(bytes, name, titleId)
         activeTitle = name
         if (err.isNotEmpty()) {
@@ -158,7 +179,9 @@ fun GuntherApp() {
                     inspectionReport = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
                     tab = AppTab.INSPECTOR
                 } else {
-                    launchBytes(bytes, name, "USER00001")
+                    val imported = LibraryStore.importUserTitle(context, name, bytes)
+                    userTitles = LibraryStore.loadUserTitles(context)
+                    launchBytes(bytes, imported.title, imported.id)
                 }
             }
         }
@@ -178,6 +201,7 @@ fun GuntherApp() {
         EmulatorScreen(
             settings = settings,
             activeTitle = activeTitle,
+            connectedGamepads = connectedGamepads.size,
             errorBanner = errorBanner,
             onBackToLibrary = {
                 EmulatorBridge.nativeStop()
@@ -185,12 +209,7 @@ fun GuntherApp() {
                 resumeVersion++
                 tab = AppTab.LIBRARY
             },
-            onToggleTouchControls = {
-                val updated = settings.copy(showTouchControls = !settings.showTouchControls)
-                settings = updated
-                SettingsStore.save(context, updated)
-            },
-            onCycleSpeed = { cycleSpeed() }
+            onUpdateSettings = { applySettings(it) }
         )
         return
     }
@@ -198,44 +217,15 @@ fun GuntherApp() {
     Scaffold(
         containerColor = VoidBlack,
         bottomBar = {
-            Column {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(Hairline)
-                )
-                NavigationBar(containerColor = VoidBlack) {
-                    val itemColors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = VoidBlack,
-                        selectedTextColor = PureWhite,
-                        indicatorColor = PureWhite,
-                        unselectedIconColor = ZincDim,
-                        unselectedTextColor = ZincDim
-                    )
-                    NavigationBarItem(
-                        selected = tab == AppTab.LIBRARY,
-                        onClick = { tab = AppTab.LIBRARY },
-                        icon = { Icon(GuntherIcons.Games, contentDescription = "Library") },
-                        label = { Text("Library") },
-                        colors = itemColors
-                    )
-                    NavigationBarItem(
-                        selected = tab == AppTab.INSPECTOR,
-                        onClick = { tab = AppTab.INSPECTOR },
-                        icon = { Icon(GuntherIcons.Memory, contentDescription = "Inspector") },
-                        label = { Text("Inspector") },
-                        colors = itemColors
-                    )
-                    NavigationBarItem(
-                        selected = tab == AppTab.SETTINGS,
-                        onClick = { tab = AppTab.SETTINGS },
-                        icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                        label = { Text("Settings") },
-                        colors = itemColors
-                    )
+            GuntherBottomBar(
+                selected = tab,
+                onSelect = { next ->
+                    if (next != tab) {
+                        if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        tab = next
+                    }
                 }
-            }
+            )
         }
     ) { padding ->
         Box(
@@ -246,11 +236,21 @@ fun GuntherApp() {
         ) {
             when (tab) {
                 AppTab.LIBRARY -> LibraryScreen(
-                    titles = bundledTitles,
+                    titles = allTitles,
+                    titleMeta = titleMeta,
+                    connectedGamepads = connectedGamepads.size,
                     resumeVersion = resumeVersion,
                     onLaunchTitle = { item, resume ->
-                        val bytes = item.assetFile?.let { readAsset(it) }
+                        val bytes = when {
+                            item.storedPath != null -> try { File(item.storedPath).readBytes() } catch (_: Exception) { null }
+                            item.assetFile != null -> readAsset(item.assetFile)
+                            else -> null
+                        }
                         if (bytes != null) launchBytes(bytes, item.title, item.id, resumeAutoSave = resume)
+                    },
+                    onDeleteUserTitle = { item ->
+                        userTitles = LibraryStore.deleteUserTitle(context, item)
+                        resumeVersion++
                     },
                     onImportBinary = { openForRun.launch(arrayOf("*/*")) },
                     onInspectSamplePkg = { inspectSamplePkg() }
@@ -260,13 +260,103 @@ fun GuntherApp() {
                     onPickFileToInspect = { openForInspect.launch(arrayOf("*/*")) },
                     onInspectSamplePkg = { inspectSamplePkg() }
                 )
+                AppTab.LOGS -> LogsScreen()
                 AppTab.SETTINGS -> SettingsScreen(
                     settings = settings,
+                    connectedGamepadNames = connectedGamepads,
                     onUpdateSettings = { applySettings(it) }
                 )
                 AppTab.PLAYING -> Unit
             }
         }
+    }
+}
+
+/**
+ * Custom brutalist hardware bottom bar: sharp top hairline, numbered monochrome slots,
+ * pure white inverted active block. Replaces default rounded Material NavigationBar.
+ */
+@Composable
+private fun GuntherBottomBar(
+    selected: AppTab,
+    onSelect: (AppTab) -> Unit
+) {
+    val entries = listOf(
+        Triple(AppTab.LIBRARY, GuntherIcons.Games, "DECK"),
+        Triple(AppTab.INSPECTOR, GuntherIcons.Memory, "LAB"),
+        Triple(AppTab.LOGS, GuntherIcons.Terminal, "LOGS"),
+        Triple(AppTab.SETTINGS, Icons.Default.Settings, "SYS")
+    )
+    Column(modifier = Modifier.fillMaxWidth().background(VoidBlack)) {
+        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(HairlineStrong))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .height(54.dp)
+        ) {
+            entries.forEachIndexed { idx, (tab, icon, label) ->
+                val active = selected == tab
+                BottomDeckSlot(
+                    code = tab.code,
+                    label = label,
+                    icon = icon,
+                    active = active,
+                    onClick = { onSelect(tab) },
+                    modifier = Modifier.weight(1f)
+                )
+                if (idx < entries.lastIndex) {
+                    Box(modifier = Modifier.width(1.dp).fillMaxHeight().background(Hairline))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BottomDeckSlot(
+    code: String,
+    label: String,
+    icon: ImageVector,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(if (active) PureWhite else VoidBlack)
+            .clickable { onClick() },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) VoidBlack else ZincDim,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = code,
+                style = MonoTabularStyle,
+                color = if (active) VoidBlack.copy(alpha = 0.65f) else ZincDim,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MonoTabularStyle,
+            color = if (active) VoidBlack else TextMuted,
+            fontSize = 9.5.sp,
+            letterSpacing = 1.2.sp,
+            fontWeight = if (active) FontWeight.Black else FontWeight.SemiBold
+        )
     }
 }
 

@@ -1,12 +1,16 @@
+<p align="center">
+  <img src="docs/images/gunther_mascot.png" alt="Günther — UNIT // 0x4F monochrome manga mascot" width="260" />
+</p>
+
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v3.0.0-000000)
-![APK Size](https://img.shields.io/badge/APK%20size-3.38%20MiB-18181B)
+![Version](https://img.shields.io/badge/release-v4.0.0-000000)
+![APK Size](https://img.shields.io/badge/APK%20size-3.46%20MiB-18181B)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
-**Gunther** is a clean-room C++20 PlayStation 4 (Orbis OS) emulator core and **OLED black-and-white** Android application featuring a Kotlin / Jetpack Compose UI, hardened Vulkan 1.1+ swapchain presenter, AAudio 48 kHz stereo sink with underrun fade-out, x86-64/SSE4.1/BMI1 CPU interpreter, Orbis SHA-1 NID dynamic linker, 12 HLE modules, AMD GCN 1.1 PM4 command processor, cached GCN-to-GLSL 450 shader IR lifter, **Time-Travel Rewind Ring Buffer**, **CRC32C-verified `.gstate` v2 save states**, **Orbis Flight Recorder & Stability Doctor**, **live sparkline frame profiler**, **execution watchdog**, and bundled x86-64 Orbis homebrew demos.
+**Gunther** is a clean-room C++20 PlayStation 4 (Orbis OS) emulator core and **OLED black-and-white industrial hardware** Android application featuring **Günther (`UNIT // 0x4F`)** — a weird, avant-garde monochrome female anime mascot with an asymmetric choppy bob, broken oscilloscope ahoge, barcode hairclip, hypnotic spiral eye, and live reactive bolted CRT monocle. Under the hood: Kotlin / Jetpack Compose UI, hardened Vulkan 1.1+ swapchain presenter, AAudio 48 kHz stereo sink with underrun fade-out, x86-64/SSE4.1/BMI1 CPU interpreter, Orbis SHA-1 NID dynamic linker, 12 HLE modules, AMD GCN 1.1 PM4 command processor, cached GCN-to-GLSL 450 shader IR lifter, **Time-Travel Rewind Ring Buffer**, **CRC32C-verified `.gstate` v2 save states**, **Orbis Flight Recorder & Stability Doctor**, **live sparkline frame profiler**, **execution watchdog**, persistent user library, dedicated live `LOGS` console, and bundled x86-64 Orbis homebrew demos.
 
 > **Honest Scope:** Gunther executes **unencrypted x86-64 Orbis ELF64 and fSELF homebrew binaries** and inspects `PARAM.SFO` / `\x7FCNT` PKG containers. It does **not** decrypt or run encrypted commercial retail PS4 AAA games, and does not yet include an x86-64 → ARM64 JIT recompiler or full GCN 1.1 ISA → SPIR-V compiler pipeline. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the exact breakdown.
 
@@ -45,10 +49,14 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ---
 
-## Key Features & Innovations (v3.0.0)
+## Key Features & Innovations (v4.0.0)
 
-- **Lean Monochrome Android Release APK:** **3.38 MiB** (`3,544,871 bytes`) — `libgunther.so`: 294 KiB compressed on `arm64-v8a`, 306 KiB on `x86_64`, R8 minified + resource shrunk.
-- **Sleek Pure Black-and-White OLED UI:** `#000000`/`#FFFFFF` aesthetic with hairline dividers, segmented Inspector tabs (`BIN` | `NID` | `GCN` | `MEM` | `DOCTOR`), Library filters, smoked-glass DualShock 4 overlay (preserving live `scePadSetLightBar` strip), monochrome prism icon, and persistent `SharedPreferences` settings.
+- **Lean Monochrome Android Release APK:** **3.46 MiB** (`3,632,567 bytes`) — `libgunther.so`: 294 KiB (`301,363 B`) compressed on `arm64-v8a`, 306 KiB (`313,497 B`) on `x86_64`, R8 minified + resource shrunk.
+- **Günther Mascot Identity (`UNIT // 0x4F`):** Live animated monochrome Compose vector anime mascot (`GuntherMascot.kt`) with spring-hop tap interaction, deadpan `GuntherQuips`, reactive moods (`IDLE`, `RUNNING`, `PAUSED`, `FAULT`, `INSPECT`, `HAPPY`, `GLUM`), monochrome adaptive launcher icon, and standalone poster art ([`docs/images/gunther_mascot.svg`](docs/images/gunther_mascot.svg) / [`gunther_mascot.png`](docs/images/gunther_mascot.png)).
+- **Brutalist Monochrome Hardware UI:** Sharp `2.dp–4.dp` corners, `1.dp` hairlines, blueprint dot-matrix canvas, corner registration brackets, tabular monospace counters (`tnum`), custom inverted bottom deck (`01 DECK`, `02 LAB`, `03 LOGS`, `04 SYS`), 2-column cartridge sleeve grid with procedural monochrome artwork (`CartridgeArt.kt`), Quick-Resume auto-save strip, uncluttered gameplay bar with slide-down Quick Control Drawer, Fault Recovery Sheet, and Canvas-drawn DualShock 4 glyphs (preserving live `scePadSetLightBar` strip).
+- **Persistent User Library & Live `LOGS` Console:** Imported `.elf`/`.self` files persist in `filesDir/library/` with play count, last-played metadata, and deletion (`LibraryStore`). Dedicated `03 LOGS` tab filters `ALL` | `HLE` | `WARN/ERR` | `STDOUT` (`nativeGetStdoutText()`), search, auto-scroll, Copy All, and Clear.
+- **Upgraded Reverse Lab (`02 LAB`):** Parsed key-value header matrix (`BIN`), live as-you-type SHA-1 NID calculator + quick Orbis symbol presets (`NID`), line-numbered `DISASM` / `GLSL 450` toggle (`GCN`), proportional virtual address-space bars (`MEM`), and `A+`–`F` Stability Grade Stamp paired with reactive Günther (`DOC`).
+- **Hardware Settings Deck (`04 SYS`):** Numbered hairline sections (`01`–`06`), live Bluetooth/USB gamepad detection & names, `TEST HAPTICS` pulse, `RESET ALL SETTINGS`, and `ABOUT GUNTHER`.
 - **Time-Travel Rewind Ring Buffer:** Automatic copy-on-write deduplicated 4 KiB page snapshots (zero pages stored as `nullptr`) enabling instant rollback mid-gameplay or fault recovery.
 - **CRC32C `.gstate` v2 Save States & Auto-Save Resume:** Atomic write-then-rename, zero-page compression, full CPU/memory/heap/GPU/HLE persistence (v1 compatible), tamper rejection, and automatic `.auto.gstate` + PNG thumbnail on exit / system Back gesture.
 - **Orbis Flight Recorder, Live Sparkline Profiler & Watchdog:** Rolling 60-sample frame latency/MIPS sparklines inside the HUD, `avg`/`p95`/`max`/`jitter` metrics, unresolved NID stub tracker, PM4 opcode histogram, `A+`–`F` stability grade, copyable report, speed cycle (`0.5x`/`1x`/`2x`/`MAX`), and tight-spin runaway loop watchdog.
@@ -108,7 +116,7 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ## Installing on Android
 
-1. Build from source below (output: `app/build/outputs/apk/release/app-release.apk`, **3.38 MiB**), or grab the latest published build from [Releases](https://github.com/simpmix/Gunther/releases).
+1. Build from source below (output: `app/build/outputs/apk/release/app-release.apk`, **3.46 MiB**), or grab the latest published build from [Releases](https://github.com/simpmix/Gunther/releases).
 2. Sideload via ADB or file manager on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`):
    ```bash
    adb install -r app/build/outputs/apk/release/app-release.apk

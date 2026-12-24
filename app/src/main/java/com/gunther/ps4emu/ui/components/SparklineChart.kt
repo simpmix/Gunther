@@ -19,7 +19,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.ui.theme.Hairline
+import com.gunther.ps4emu.ui.theme.MonoTabularStyle
 import com.gunther.ps4emu.ui.theme.PureWhite
+import com.gunther.ps4emu.ui.theme.RadiusControl
 import com.gunther.ps4emu.ui.theme.TextMuted
 import com.gunther.ps4emu.ui.theme.VoidBlack
 import kotlin.math.max
@@ -33,17 +35,17 @@ fun SparklineChart(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(RadiusControl))
             .background(VoidBlack)
-            .border(1.dp, Hairline, RoundedCornerShape(8.dp))
+            .border(1.dp, Hairline, RoundedCornerShape(RadiusControl))
             .padding(horizontal = 8.dp, vertical = 6.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(label, color = TextMuted, fontSize = 9.sp, letterSpacing = 1.sp, fontFamily = FontFamily.Monospace)
-            Text(readout, color = PureWhite, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+            Text(label, style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp, letterSpacing = 1.sp)
+            Text(readout, style = MonoTabularStyle, color = PureWhite, fontSize = 8.5.sp)
         }
         Spacer(Modifier.height(4.dp))
         Canvas(

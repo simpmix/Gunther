@@ -6,8 +6,8 @@
     <path
         android:fillColor="#000000"
         android:pathData="M0,0h108v108h-108z" />
+    <!-- Minimalist corner registration marks -->
     <path
-        android:fillColor="#18181B"
-        android:pathData="M54,4L104,54L54,104L4,54Z"
-        android:fillAlpha="0.65" />
+        android:fillColor="#27272A"
+        android:pathData="M14,14 H24 V15.5 H15.5 V24 H14 Z M94,14 V24 H92.5 V15.5 H84 V14 Z M14,94 V84 H15.5 V92.5 H24 V94 Z M94,94 H84 V92.5 H92.5 V84 H94 Z" />
 </vector>
