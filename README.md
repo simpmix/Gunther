@@ -49,7 +49,7 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ---
 
-## Key Features & Innovations (v5.0.0)
+## Key Features & Innovations (v4.0.0)
 
 - **Leaner & Faster Native Core (`3.52 MiB` APK / `3,688,319 bytes`):** Compiled with `-O3 -DNDEBUG -fomit-frame-pointer -fno-rtti -fno-exceptions` (`libgunther.so`: `298,537 B` / `292 KiB` compressed on `arm64-v8a` with native NEON + runtime-guarded ARMv8 CRC32C, `314,318 B` / `307 KiB` on `x86_64`).
 - **ARM64 / Snapdragon / Dimensity Compatibility Layer (`core/include/gunther/cpu/arm64_compat.h`):** Runtime `getauxval(AT_HWCAP)` ISA probe (`NEON`, `CRC32`, `LSE`, `AES`, `FP16`, `DOTPROD`, `SVE`, core count & tier label), 4× unrolled 128-bit NEON framebuffer clears (`vst1q_u32`), NEON `vqtbl1q_u8` `BGRA→RGBA` row swizzles, and runtime-guarded ARMv8 hardware CRC32C (`__builtin_arm_crc32cd`). *(Honest note: this is a native-accelerated IR/super-instruction compatibility layer, not yet a raw AArch64 dynamic binary recompiler/JIT.)*
