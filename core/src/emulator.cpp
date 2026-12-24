@@ -746,10 +746,18 @@ void Emulator::workerLoop() {
                 state_.store(EmulatorRunState::Paused);
             }
         } else if (sleepUs > 0 && !quitWorker_.load() && !paused_.load()) {
-            std::unique_lock<std::mutex> lock(stateMutex_);
-            cv_.wait_for(lock, std::chrono::microseconds(sleepUs), [this] {
-                return quitWorker_.load() || paused_.load();
-            });
+            // Hybrid precision frame pacing: OS sleep down to 1.5ms margin, then tight yield tail
+            // eliminates 2-8ms Android timer overshoot for butter-smooth 30/60 FPS!
+            const u64 targetUs = steadyNowUs() + sleepUs;
+            if (sleepUs > 1500ULL) {
+                std::unique_lock<std::mutex> lock(stateMutex_);
+                cv_.wait_for(lock, std::chrono::microseconds(sleepUs - 1500ULL), [this] {
+                    return quitWorker_.load() || paused_.load();
+                });
+            }
+            while (!quitWorker_.load() && !paused_.load() && steadyNowUs() < targetUs) {
+                std::this_thread::yield();
+            }
         }
     }
     {

@@ -15,6 +15,7 @@ set(GUNTHER_CORE_SOURCES
     src/loader/sfo_parser.cpp
     src/loader/pkg_parser.cpp
     src/loader/elf_loader.cpp
+    src/cpu/arm64_compat.cpp
     src/cpu/x86_64_cpu.cpp
     src/gpu/liverpool_gpu.cpp
     src/gpu/gcn_decoder.cpp

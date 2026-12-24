@@ -31,6 +31,7 @@ fun SparklineChart(
     label: String,
     values: List<Float>,
     readout: String,
+    targetValue: Float? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -64,7 +65,22 @@ fun SparklineChart(
             )
             if (values.size < 2) return@Canvas
             val safeValues = values.map { if (it.isFinite() && it > 0f) it else 0f }
-            val maxVal = max(safeValues.maxOrNull() ?: 1f, 1f)
+            val maxBase = max(safeValues.maxOrNull() ?: 1f, targetValue ?: 1f)
+            val maxVal = max(maxBase, 1f)
+            // Dashed 60Hz (16.6ms) target reference line when requested
+            if (targetValue != null && targetValue > 0f) {
+                val ty = h - ((targetValue / maxVal).coerceIn(0f, 1f) * (h - 4f)) - 2f
+                var dx = 0f
+                while (dx < w) {
+                    drawLine(
+                        color = Color(0xFF71717A),
+                        start = Offset(dx, ty),
+                        end = Offset((dx + 5f).coerceAtMost(w), ty),
+                        strokeWidth = 1f
+                    )
+                    dx += 9f
+                }
+            }
             val stepX = w / (safeValues.size - 1).coerceAtLeast(1)
             val path = Path()
             safeValues.forEachIndexed { idx, v ->

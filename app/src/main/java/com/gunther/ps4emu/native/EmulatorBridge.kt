@@ -68,6 +68,8 @@ object EmulatorBridge {
     external fun nativeSetDecodeCacheEnabled(enabled: Boolean)
     external fun nativeReadGuestMemoryHex(addr: Long, length: Int): String
     external fun nativeRunQuickBenchmark(): String
+    external fun nativeGetArchInfo(): String
+    external fun nativeComputeChecksums(data: ByteArray): String
     external fun nativeGetDiagnosticsText(): String
     external fun nativeGetProfilerJson(): String
     external fun nativeCaptureScreenshotArgb(): IntArray?

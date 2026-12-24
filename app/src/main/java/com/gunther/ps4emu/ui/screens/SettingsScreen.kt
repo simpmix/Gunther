@@ -44,6 +44,7 @@ fun SettingsScreen(
     onUpdateSettings: (EmulatorSettings) -> Unit
 ) {
     val vkInfo = remember { EmulatorBridge.nativeGetVulkanInfo() }
+    val archInfo = remember { EmulatorBridge.nativeGetArchInfo() }
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -99,6 +100,28 @@ fun SettingsScreen(
 
             Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
 
+            // Hardware compat tier banner (detected runtime ISA / cores / layer)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PureWhite)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("COMPAT LAYER // ACTIVE", style = MonoTabularStyle, color = VoidBlack.copy(alpha = 0.6f), fontSize = 7.5.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = archInfo.lineSequence().firstOrNull().orEmpty(),
+                        style = MonoTabularStyle,
+                        color = VoidBlack,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Black
+                    )
+                }
+                Text("NEON+IR", style = MonoTabularStyle, color = VoidBlack, fontSize = 8.5.sp, fontWeight = FontWeight.Black)
+            }
+
             // One-tap performance presets
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
                 MonoSegment("BATTERY 30Hz", settings.targetFps == 30 && settings.renderWidth == 320, Modifier.weight(1f)) {
@@ -115,12 +138,26 @@ fun SettingsScreen(
                 }
             }
 
-            HardwareSection("01", "DISPLAY & VULKAN") {
-                Text("INTERNAL PM4 RESOLUTION", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(Triple("320×180", 320, 180), Triple("480×270", 480, 270), Triple("640×360", 640, 360)).forEach { (lbl, w, h) ->
+            HardwareSection("01", "DISPLAY & ORIENTATION") {
+                Text("INTERNAL RESOLUTION (UP TO 1080p HD)", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(
+                        Triple("320p", 320, 180),
+                        Triple("480p", 480, 270),
+                        Triple("540p", 960, 540),
+                        Triple("720p", 1280, 720),
+                        Triple("1080p", 1920, 1080)
+                    ).forEach { (lbl, w, h) ->
                         MonoSegment(lbl, settings.renderWidth == w, Modifier.weight(1f)) {
                             onUpdateSettings(settings.copy(renderWidth = w, renderHeight = h))
+                        }
+                    }
+                }
+                Text("SMART GAME ORIENTATION", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(0 to "AUTO HORIZ", 1 to "PORTRAIT", 2 to "SYSTEM").forEach { (mode, lbl) ->
+                        MonoSegment(lbl, settings.orientationMode == mode, Modifier.weight(1f)) {
+                            onUpdateSettings(settings.copy(orientationMode = mode))
                         }
                     }
                 }
@@ -162,7 +199,10 @@ fun SettingsScreen(
                         .border(1.dp, Hairline)
                         .padding(horizontal = 8.dp, vertical = 6.dp)
                 ) {
-                    Text(vkInfo, style = MonoTabularStyle, color = ZincDim, fontSize = 9.sp)
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(vkInfo, style = MonoTabularStyle, color = ZincDim, fontSize = 9.sp)
+                        Text(archInfo, style = MonoTabularStyle, color = OffWhite, fontSize = 8.5.sp, lineHeight = 12.sp)
+                    }
                 }
             }
 
@@ -371,7 +411,7 @@ fun SettingsScreen(
                         GuntherMascot(mood = GuntherMood.IDLE, size = 74.dp)
                     }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("GUNTHER v5.0.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                        Text("GUNTHER v5.1.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                         Text(
                             text = "UNIT // 0x4F — weird monochrome PS4 homebrew mascot. Clean-room C++20 Orbis OS emulator core + Vulkan/AAudio Android shell.",
                             color = TextMuted,

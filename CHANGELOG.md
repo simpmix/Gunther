@@ -1,5 +1,31 @@
 # Changelog
 
+## [5.1.0] - 2026-12-24 — Preservation, Smart Orientation, HD & ARM64 Compat Layer
+
+### Added & Optimized
+- **ARM64 / Snapdragon / Dimensity Compatibility Layer (`core/include/gunther/cpu/arm64_compat.h`, `arm64_compat.cpp`):**
+  - Runtime Android `__aarch64__` ISA feature probe via `getauxval(AT_HWCAP)` (detects `NEON`, `CRC32`, `LSE`, `AES`, `FP16`, `DOTPROD`, `SVE`, core count, and tier label `FLAGSHIP` / `HIGH` / `STD`).
+  - Native 128-bit **ARM64 NEON** fast kernels: `simd::fillU32` (4× unrolled `vst1q_u32`, 16 pixels/loop) and `simd::copyRowForceAlpha` (`vqtbl1q_u8` BGRA↔RGBA swizzle + `vorrq_u32` opaque alpha), with clean portable 64-bit fallbacks on x86-64.
+  - Runtime-guarded ARMv8 hardware CRC32C (`__builtin_arm_crc32cd` inside `__attribute__((target("crc")))`, zero `SIGILL` risk on older ARM64 cores).
+- **Peephole Super-Instruction Fusion & Expanded IR Cache (`X86_64Cpu`):**
+  - Fuses `ALU/TEST/INC/DEC + Jcc` pairs into single cached dispatches (`FusedAluRImmJcc`, `FusedAluRRJcc`, `FusedTestRRJcc`, `FusedIncDecRJcc`), cutting **1.26M dispatches** out of `orbis_selftest.elf`'s 5M-instruction workload while keeping exact instruction budgets, `RFLAGS`, and breakpoint semantics.
+  - Added `CDQ`/`CQO`, `XCHG rAX,r`, `XORPS`/`XORPD`/`PXOR`, `MOVAPS`/`MOVUPS`/`MOVDQA`/`MOVDQU`, `CVTSI2SS/SD`, `CVTTSS/SD2SI`, and `UCOMISS/SD` to `DecodedInst`.
+- **Analytic Convex Scanline Rasterizer (`LiverpoolGpu`) & Hybrid Precision Frame Pacing (`Emulator::workerLoop`):**
+  - Analytically clips each triangle scanline `[xL, xR]` via half-space edge equations, eliminating all 3 edge-test branches and dead bounding-box pixel waste (major boost for `720p`/`1080p` HD!).
+  - Replaced coarse `cv_.wait_for(sleepUs)` with hybrid OS sleep + `1.5 ms` `yield()` tail for sub-millisecond frame pacing smoothness.
+- **Smart Vertical-to-Horizontal Orientation (`EmulatorScreen.kt`, `SettingsScreen.kt`):**
+  - `AUTO_LANDSCAPE` (default): UI menus stay natural portrait; launching any title automatically switches to `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` (and restores orientation on return to Deck). Also supports `LOCK_PORTRAIT`, `SYSTEM_FREE`, and an in-game `ROT: L/P` toggle in the Quick Control Drawer.
+- **High-Resolution HD Options & Preservation Checksums:**
+  - Added `540p (960×540)`, `720p (1280×720)`, and `1080p (1920×1080)` in `04 SYS` and per-title overrides, plus `PM4 720p HD` in the on-device micro-benchmark.
+  - Added `nativeComputeChecksums()` printing preservation-grade **Size, CRC32C, FNV-1a 64, and RFC 3174 SHA-1** for every inspected ELF/SELF/SFO/PKG in `02 LAB → BIN`.
+  - Added dashed **60Hz/30Hz target reference line** inside `SparklineChart.kt`, live **FUSED ops** counter in the HUD, and **Host Compat Layer** card in `02 LAB → DOC` and `04 SYS`.
+
+### 3-Way Back-to-Back Host Benchmarks (`v4.0.0` → `v5.0.0` → `v5.1.0`, identical run)
+- `orbis_starfield.elf`: `4,674 FPS` → `4,975 FPS` → **`5,619.1 FPS` (`+20.2%` vs v4, `+12.9%` vs v5)**
+- `orbis_cube.elf`: `2,571 FPS` → `4,078 FPS` → **`4,034.2 FPS` (`1.57×` / `+56.9%` vs v4)**
+- `orbis_plasma.elf`: `14.55 MIPS` → `27.01 MIPS` → **`28.78 MIPS` / `69.1 FPS` (`1.98×` vs v4, `2.77×` vs OFF)**
+- `orbis_selftest.elf`: `21.98 MIPS` → `40.12 MIPS` → **`43.88 MIPS` / `79.0 FPS` (`2.00×` vs v4, `3.37×` vs OFF)**
+
 ## [5.0.0] - 2026-12-24
 
 ### Performance — Up to 3.34× Faster Core & Zero-Wait Presenter

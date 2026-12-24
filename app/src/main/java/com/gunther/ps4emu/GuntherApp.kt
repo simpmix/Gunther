@@ -5,6 +5,8 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -170,7 +172,9 @@ fun GuntherApp() {
     fun inspectSamplePkg() {
         val bytes = readAsset("homebrew/sample_homebrew.pkg")
         inspectionReport = if (bytes != null) {
-            EmulatorBridge.nativeInspectBinaryBytes(bytes, "sample_homebrew.pkg")
+            val base = EmulatorBridge.nativeInspectBinaryBytes(bytes, "sample_homebrew.pkg")
+            val hashes = EmulatorBridge.nativeComputeChecksums(bytes)
+            "$base\n--- Preservation Checksums ---\n$hashes"
         } else {
             "Bundled sample_homebrew.pkg not found."
         }
@@ -183,7 +187,9 @@ fun GuntherApp() {
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             if (bytes != null) {
                 if (name.endsWith(".pkg", ignoreCase = true) || name.endsWith(".sfo", ignoreCase = true)) {
-                    inspectionReport = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
+                    val base = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
+                    val hashes = EmulatorBridge.nativeComputeChecksums(bytes)
+                    inspectionReport = "$base\n--- Preservation Checksums ---\n$hashes"
                     tab = AppTab.INSPECTOR
                 } else {
                     val imported = LibraryStore.importUserTitle(context, name, bytes)
@@ -199,7 +205,9 @@ fun GuntherApp() {
             val name = queryDisplayName(context, uri)
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             if (bytes != null) {
-                inspectionReport = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
+                val base = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
+                val hashes = EmulatorBridge.nativeComputeChecksums(bytes)
+                inspectionReport = "$base\n--- Preservation Checksums ---\n$hashes"
             }
         }
     }
@@ -241,39 +249,45 @@ fun GuntherApp() {
                 .background(VoidBlack)
                 .padding(padding)
         ) {
-            when (tab) {
-                AppTab.LIBRARY -> LibraryScreen(
-                    titles = allTitles,
-                    titleMeta = titleMeta,
-                    connectedGamepads = connectedGamepads.size,
-                    resumeVersion = resumeVersion,
-                    onLaunchTitle = { item, resume ->
-                        val bytes = when {
-                            item.storedPath != null -> try { File(item.storedPath).readBytes() } catch (_: Exception) { null }
-                            item.assetFile != null -> readAsset(item.assetFile)
-                            else -> null
-                        }
-                        if (bytes != null) launchBytes(bytes, item.title, item.id, resumeAutoSave = resume)
-                    },
-                    onDeleteUserTitle = { item ->
-                        userTitles = LibraryStore.deleteUserTitle(context, item)
-                        resumeVersion++
-                    },
-                    onImportBinary = { openForRun.launch(arrayOf("*/*")) },
-                    onInspectSamplePkg = { inspectSamplePkg() }
-                )
-                AppTab.INSPECTOR -> InspectorScreen(
-                    inspectionReport = inspectionReport,
-                    onPickFileToInspect = { openForInspect.launch(arrayOf("*/*")) },
-                    onInspectSamplePkg = { inspectSamplePkg() }
-                )
-                AppTab.LOGS -> LogsScreen()
-                AppTab.SETTINGS -> SettingsScreen(
-                    settings = settings,
-                    connectedGamepadNames = connectedGamepads,
-                    onUpdateSettings = { applySettings(it) }
-                )
-                AppTab.PLAYING -> Unit
+            Crossfade(
+                targetState = tab,
+                animationSpec = tween(durationMillis = 150),
+                label = "tab_crossfade"
+            ) { currentTab ->
+                when (currentTab) {
+                    AppTab.LIBRARY -> LibraryScreen(
+                        titles = allTitles,
+                        titleMeta = titleMeta,
+                        connectedGamepads = connectedGamepads.size,
+                        resumeVersion = resumeVersion,
+                        onLaunchTitle = { item, resume ->
+                            val bytes = when {
+                                item.storedPath != null -> try { File(item.storedPath).readBytes() } catch (_: Exception) { null }
+                                item.assetFile != null -> readAsset(item.assetFile)
+                                else -> null
+                            }
+                            if (bytes != null) launchBytes(bytes, item.title, item.id, resumeAutoSave = resume)
+                        },
+                        onDeleteUserTitle = { item ->
+                            userTitles = LibraryStore.deleteUserTitle(context, item)
+                            resumeVersion++
+                        },
+                        onImportBinary = { openForRun.launch(arrayOf("*/*")) },
+                        onInspectSamplePkg = { inspectSamplePkg() }
+                    )
+                    AppTab.INSPECTOR -> InspectorScreen(
+                        inspectionReport = inspectionReport,
+                        onPickFileToInspect = { openForInspect.launch(arrayOf("*/*")) },
+                        onInspectSamplePkg = { inspectSamplePkg() }
+                    )
+                    AppTab.LOGS -> LogsScreen()
+                    AppTab.SETTINGS -> SettingsScreen(
+                        settings = settings,
+                        connectedGamepadNames = connectedGamepads,
+                        onUpdateSettings = { applySettings(it) }
+                    )
+                    AppTab.PLAYING -> Unit
+                }
             }
         }
     }

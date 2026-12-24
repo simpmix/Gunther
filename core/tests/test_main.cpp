@@ -1,5 +1,6 @@
 #include "gunther/emulator.h"
 #include "gunther/common/crc32c.h"
+#include "gunther/cpu/arm64_compat.h"
 #include "gunther/gpu/gcn_decoder.h"
 #include "gunther/loader/nid.h"
 #include "gunther/loader/pkg_parser.h"
@@ -1019,6 +1020,40 @@ static void testReviewRegressionsAndEdgeCases(const std::string& assetsDir) {
         u64 secondVal = cpu.state().gpr[RAX];
         CHECK(firstVal == 11 && secondVal == 77,
               "Pre-decoded instruction cache invalidates cleanly on self-modifying code write");
+
+        // Peephole-fused ALU+Jcc super-instruction exactness + fused counter check
+        MemoryManager fmem;
+        X86_64Cpu fcpu(fmem);
+        fcpu.setDecodeCacheEnabled(true);
+        fmem.mapRegion(0x400000, 0x4000, MemProt::RWX, "fusion");
+        // mov ecx, 1000; xor eax, eax; loop: add eax, ecx; sub ecx, 1; jne loop; hlt
+        const u8 fcode[] = {
+            0xB9, 0xE8, 0x03, 0x00, 0x00, // mov ecx, 1000
+            0x31, 0xC0,                   // xor eax, eax
+            0x01, 0xC8,                   // add eax, ecx
+            0x83, 0xE9, 0x01,             // sub ecx, 1  (fuses with jne!)
+            0x75, 0xF9,                   // jne -7
+            0xF4                          // hlt
+        };
+        fmem.writeBytes(0x400000, fcode, sizeof(fcode));
+        fcpu.state().rip = 0x400000;
+        StepOutcome fout = StepOutcome::Ok;
+        fcpu.run(5000, &fout);
+        CHECK(fout == StepOutcome::Halted && fcpu.state().gpr[RAX] == 500500 &&
+              fcpu.state().gpr[RCX] == 0 && fcpu.fusedInstructionHits() > 900,
+              "Peephole-fused sub+jne computes exact sum (500500) with >900 fused hits");
+
+        // ARM64/SIMD compat layer fillU32, BGRA->RGBA force-alpha copy, and hardware/fallback crc32cFast parity
+        u32 srcRow[7] = { 0x00112233u, 0x00AABBCCu, 0x10445566u, 0x20778899u, 0x00010203u, 0x00F0E0D0u, 0x00000000u };
+        u32 dstRow[7]{};
+        simd::copyRowForceAlpha(dstRow, srcRow, 7, true);
+        u32 fillBuf[19]{};
+        simd::fillU32(fillBuf, 19, 0xFFCAFE01u);
+        u32 c1 = crc32cUpdate(0, reinterpret_cast<const u8*>(srcRow), sizeof(srcRow));
+        u32 c2 = simd::crc32cFast(0, reinterpret_cast<const u8*>(srcRow), sizeof(srcRow));
+        CHECK(dstRow[0] == 0xFF332211u && dstRow[1] == 0xFFCCBBAAu && fillBuf[0] == 0xFFCAFE01u &&
+              fillBuf[18] == 0xFFCAFE01u && c1 == c2,
+              "SIMD fillU32, BGRA->RGBA force-alpha copy, and crc32cFast match exact reference");
 
         auto elf = readFile(assetsDir + "/orbis_cube.elf");
         if (!elf.empty()) {

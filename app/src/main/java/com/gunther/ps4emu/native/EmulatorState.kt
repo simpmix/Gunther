@@ -22,6 +22,7 @@ data class Telemetry(
     val watchdogEnabled: Boolean = true,
     val decodeCacheOn: Boolean = true,
     val cacheHitPct: Float = 0f,
+    val fusedOps: Long = 0L,
     val p95Ms: Float = 0f,
     val maxMs: Float = 0f,
     val onePctLowFps: Float = 0f,
@@ -83,6 +84,7 @@ data class Telemetry(
                     watchdogEnabled = o.optBoolean("watchdogEnabled", true),
                     decodeCacheOn = o.optBoolean("decodeCacheOn", true),
                     cacheHitPct = o.optDouble("cacheHitPct", 0.0).toFloat(),
+                    fusedOps = o.optLong("fusedOps", 0L),
                     p95Ms = o.optDouble("p95Ms", 0.0).toFloat(),
                     maxMs = o.optDouble("maxMs", 0.0).toFloat(),
                     onePctLowFps = o.optDouble("onePctLowFps", 0.0).toFloat(),
@@ -325,6 +327,7 @@ data class EmulatorSettings(
     val decodeCacheEnabled: Boolean = true,
     val compactHud: Boolean = false,
     val crtScanlines: Boolean = false,
+    val orientationMode: Int = 0, // 0=AUTO_LANDSCAPE, 1=LOCK_PORTRAIT, 2=SYSTEM_FREE
     val userName: String = "GuntherPlayer"
 )
 
@@ -420,6 +423,7 @@ object SettingsStore {
             decodeCacheEnabled = p.getBoolean("decodeCacheEnabled", true),
             compactHud = p.getBoolean("compactHud", false),
             crtScanlines = p.getBoolean("crtScanlines", false),
+            orientationMode = p.getInt("orientationMode", 0),
             userName = p.getString("userName", "GuntherPlayer") ?: "GuntherPlayer"
         )
     }
@@ -443,6 +447,7 @@ object SettingsStore {
             .putBoolean("decodeCacheEnabled", s.decodeCacheEnabled)
             .putBoolean("compactHud", s.compactHud)
             .putBoolean("crtScanlines", s.crtScanlines)
+            .putInt("orientationMode", s.orientationMode)
             .putString("userName", s.userName)
             .apply()
     }

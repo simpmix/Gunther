@@ -2,6 +2,7 @@ package com.gunther.ps4emu.ui.screens
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -86,6 +87,7 @@ fun EmulatorScreen(
     var slots by remember(activeTitle) { mutableStateOf<List<SaveSlotInfo>>(emptyList()) }
     var showBootFlash by remember(activeTitle) { mutableStateOf(true) }
     var fastForwarding by remember { mutableStateOf(false) }
+    var manualLandscape by remember { mutableStateOf<Boolean?>(null) }
     var hleTrace by remember { mutableStateOf("") }
     var logsText by remember { mutableStateOf("") }
     var paused by remember { mutableStateOf(false) }
@@ -148,14 +150,35 @@ fun EmulatorScreen(
         if (showDrawer) showDrawer = false else exitBack()
     }
 
+    // Smart vertical-to-horizontal orientation: menus stay portrait/natural,
+    // launching a game automatically switches to sensor landscape (unless overridden).
+    val targetOrientation = remember(settings.orientationMode, manualLandscape) {
+        when {
+            manualLandscape == true -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            manualLandscape == false -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            settings.orientationMode == 0 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            settings.orientationMode == 1 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    DisposableEffect(targetOrientation) {
+        val activity = context as? Activity
+        activity?.requestedOrientation = targetOrientation
+        onDispose { }
+    }
+
     DisposableEffect(Unit) {
-        val window = (context as? Activity)?.window
+        val activity = context as? Activity
+        val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
             EmulatorBridge.nativeSetSpeed(settings.speedMultiplier)
             controller?.show(WindowInsetsCompat.Type.systemBars())
+            // Restore natural portrait/user orientation on returning to Deck
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
@@ -300,7 +323,7 @@ fun EmulatorScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
+                    .height(if (targetOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) 38.dp else 44.dp)
                     .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -548,6 +571,14 @@ fun EmulatorScreen(
                         ) {
                             onUpdateSettings(settings.copy(showTouchControls = !settings.showTouchControls))
                         }
+                        DrawerBtn(
+                            label = if (targetOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) "ROT: L" else "ROT: P",
+                            modifier = Modifier.weight(0.85f)
+                        ) {
+                            val isLand = (targetOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+                            manualLandscape = !isLand
+                            statusPill = if (!isLand) "LANDSCAPE LOCK" else "PORTRAIT LOCK"
+                        }
                     }
 
                     // Row 4: Reset + Quit
@@ -736,7 +767,17 @@ fun EmulatorScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("TELEMETRY // LIVE", style = MonoTabularStyle, color = PureWhite, fontSize = 9.5.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Black)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        GuntherMascot(
+                            mood = when {
+                                telemetry.fault.isNotEmpty() -> GuntherMood.FAULT
+                                paused -> GuntherMood.PAUSED
+                                else -> GuntherMood.RUNNING
+                            },
+                            size = 22.dp
+                        )
+                        Text("TELEMETRY // LIVE", style = MonoTabularStyle, color = PureWhite, fontSize = 9.5.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Black)
+                    }
                     Text("STAB ${telemetry.stability}% [$gradeLetter]", style = MonoTabularStyle, color = OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }
 
@@ -755,7 +796,8 @@ fun EmulatorScreen(
                 SparklineChart(
                     label = "FRAME MS",
                     values = profiler.frameMs,
-                    readout = "avg ${"%.1f".format(profiler.avgMs)} | jit ${"%.1f".format(profiler.jitterMs)}"
+                    readout = "avg ${"%.1f".format(profiler.avgMs)} | jit ${"%.1f".format(profiler.jitterMs)}",
+                    targetValue = 1000f / settings.targetFps.coerceAtLeast(15)
                 )
                 SparklineChart(
                     label = "CPU MIPS",
@@ -774,7 +816,7 @@ fun EmulatorScreen(
                 }
 
                 Text(
-                    text = "CACHE ${if (telemetry.decodeCacheOn) "ON" else "OFF"} (${"%.1f".format(telemetry.cacheHitPct)}% HIT)\n" +
+                    text = "CACHE ${if (telemetry.decodeCacheOn) "ON" else "OFF"} (${"%.1f".format(telemetry.cacheHitPct)}% HIT | FUSED ${telemetry.fusedOps})\n" +
                         "GPU   ${telemetry.vkDevice} (${telemetry.vkApi}${if (telemetry.vkFallback) " SW" else ""})\n" +
                         "PM4   ${telemetry.pm4Packets} | DRW ${telemetry.drawCalls} | PRM ${telemetry.primitives}\n" +
                         "HLE   ${telemetry.hleCalls} | STUB ${telemetry.stubHits} | RWND ${telemetry.rewindCount}",

@@ -6,7 +6,7 @@
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
 ![Version](https://img.shields.io/badge/release-v5.0.0-000000)
-![APK Size](https://img.shields.io/badge/APK%20size-3.48%20MiB-18181B)
+![APK Size](https://img.shields.io/badge/APK%20size-3.52%20MiB-18181B)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
@@ -51,7 +51,10 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ## Key Features & Innovations (v5.0.0)
 
-- **Leaner & Faster Native Core (`3.48 MiB` APK / `3,651,759 bytes`):** Compiled with `-O3 -DNDEBUG -fomit-frame-pointer -fno-rtti -fno-exceptions`, shrinking `libgunther.so` raw size **-13.5%** on `arm64-v8a` (`286,009 B` / `279 KiB` compressed, `684,120 B` raw) and **-9.1%** on `x86_64` (`301,671 B` / `295 KiB` compressed, `776,872 B` raw) while adding an 8K pre-decoded super-cache.
+- **Leaner & Faster Native Core (`3.52 MiB` APK / `3,688,319 bytes`):** Compiled with `-O3 -DNDEBUG -fomit-frame-pointer -fno-rtti -fno-exceptions` (`libgunther.so`: `298,537 B` / `292 KiB` compressed on `arm64-v8a` with native NEON + runtime-guarded ARMv8 CRC32C, `314,318 B` / `307 KiB` on `x86_64`).
+- **ARM64 / Snapdragon / Dimensity Compatibility Layer (`core/include/gunther/cpu/arm64_compat.h`):** Runtime `getauxval(AT_HWCAP)` ISA probe (`NEON`, `CRC32`, `LSE`, `AES`, `FP16`, `DOTPROD`, `SVE`, core count & tier label), 4× unrolled 128-bit NEON framebuffer clears (`vst1q_u32`), NEON `vqtbl1q_u8` `BGRA→RGBA` row swizzles, and runtime-guarded ARMv8 hardware CRC32C (`__builtin_arm_crc32cd`). *(Honest note: this is a native-accelerated IR/super-instruction compatibility layer, not yet a raw AArch64 dynamic binary recompiler/JIT.)*
+- **Peephole Super-Instruction Fusion & Analytic HD Rasterizer:** Fuses `ALU/TEST/INC/DEC + Jcc` pairs in `X86_64Cpu` (eliminating **1.26M** dispatches on `orbis_selftest.elf`), expands `DecodedInst` with `CDQ`/`CQO`/`XCHG`/`XORPS`/`MOVAPS`/`CVTSI2SS`/`CVTTSS2SI`/`UCOMISS`, analytically clips convex triangle scanlines `[xL, xR]` for **`540p`/`720p`/`1080p` HD**, and uses hybrid OS-sleep + `1.5 ms` `yield()` tail frame pacing.
+- **Smart Vertical-to-Horizontal Orientation & Preservation Tools:** `AUTO_LANDSCAPE` keeps menus portrait/natural and automatically switches to `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` on game launch (with mid-game `ROT: L/P` drawer toggle and `LOCK_PORTRAIT` / `SYSTEM_FREE` modes); `02 LAB → BIN` computes preservation checksums (`Size`, `CRC32C`, `FNV-1a 64`, `SHA-1`); `SparklineChart` draws a dashed `60Hz`/`30Hz` target line.
 - **Up to 3.34× Faster x86-64 Interpreter (`X86_64Cpu::DecodedInst`):** 8,192-entry direct-mapped pre-decoded instruction cache (`100.0%` hit rate on bundled demos) with exact per-page self-modifying code (`isCode` / `codeGen_`) invalidation, 64-instruction burst loop, `kEvenParity[256]` lookup table, and slice-cached `tlbLookupFast` (eliminates per-instruction `ldar` acquire barriers on ARM64).
 - **Accelerated Liverpool PM4 GPU & Zero-Wait Presenter:** Flat-shaded triangle fast path, incremental `z`/`r`/`g`/`b` stepping, hoisted frustum `z` checks, convex scanline early-exit, 64-bit pair clears, zero-lock TLB `VideoOut` row reads, and condition-variable Vulkan presentation (`frameCv_.notify_one()`, replacing `4ms` polling).
 - **Multi-Slot Saves, Per-Title Config & Live Hex Lab:** `S0`–`S3` save slots + `AUTO` inside the Quick Control Drawer, per-cartridge overrides (`TitleConfigStore`: res/FPS/speed/filter/audio), live 128-byte guest Hex & ASCII viewer (`02 LAB → MEM → HEX`), and an on-device Cache OFF vs ON micro-benchmark (`02 LAB → DOC` & `04 SYS`).
@@ -64,16 +67,16 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 - **Time-Travel Rewind Ring Buffer:** Automatic copy-on-write deduplicated 4 KiB page snapshots (zero pages stored as `nullptr`) enabling instant rollback mid-gameplay or fault recovery.
 - **CRC32C `.gstate` v2 Save States & Auto-Save Resume:** Atomic write-then-rename, zero-page compression, full CPU/memory/heap/GPU/HLE persistence (v1 compatible), tamper rejection, and automatic `.auto.gstate` + PNG thumbnail on exit / system Back gesture.
 - **Orbis Flight Recorder, Live Sparkline Profiler & Watchdog:** Rolling 60-sample frame latency/MIPS sparklines inside the HUD, `avg`/`p95`/`max`/`jitter` metrics, unresolved NID stub tracker, PM4 opcode histogram, `A+`–`F` stability grade, copyable report, speed cycle (`0.5x`/`1x`/`2x`/`MAX`), and tight-spin runaway loop watchdog.
-- **98/98 Passing Host C++20 Tests & Back-to-Back Benchmarks (`v5.0.0` vs `v4.0.0`, identical machine/clock, Clang 23.1.8 `-O3`):**
+- **100/100 Passing Host C++20 Tests & 3-Way Same-Run Benchmarks (`v4.0.0` → `v5.0.0` → `v5.1.0`, Clang 23.1.8 `-O3`):**
 
-| Homebrew ELF | Workload | `v4.0.0` | `v5.0.0` (Cache OFF) | `v5.0.0` (Cache ON, 100.0% hit) | Speedup vs `v4.0.0` |
+| Homebrew ELF | Workload | `v4.0.0` | `v5.0.0` (Cache ON) | `v5.1.0` (Fused + Analytic Scanline) | Total vs `v4.0.0` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `orbis_selftest.elf` | Pixel-by-pixel x86-64 framebuffer (5M instrs) | `418.06 ms` (`11.96 MIPS`) | `573.43 ms` (`8.72 MIPS`) | **`125.25 ms` (`39.92 MIPS` / `71.9 FPS`)** | **`3.34×` faster** |
-| `orbis_plasma.elf` | Pixel-by-pixel plasma + audio synth (5M instrs) | `517.19 ms` (`9.67 MIPS`) | `552.18 ms` (`9.06 MIPS`) | **`181.69 ms` (`27.52 MIPS` / `66.0 FPS`)** | **`2.85×` faster** |
-| `orbis_starfield.elf` | PM4 `IB` + `DRAW_INDEX_2` + `EOP` (2M instrs) | `2,050.99 ms` (`2,560 FPS`) | `1,759.90 ms` (`2,983 FPS`) | **`1,504.72 ms` (`3,489 FPS`)** | **`1.36×` (+36.3% FPS)** |
-| `orbis_cube.elf` | PM4 `DRAW_INDEX_AUTO` + SSE2 3D cube (2M instrs) | `1,020.92 ms` (`1,739 FPS`) | `1,062.10 ms` (`1,671 FPS`) | **`866.62 ms` (`2,048 FPS`)** | **`1.18×` (+17.8% FPS)** |
+| `orbis_starfield.elf` | PM4 `IB` + `DRAW_INDEX_2` + `EOP` (2M instrs) | `1,123.14 ms` (`4,674 FPS`) | `1,055.20 ms` (`4,975 FPS`) | **`934.32 ms` (`5,619.1 FPS`)** | **`+20.2%` FPS** *(`+12.9%` vs v5)* |
+| `orbis_cube.elf` | PM4 `DRAW_INDEX_AUTO` + SSE2 3D cube (2M instrs) | `690.41 ms` (`2,571 FPS`) | `435.28 ms` (`4,078 FPS`) | **`439.99 ms` (`4,034.2 FPS`)** | **`1.57×` (+56.9% FPS)** |
+| `orbis_plasma.elf` | Pixel-by-pixel plasma + audio synth (5M instrs) | `343.60 ms` (`14.55 MIPS` / `34.9 FPS`) | `185.10 ms` (`27.01 MIPS` / `64.8 FPS`) | **`173.75 ms` (`28.78 MIPS` / `69.1 FPS`)** | **`1.98×` faster** *(`2.77×` vs OFF)* |
+| `orbis_selftest.elf` | Pixel-by-pixel x86-64 framebuffer (5M instrs) | `227.48 ms` (`21.98 MIPS` / `39.6 FPS`) | `124.63 ms` (`40.12 MIPS` / `72.2 FPS`) | **`113.95 ms` (`43.88 MIPS` / `79.0 FPS`)** | **`2.00×` faster** *(`3.37×` vs OFF)* |
 
-*(Measured back-to-back on the same throttled laptop CPU clock in the same run; peak AC/desktop clocks scale proportionally higher. `v5.0.0` also achieves **4.58×** on `orbis_selftest` and **3.04×** on `orbis_plasma` vs its own Cache OFF baseline.)*
+*(All 3 versions were run back-to-back in the same command under identical clock/thermal conditions; `v5.1.0` fuses **1.26M** dispatches out of `orbis_selftest.elf`'s 5M-instruction workload.)*
 
 - **x86-64 CPU Interpreter (`core/src/cpu/x86_64_cpu.cpp`)**
   - Direct-mapped 64-entry Software TLB (`MemoryManager::tlbLookup`), zero-copy instruction fetch pointer, and O(1) `kLegacyPrefix[256]` lookup table
@@ -120,7 +123,7 @@ For deep technical documentation, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ## Installing on Android
 
-1. Build from source below (output: `app/build/outputs/apk/release/app-release.apk`, **3.48 MiB**), or grab the latest published build from [Releases](https://github.com/simpmix/Gunther/releases).
+1. Build from source below (output: `app/build/outputs/apk/release/app-release.apk`, **3.52 MiB**), or grab the latest published build from [Releases](https://github.com/simpmix/Gunther/releases).
 2. Sideload via ADB or file manager on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`):
    ```bash
    adb install -r app/build/outputs/apk/release/app-release.apk

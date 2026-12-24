@@ -77,6 +77,7 @@ fun InspectorScreen(
     var diagReport by remember { mutableStateOf(EmulatorBridge.nativeGetDiagnosticsText()) }
     var benchResult by remember { mutableStateOf("") }
     var benchRunning by remember { mutableStateOf(false) }
+    val archInfo = remember { EmulatorBridge.nativeGetArchInfo() }
     var statusNotice by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -592,6 +593,15 @@ fun InspectorScreen(
                                 }
                             )
                         }
+
+                        NumberedCodeBox(
+                            title = "HOST COMPAT LAYER (ARM64 / SIMD)",
+                            content = archInfo,
+                            onCopy = {
+                                clipboard.setText(AnnotatedString(archInfo))
+                                statusNotice = "COPIED"
+                            }
+                        )
 
                         NumberedCodeBox(
                             title = "ORBIS FLIGHT RECORDER REPORT",

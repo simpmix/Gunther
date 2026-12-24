@@ -16,6 +16,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.HomebrewTitle
 import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.TitleConfigStore
@@ -70,11 +73,20 @@ fun LibraryScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     var selectedFilter by remember { mutableStateOf("ALL") }
+    var searchQuery by remember { mutableStateOf("") }
     var sortMode by remember { mutableStateOf(DeckSort.ORDER) }
     var quipIndex by remember { mutableIntStateOf(0) }
     var configTarget by remember { mutableStateOf<HomebrewTitle?>(null) }
     var configVersion by remember { mutableIntStateOf(0) }
     val filters = listOf("ALL", "PM4", "VIDEO", "DIAG", "USER")
+    val archBadge = remember {
+        try {
+            val line = EmulatorBridge.nativeGetArchInfo().lineSequence().firstOrNull().orEmpty()
+            line.substringBefore('|').trim().ifEmpty { "AUTO" }
+        } catch (_: Exception) {
+            "AUTO"
+        }
+    }
 
     // Subtle pulsing status LED alpha
     val ledAnim = rememberInfiniteTransition(label = "deck_led")
@@ -85,9 +97,15 @@ fun LibraryScreen(
         label = "led_a"
     )
 
-    val visibleTitles = remember(titles, selectedFilter, sortMode, titleMeta) {
-        val filtered = if (selectedFilter == "ALL") titles
+    val visibleTitles = remember(titles, selectedFilter, searchQuery, sortMode, titleMeta) {
+        val cat = if (selectedFilter == "ALL") titles
         else titles.filter { it.category == selectedFilter }
+        val q = searchQuery.trim()
+        val filtered = if (q.isEmpty()) cat else cat.filter {
+            it.title.contains(q, ignoreCase = true) ||
+                it.id.contains(q, ignoreCase = true) ||
+                it.tag.contains(q, ignoreCase = true)
+        }
         when (sortMode) {
             DeckSort.ORDER -> filtered
             DeckSort.RECENT -> filtered.sortedByDescending { titleMeta[it.title]?.lastPlayedMs ?: 0L }
@@ -265,14 +283,17 @@ fun LibraryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "%02d READY  //  12 HLE  //  8K DECODE CACHE".format(titles.size),
+                            text = "%02d READY  //  %s  //  12 HLE".format(titles.size, archBadge),
                             style = MonoTabularStyle,
                             color = TextMuted,
-                            fontSize = 8.5.sp,
-                            letterSpacing = 0.7.sp
+                            fontSize = 8.sp,
+                            letterSpacing = 0.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v5.0",
+                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v5.1",
                             style = MonoTabularStyle,
                             color = PureWhite,
                             fontSize = 8.5.sp,
@@ -397,9 +418,42 @@ fun LibraryScreen(
                 }
             }
 
-            // Category filter + Sort cycle row
+            // Compact search bar + Category filter + Sort cycle row
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = {
+                            Text(
+                                "SEARCH TITLE, ID, OR TAG...",
+                                style = MonoTabularStyle,
+                                fontSize = 9.5.sp,
+                                color = ZincDim
+                            )
+                        },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                Icon(
+                                    GuntherIcons.Close,
+                                    contentDescription = "Clear search",
+                                    tint = PureWhite,
+                                    modifier = Modifier.size(16.dp).clickable { searchQuery = "" }
+                                )
+                            }
+                        } else null,
+                        singleLine = true,
+                        textStyle = MonoTabularStyle.copy(color = PureWhite, fontSize = 11.sp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = PureWhite,
+                            unfocusedBorderColor = Hairline,
+                            focusedContainerColor = CarbonBg,
+                            unfocusedContainerColor = CarbonBg,
+                            cursorColor = PureWhite
+                        ),
+                        shape = RoundedCornerShape(RadiusControl),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -605,7 +659,13 @@ private fun TitleOverrideDialog(
 
             Text("RESOLUTION", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                listOf(Triple("AUTO", 0, 0), Triple("320p", 320, 180), Triple("480p", 480, 270), Triple("640p", 640, 360)).forEach { (lbl, w, h) ->
+                listOf(
+                    Triple("AUTO", 0, 0),
+                    Triple("320p", 320, 180),
+                    Triple("540p", 960, 540),
+                    Triple("720p", 1280, 720),
+                    Triple("1080p", 1920, 1080)
+                ).forEach { (lbl, w, h) ->
                     OvPill(lbl, ov.renderWidth == w, Modifier.weight(1f)) {
                         ov = ov.copy(renderWidth = w, renderHeight = h)
                     }
@@ -827,7 +887,7 @@ private fun CartridgeSleeve(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = item.tag,
+                text = formatLastPlayed(meta?.lastPlayedMs ?: 0L) ?: item.tag,
                 style = MonoTabularStyle,
                 color = TextMuted,
                 fontSize = 8.5.sp,
@@ -876,5 +936,16 @@ private fun CartridgeSleeve(
                 }
             }
         }
+    }
+}
+
+private fun formatLastPlayed(ms: Long): String? {
+    if (ms <= 0L) return null
+    val diffSec = ((System.currentTimeMillis() - ms) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "PLAYED JUST NOW"
+        diffSec < 3600L -> "PLAYED ${diffSec / 60L}M AGO"
+        diffSec < 86400L -> "PLAYED ${diffSec / 3600L}H AGO"
+        else -> "PLAYED ${diffSec / 86400L}D AGO"
     }
 }

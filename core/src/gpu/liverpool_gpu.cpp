@@ -1,6 +1,7 @@
 #include "gunther/gpu/liverpool_gpu.h"
 #include "gunther/common/endian.h"
 #include "gunther/common/logger.h"
+#include "gunther/cpu/arm64_compat.h"
 #include "gunther/memory/memory_manager.h"
 
 #include <algorithm>
@@ -22,17 +23,12 @@ inline f32 edgeFunc(f32 ax, f32 ay, f32 bx, f32 by, f32 px, f32 py) {
     return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
 }
 
-// Fast 64-bit pair fill for framebuffer RGBA and depth clears (1.0f == 0x3F800000u).
 inline void fastFillU32(u32* dst, std::size_t count, u32 val) {
-    const u64 pair = static_cast<u64>(val) | (static_cast<u64>(val) << 32);
-    u64* d64 = reinterpret_cast<u64*>(dst);
-    std::size_t n64 = count >> 1;
-    for (std::size_t i = 0; i < n64; ++i) d64[i] = pair;
-    if (count & 1) dst[count - 1] = val;
+    simd::fillU32(dst, count, val);
 }
 
 inline void fastClearDepth1(f32* dst, std::size_t count) {
-    fastFillU32(reinterpret_cast<u32*>(dst), count, 0x3F800000u);
+    simd::clearDepthOne(dst, count);
 }
 
 } // namespace
@@ -494,27 +490,42 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     f32* __restrict db = depthBuffer_.data();
     const std::size_t fbW = static_cast<std::size_t>(fbWidth_);
 
+    // Helper: tighten [rowMinX, rowMaxX] analytically for a single convex half-space edge (w >= 0).
+    // Returns false if the entire scanline misses the half-space.
+    auto clipEdgeSpan = [&](f32 wStart, f32 dwdx, i32& xL, i32& xR) -> bool {
+        if (dwdx > 1e-8f) {
+            if (wStart < 0.0f) {
+                f32 shift = std::ceil((-wStart) / dwdx);
+                if (shift > static_cast<f32>(xR - minX + 1)) return false;
+                xL = std::max(xL, minX + static_cast<i32>(shift));
+            }
+        } else if (dwdx < -1e-8f) {
+            if (wStart < 0.0f) return false;
+            f32 shift = std::floor((-wStart) / dwdx);
+            xR = std::min(xR, minX + static_cast<i32>(shift));
+        } else if (wStart < 0.0f) {
+            return false;
+        }
+        return xL <= xR;
+    };
+
     if (flatColor) {
         if (depthTest && zAlwaysInRange) {
             for (i32 y = minY; y <= maxY; ++y) {
-                std::size_t row = static_cast<std::size_t>(y) * fbW;
-                f32 w0 = w0Row, w1 = w1Row, w2 = w2Row, z = zRow;
-                bool entered = false;
-                for (i32 x = minX; x <= maxX; ++x) {
-                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                        entered = true;
+                i32 xL = minX, xR = maxX;
+                if (clipEdgeSpan(w0Row, dw0dx, xL, xR) &&
+                    clipEdgeSpan(w1Row, dw1dx, xL, xR) &&
+                    clipEdgeSpan(w2Row, dw2dx, xL, xR)) {
+                    const std::size_t row = static_cast<std::size_t>(y) * fbW;
+                    f32 z = zRow + static_cast<f32>(xL - minX) * dzdx;
+                    for (i32 x = xL; x <= xR; ++x) {
                         std::size_t idx = row + static_cast<std::size_t>(x);
                         if (z < db[idx]) {
                             db[idx] = z;
                             fb[idx] = flatRGBA;
                         }
-                    } else if (entered) {
-                        break;
+                        z += dzdx;
                     }
-                    w0 += dw0dx;
-                    w1 += dw1dx;
-                    w2 += dw2dx;
-                    z += dzdx;
                 }
                 w0Row += dw0dy;
                 w1Row += dw1dy;
@@ -524,24 +535,20 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
             return;
         }
         for (i32 y = minY; y <= maxY; ++y) {
-            std::size_t row = static_cast<std::size_t>(y) * fbW;
-            f32 w0 = w0Row, w1 = w1Row, w2 = w2Row, z = zRow;
-            bool entered = false;
-            for (i32 x = minX; x <= maxX; ++x) {
-                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                    entered = true;
+            i32 xL = minX, xR = maxX;
+            if (clipEdgeSpan(w0Row, dw0dx, xL, xR) &&
+                clipEdgeSpan(w1Row, dw1dx, xL, xR) &&
+                clipEdgeSpan(w2Row, dw2dx, xL, xR)) {
+                const std::size_t row = static_cast<std::size_t>(y) * fbW;
+                f32 z = zRow + static_cast<f32>(xL - minX) * dzdx;
+                for (i32 x = xL; x <= xR; ++x) {
                     std::size_t idx = row + static_cast<std::size_t>(x);
                     if ((!depthTest || z < db[idx]) && z >= 0.0f && z <= 1.0f) {
                         db[idx] = z;
                         fb[idx] = flatRGBA;
                     }
-                } else if (entered) {
-                    break;
+                    z += dzdx;
                 }
-                w0 += dw0dx;
-                w1 += dw1dx;
-                w2 += dw2dx;
-                z += dzdx;
             }
             w0Row += dw0dy;
             w1Row += dw1dy;
@@ -566,13 +573,17 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     f32 bRow = w0Row * b0 + w1Row * b1 + w2Row * b2;
 
     for (i32 y = minY; y <= maxY; ++y) {
-        std::size_t row = static_cast<std::size_t>(y) * fbW;
-        f32 w0 = w0Row, w1 = w1Row, w2 = w2Row, z = zRow;
-        f32 r = rRow, g = gRow, b = bRow;
-        bool entered = false;
-        for (i32 x = minX; x <= maxX; ++x) {
-            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                entered = true;
+        i32 xL = minX, xR = maxX;
+        if (clipEdgeSpan(w0Row, dw0dx, xL, xR) &&
+            clipEdgeSpan(w1Row, dw1dx, xL, xR) &&
+            clipEdgeSpan(w2Row, dw2dx, xL, xR)) {
+            const std::size_t row = static_cast<std::size_t>(y) * fbW;
+            const f32 dx = static_cast<f32>(xL - minX);
+            f32 z = zRow + dx * dzdx;
+            f32 r = rRow + dx * drdx;
+            f32 g = gRow + dx * dgdx;
+            f32 b = bRow + dx * dbdx;
+            for (i32 x = xL; x <= xR; ++x) {
                 std::size_t idx = row + static_cast<std::size_t>(x);
                 if ((!depthTest || z < db[idx]) && z >= 0.0f && z <= 1.0f) {
                     db[idx] = z;
@@ -581,16 +592,11 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
                     u32 bi = b <= 0.0f ? 0u : (b >= 255.0f ? 255u : static_cast<u32>(b));
                     fb[idx] = ri | (gi << 8) | (bi << 16) | 0xFF000000u;
                 }
-            } else if (entered) {
-                break;
+                z += dzdx;
+                r += drdx;
+                g += dgdx;
+                b += dbdx;
             }
-            w0 += dw0dx;
-            w1 += dw1dx;
-            w2 += dw2dx;
-            z += dzdx;
-            r += drdx;
-            g += dgdx;
-            b += dbdx;
         }
         w0Row += dw0dy;
         w1Row += dw1dy;
@@ -662,16 +668,7 @@ void LiverpoolGpu::presentVideoOutBuffer(i32 bufferIndex, bool preferGuestMemory
                     break;
                 }
                 u32* __restrict dst = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
-                if (isBgra) {
-                    for (u32 x = 0; x < srcW; ++x) {
-                        u32 px = srcRow[x];
-                        dst[x] = ((px >> 16) & 0xFFu) | (px & 0x0000FF00u) | ((px & 0xFFu) << 16) | 0xFF000000u;
-                    }
-                } else {
-                    for (u32 x = 0; x < srcW; ++x) {
-                        dst[x] = srcRow[x] | 0xFF000000u;
-                    }
-                }
+                simd::copyRowForceAlpha(dst, srcRow, srcW, isBgra);
             }
         }
     }

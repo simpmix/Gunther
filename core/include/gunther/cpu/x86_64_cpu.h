@@ -65,6 +65,7 @@ public:
     void invalidateDecodeCache();
     u64 decodeCacheHits() const { return cacheHits_; }
     u64 decodeCacheMisses() const { return cacheMisses_; }
+    u64 fusedInstructionHits() const { return fusedHits_; }
 
     // Invoke a guest function synchronously from host (saves/restores return sentinel)
     bool callGuest(VAddr entry, u64 arg0 = 0, u64 arg1 = 0, u64 arg2 = 0, u64 arg3 = 0, u64 maxInstructions = 1000000);
@@ -152,11 +153,25 @@ private:
         IncDecR,
         SetccR,
         CmovccRR,
+        CdqCqo,
+        XchgRAx,
+        XorpsPd,
+        MovVecRR,
+        MovVecRMem,
+        MovVecMemR,
+        Cvtsi2SsSd,
+        CvttSsSd2Si,
+        UcomiSsSd,
         MovssSdRR,
         MovssSdRMem,
         MovssSdMemR,
         ArithSsSdRR,
         ArithSsSdRMem,
+        // Peephole-fused 2-instruction super-ops (ALU/TEST/INC/DEC + Jcc in ONE dispatch!)
+        FusedAluRImmJcc,
+        FusedAluRRJcc,
+        FusedTestRRJcc,
+        FusedIncDecRJcc,
     };
 
     static constexpr u8 kDF_HiByte   = 1 << 0;
@@ -172,11 +187,13 @@ private:
         u64 rip = ~0ULL;
         u64 codeGen = 0;
         u64 imm = 0;
+        u64 branchTarget = 0; // Target RIP for fused super-ops
         i32 disp = 0;
         FastOp kind = FastOp::None;
-        u8 len = 0;
+        u8 len = 0;           // Total consumed bytes (for fused ops, covers both instructions)
         u8 opSize = 4;
         u8 subOp = 0;
+        u8 cc = 0;            // Condition code for fused Jcc
         u8 rIdx = 0;
         u8 rmIdx = 0;
         u8 baseReg = 0xFF;
@@ -193,8 +210,8 @@ private:
     }
 
     StepOutcome stepSlow(VAddr ripStart);
-    bool tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, DecodedInst& out);
-    StepOutcome execDecoded(const DecodedInst& d, u64 tlbGen, u64& codeGen);
+    bool tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, DecodedInst& out, bool allowFusion);
+    u8 execDecoded(const DecodedInst& d, u64 tlbGen, u64& codeGen, StepOutcome& outOutcome);
     u64 calcDecodedEa(const DecodedInst& d) const;
     void ensureDecodeCache();
 
@@ -209,6 +226,7 @@ private:
     u64 lastCodePage_ = ~0ULL;
     u64 cacheHits_ = 0;
     u64 cacheMisses_ = 0;
+    u64 fusedHits_ = 0;
     std::unique_ptr<std::array<DecodedInst, kDecodeCacheSize>> decodeCache_;
 };
 

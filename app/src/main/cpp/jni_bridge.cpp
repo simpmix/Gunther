@@ -1,5 +1,7 @@
 #include "aaudio_sink.h"
+#include "gunther/common/crc32c.h"
 #include "gunther/common/logger.h"
+#include "gunther/cpu/arm64_compat.h"
 #include "gunther/emulator.h"
 #include "gunther/gpu/gcn_decoder.h"
 #include "gunther/loader/elf_loader.h"
@@ -294,6 +296,7 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env
        << "\"watchdogEnabled\":" << (t.watchdogEnabled ? "true" : "false") << ","
        << "\"decodeCacheOn\":" << (t.decodeCacheEnabled ? "true" : "false") << ","
        << "\"cacheHitPct\":" << finiteF(t.cacheHitPct) << ","
+       << "\"fusedOps\":" << engine().emulator.cpu().fusedInstructionHits() << ","
        << "\"p95Ms\":" << finiteF(t.p95FrameMs) << ","
        << "\"maxMs\":" << finiteF(t.maxFrameMs) << ","
        << "\"onePctLowFps\":" << finiteF(t.onePctLowFps) << ","
@@ -576,13 +579,54 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeRunQuickBenchmark(JNIEnv* en
     double gpuFps = (gpuMs > 0.001) ? (100000.0 / gpuMs) : 0.0;
     double speedup = (offMs > 0.001 && onMs > 0.001) ? (offMs / onMs) : 1.0;
 
-    char out[320];
+    // Quick 720p HD PM4 flat-triangle rasterizer benchmark (30 frames)
+    gpu.resizeFramebuffer(1280, 720);
+    auto hd0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < 30; ++f) {
+        gpu.clearFramebuffer(0xFF000000u);
+        for (int t = 0; t < 12; ++t) gpu.drawTriangleList(tri, 3, true);
+        gpu.presentDirect();
+    }
+    auto hd1 = std::chrono::steady_clock::now();
+    double hdMs = std::chrono::duration<double, std::milli>(hd1 - hd0).count();
+    double hdFps = (hdMs > 0.001) ? (30000.0 / hdMs) : 0.0;
+    char out[448];
     std::snprintf(out, sizeof(out),
+        "ARCH          : %s (%u cores)\n"
         "CPU CACHE OFF : %.1f MIPS (%.2f ms)\n"
         "CPU CACHE ON  : %.1f MIPS (%.2f ms)\n"
         "DECODE SPEEDUP: %.2fx FASTER\n"
-        "PM4 320x180   : %.0f FPS (%.2f ms / 100 frames)",
-        offMips, offMs, onMips, onMs, speedup, gpuFps, gpuMs);
+        "PM4 320x180   : %.0f FPS (%.2f ms / 100 fr)\n"
+        "PM4 720p HD   : %.0f FPS (%.2f ms / 30 fr)",
+        gunther::hostArchProfile().archLabel.c_str(),
+        gunther::hostArchProfile().cpuCores,
+        offMips, offMs, onMips, onMs, speedup, gpuFps, gpuMs, hdFps, hdMs);
+    return env->NewStringUTF(out);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetArchInfo(JNIEnv* env, jobject) {
+    return env->NewStringUTF(gunther::describeHostArch().c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeComputeChecksums(
+    JNIEnv* env, jobject, jbyteArray data) {
+    if (!data) return env->NewStringUTF("");
+    jsize len = env->GetArrayLength(data);
+    std::vector<gunther::u8> buf(static_cast<std::size_t>(len));
+    env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+    gunther::u32 crc = gunther::simd::crc32cFast(0, buf.data(), buf.size());
+    gunther::u64 fnv = gunther::fnv1a64(buf.data(), buf.size());
+    auto sha = gunther::sha1Digest(buf.data(), buf.size());
+    char shaHex[41]{};
+    for (std::size_t i = 0; i < 20 && i < sha.size(); ++i) {
+        std::snprintf(shaHex + i * 2, 3, "%02X", sha[i]);
+    }
+    char out[256];
+    std::snprintf(out, sizeof(out),
+        "Size: %zu bytes\nCRC32C: 0x%08X\nFNV-1a 64: 0x%016llX\nSHA-1: %s",
+        buf.size(), crc, static_cast<unsigned long long>(fnv), shaHex);
     return env->NewStringUTF(out);
 }
 

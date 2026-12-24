@@ -102,6 +102,7 @@ void X86_64Cpu::invalidateDecodeCache() {
     lastCodePage_ = ~0ULL;
     cacheHits_ = 0;
     cacheMisses_ = 0;
+    fusedHits_ = 0;
     if (decodeCache_) {
         for (auto& e : *decodeCache_) {
             e.rip = ~0ULL;
@@ -1713,7 +1714,7 @@ static constexpr bool kLegacyPrefixTbl[256] = {
     /*F0*/1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,
 };
 
-bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, DecodedInst& out) {
+bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, DecodedInst& out, bool allowFusion) {
     out = DecodedInst{};
     out.rip = ripStart;
     out.codeGen = codeGen;
@@ -1732,6 +1733,30 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
 
     const u8* code = fastPage + pageOff;
     std::size_t avail = 15;
+
+    // Helper: optionally fuse immediately-following same-page Jcc rel8/rel32 into out
+    auto tryFuseJcc = [&](std::size_t endPos, FastOp fusedKind) {
+        if (!allowFusion) return;
+        const std::size_t remPage = static_cast<std::size_t>(kPageSize - pageOff);
+        if (endPos + 2 > remPage) return;
+        const u8 j0 = code[endPos];
+        if (j0 >= 0x70 && j0 <= 0x7F) {
+            i8 rel = static_cast<i8>(code[endPos + 1]);
+            out.kind = fusedKind;
+            out.cc = j0 & 0xF;
+            out.len = static_cast<u8>(endPos + 2);
+            out.branchTarget = static_cast<u64>(static_cast<i64>(ripStart + endPos + 2) + rel);
+        } else if (j0 == 0x0F && endPos + 6 <= remPage) {
+            const u8 j1 = code[endPos + 1];
+            if (j1 >= 0x80 && j1 <= 0x8F) {
+                i32 rel = static_cast<i32>(readLE32(code + endPos + 2));
+                out.kind = fusedKind;
+                out.cc = j1 & 0xF;
+                out.len = static_cast<u8>(endPos + 6);
+                out.branchTarget = static_cast<u64>(static_cast<i64>(ripStart + endPos + 6) + rel);
+            }
+        }
+    };
     std::size_t pos = 0;
     bool op66 = false, addr32 = false, repF3 = false, repF2 = false;
     u8 segOverride = 0;
@@ -1875,6 +1900,53 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
             }
             return false;
         }
+        // Hot SSE2 scalar/packed ops: XORPS/PD/PXOR, MOVAPS/UPS/DQA/DQU, CVTSI2SS/SD, CVTTSS/SD2SI, UCOMISS/SD
+        if (!repF3 && !repF2 && (op2 == 0x57 || op2 == 0xEF)) {
+            u8 mod, reg, rm;
+            if (!parseModRM(mod, reg, rm)) return false;
+            if (mod == 3) {
+                out.kind = FastOp::XorpsPd;
+                out.len = static_cast<u8>(pos);
+                return true;
+            }
+            return false;
+        }
+        if (op2 == 0x28 || op2 == 0x29 ||
+            (!repF3 && !repF2 && !op66 && (op2 == 0x10 || op2 == 0x11)) ||
+            (op66 && (op2 == 0x6F || op2 == 0x7F)) ||
+            (repF3 && (op2 == 0x6F || op2 == 0x7F))) {
+            u8 mod, reg, rm;
+            if (!parseModRM(mod, reg, rm)) return false;
+            bool isLoad = (op2 == 0x28 || op2 == 0x10 || op2 == 0x6F);
+            out.len = static_cast<u8>(pos);
+            if (isLoad) out.flags |= kDF_SseLoad;
+            if (mod == 3) out.kind = FastOp::MovVecRR;
+            else out.kind = isLoad ? FastOp::MovVecRMem : FastOp::MovVecMemR;
+            return true;
+        }
+        if ((repF3 || repF2) && (op2 == 0x2A || op2 == 0x2C)) {
+            u8 mod, reg, rm;
+            if (!parseModRM(mod, reg, rm)) return false;
+            if (mod == 3) {
+                if (repF2) out.flags |= kDF_IsDouble;
+                out.opSize = static_cast<u8>(rexW ? 8 : 4);
+                out.kind = (op2 == 0x2A) ? FastOp::Cvtsi2SsSd : FastOp::CvttSsSd2Si;
+                out.len = static_cast<u8>(pos);
+                return true;
+            }
+            return false;
+        }
+        if (!repF3 && !repF2 && op2 == 0x2E) {
+            u8 mod, reg, rm;
+            if (!parseModRM(mod, reg, rm)) return false;
+            if (mod == 3) {
+                if (op66) out.flags |= kDF_IsDouble;
+                out.kind = FastOp::UcomiSsSd;
+                out.len = static_cast<u8>(pos);
+                return true;
+            }
+            return false;
+        }
         // Hot SSE2 scalar FP: MOVSS/MOVSD (F3/F2 0F 10/11) and ADD/MUL/SUB/DIV SS/SD (F3/F2 0F 58/59/5C/5E)
         if ((repF3 || repF2) && (op2 == 0x10 || op2 == 0x11 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5E)) {
             u8 mod, reg, rm;
@@ -1905,6 +1977,13 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
 
     // --- Single-byte fast ops ---
     if (op == 0x90 && !(rexB && !repF3)) { out.kind = FastOp::Nop; out.len = static_cast<u8>(pos); return true; }
+    if (op == 0x99 && !op66) { out.kind = FastOp::CdqCqo; out.len = static_cast<u8>(pos); return true; }
+    if (op >= 0x91 && op <= 0x97) {
+        out.kind = FastOp::XchgRAx;
+        out.rmIdx = static_cast<u8>((op - 0x90) | (rexB ? 8 : 0));
+        out.len = static_cast<u8>(pos);
+        return true;
+    }
     if (op == 0xC3) { out.kind = FastOp::Ret; out.len = static_cast<u8>(pos); return true; }
     if (op == 0xC9) { out.kind = FastOp::Leave; out.len = static_cast<u8>(pos); return true; }
 
@@ -2058,6 +2137,7 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
             } else {
                 out.kind = (mod == 3) ? FastOp::AluRR : FastOp::AluRMem;
             }
+            if (out.kind == FastOp::AluRR) tryFuseJcc(pos, FastOp::FusedAluRRJcc);
             return true;
         } else {
             int sz = (sub == 5) ? opSize : 1;
@@ -2071,6 +2151,7 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
             out.opSize = static_cast<u8>(sz);
             out.imm = imm;
             out.len = static_cast<u8>(pos);
+            tryFuseJcc(pos, FastOp::FusedAluRImmJcc);
             return true;
         }
     }
@@ -2090,6 +2171,7 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
         out.imm = imm;
         out.len = static_cast<u8>(pos);
         out.kind = (mod == 3) ? FastOp::AluRImm : FastOp::AluMemImm;
+        if (mod == 3) tryFuseJcc(pos, FastOp::FusedAluRImmJcc);
         return true;
     }
     // TEST r/m, r (0x84/0x85)
@@ -2102,6 +2184,7 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
             if (!rex && sz == 1) out.flags |= kDF_HiByte;
             out.kind = FastOp::TestRR;
             out.len = static_cast<u8>(pos);
+            tryFuseJcc(pos, FastOp::FusedTestRRJcc);
             return true;
         }
         return false;
@@ -2166,6 +2249,7 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
             out.subOp = reg;
             out.kind = FastOp::IncDecR;
             out.len = static_cast<u8>(pos);
+            tryFuseJcc(pos, FastOp::FusedIncDecRJcc);
             return true;
         }
         return false;
@@ -2173,9 +2257,10 @@ bool X86_64Cpu::tryPopulateCache(VAddr ripStart, u64 codeGen, u64 tlbGen, Decode
     return false;
 }
 
-GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u64 tlbGen, u64& codeGen) {
+GUNTHER_ALWAYS_INLINE u8 X86_64Cpu::execDecoded(const DecodedInst& d, u64 tlbGen, u64& codeGen, StepOutcome& outOutcome) {
     state_.instructionsExecuted++;
     state_.cycles++;
+    outOutcome = StepOutcome::Ok;
     const int sz = d.opSize;
     const bool hi = (d.flags & kDF_HiByte) != 0;
     const VAddr nextRip = d.rip + d.len;
@@ -2183,82 +2268,82 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
     switch (d.kind) {
         case FastOp::Nop:
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::Ret: {
             u64 target = 0;
-            if (!mem_.fastReadBytesFast(state_.gpr[RSP], &target, 8, tlbGen)) { fault("RET stack underflow"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(state_.gpr[RSP], &target, 8, tlbGen)) { fault("RET stack underflow"); outOutcome = StepOutcome::Fault; return 1; }
             state_.gpr[RSP] += 8;
             state_.rip = target;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::Leave: {
             state_.gpr[RSP] = state_.gpr[RBP];
             u64 savedRbp = 0;
-            if (!mem_.fastReadBytesFast(state_.gpr[RSP], &savedRbp, 8, tlbGen)) { fault("LEAVE stack underflow"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(state_.gpr[RSP], &savedRbp, 8, tlbGen)) { fault("LEAVE stack underflow"); outOutcome = StepOutcome::Fault; return 1; }
             state_.gpr[RSP] += 8;
             state_.gpr[RBP] = savedRbp;
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::PushR64: {
             u64 val = state_.gpr[d.rmIdx];
             state_.gpr[RSP] -= 8;
-            if (!mem_.fastWriteBytesFast(state_.gpr[RSP], &val, 8, tlbGen)) { fault("PUSH stack fault"); return StepOutcome::Fault; }
+            if (!mem_.fastWriteBytesFast(state_.gpr[RSP], &val, 8, tlbGen)) { fault("PUSH stack fault"); outOutcome = StepOutcome::Fault; return 1; }
             codeGen = mem_.codeGeneration();
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::PopR64: {
             u64 val = 0;
-            if (!mem_.fastReadBytesFast(state_.gpr[RSP], &val, 8, tlbGen)) { fault("POP stack fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(state_.gpr[RSP], &val, 8, tlbGen)) { fault("POP stack fault"); outOutcome = StepOutcome::Fault; return 1; }
             state_.gpr[RSP] += 8;
             state_.gpr[d.rmIdx] = val;
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::PushImm: {
             state_.gpr[RSP] -= 8;
-            if (!mem_.fastWriteBytesFast(state_.gpr[RSP], &d.imm, 8, tlbGen)) { fault("PUSH imm fault"); return StepOutcome::Fault; }
+            if (!mem_.fastWriteBytesFast(state_.gpr[RSP], &d.imm, 8, tlbGen)) { fault("PUSH imm fault"); outOutcome = StepOutcome::Fault; return 1; }
             codeGen = mem_.codeGeneration();
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::MovRImm:
             writeReg(d.rIdx, sz, d.imm, hi);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::MovRR:
             if (d.flags & kDF_SrcIsReg) writeReg(d.rmIdx, sz, readReg(d.rIdx, sz, hi), hi);
             else writeReg(d.rIdx, sz, readReg(d.rmIdx, sz, hi), hi);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::MovRMem: {
             mix_.memOps++;
             u64 val = 0;
-            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &val, static_cast<std::size_t>(sz), tlbGen)) { fault("MOV read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &val, static_cast<std::size_t>(sz), tlbGen)) { fault("MOV read fault"); outOutcome = StepOutcome::Fault; return 1; }
             writeReg(d.rIdx, sz, val, hi);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::MovMemR: {
             mix_.memOps++;
             u64 val = readReg(d.rIdx, sz, hi);
-            if (!mem_.fastWriteBytesFast(calcDecodedEa(d), &val, static_cast<std::size_t>(sz), tlbGen)) { fault("MOV write fault"); return StepOutcome::Fault; }
+            if (!mem_.fastWriteBytesFast(calcDecodedEa(d), &val, static_cast<std::size_t>(sz), tlbGen)) { fault("MOV write fault"); outOutcome = StepOutcome::Fault; return 1; }
             codeGen = mem_.codeGeneration();
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::MovMemImm: {
             mix_.memOps++;
-            if (!mem_.fastWriteBytesFast(calcDecodedEa(d), &d.imm, static_cast<std::size_t>(sz), tlbGen)) { fault("MOV imm write fault"); return StepOutcome::Fault; }
+            if (!mem_.fastWriteBytesFast(calcDecodedEa(d), &d.imm, static_cast<std::size_t>(sz), tlbGen)) { fault("MOV imm write fault"); outOutcome = StepOutcome::Fault; return 1; }
             codeGen = mem_.codeGeneration();
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::LeaRMem:
             writeReg(d.rIdx, sz, calcDecodedEa(d));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::AluRR: {
             mix_.aluOps++;
             u64 out = 0; bool wb = false;
@@ -2270,31 +2355,31 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
                 if (wb) writeReg(d.rIdx, sz, out, hi);
             }
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::AluRMem: {
             mix_.aluOps++; mix_.memOps++;
             u64 src = 0;
-            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &src, static_cast<std::size_t>(sz), tlbGen)) { fault("ALU read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &src, static_cast<std::size_t>(sz), tlbGen)) { fault("ALU read fault"); outOutcome = StepOutcome::Fault; return 1; }
             u64 out = 0; bool wb = false;
             execAlu(d.subOp, readReg(d.rIdx, sz, hi), src, sz, out, wb);
             if (wb) writeReg(d.rIdx, sz, out, hi);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::AluMemR: {
             mix_.aluOps++; mix_.memOps++;
             u64 ea = calcDecodedEa(d);
             u64 dst = 0;
-            if (!mem_.fastReadBytesFast(ea, &dst, static_cast<std::size_t>(sz), tlbGen)) { fault("ALU read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(ea, &dst, static_cast<std::size_t>(sz), tlbGen)) { fault("ALU read fault"); outOutcome = StepOutcome::Fault; return 1; }
             u64 out = 0; bool wb = false;
             execAlu(d.subOp, dst, readReg(d.rIdx, sz, hi), sz, out, wb);
             if (wb) {
-                if (!mem_.fastWriteBytesFast(ea, &out, static_cast<std::size_t>(sz), tlbGen)) { fault("ALU write fault"); return StepOutcome::Fault; }
+                if (!mem_.fastWriteBytesFast(ea, &out, static_cast<std::size_t>(sz), tlbGen)) { fault("ALU write fault"); outOutcome = StepOutcome::Fault; return 1; }
                 codeGen = mem_.codeGeneration();
             }
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::AluRImm: {
             mix_.aluOps++;
@@ -2302,32 +2387,32 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
             execAlu(d.subOp, readReg(d.rmIdx, sz, hi), d.imm, sz, out, wb);
             if (wb) writeReg(d.rmIdx, sz, out, hi);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::AluMemImm: {
             mix_.aluOps++; mix_.memOps++;
             u64 ea = calcDecodedEa(d);
             u64 dst = 0;
-            if (!mem_.fastReadBytesFast(ea, &dst, static_cast<std::size_t>(sz), tlbGen)) { fault("GRP1 read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(ea, &dst, static_cast<std::size_t>(sz), tlbGen)) { fault("GRP1 read fault"); outOutcome = StepOutcome::Fault; return 1; }
             u64 out = 0; bool wb = false;
             execAlu(d.subOp, dst, d.imm, sz, out, wb);
             if (wb) {
-                if (!mem_.fastWriteBytesFast(ea, &out, static_cast<std::size_t>(sz), tlbGen)) { fault("GRP1 write fault"); return StepOutcome::Fault; }
+                if (!mem_.fastWriteBytesFast(ea, &out, static_cast<std::size_t>(sz), tlbGen)) { fault("GRP1 write fault"); outOutcome = StepOutcome::Fault; return 1; }
                 codeGen = mem_.codeGeneration();
             }
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::TestRR:
             mix_.aluOps++;
             updateFlagsLogic(readReg(d.rmIdx, sz, hi) & readReg(d.rIdx, sz, hi), sz);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::TestRImm:
             mix_.aluOps++;
             updateFlagsLogic(readReg(d.rmIdx, sz, hi) & d.imm, sz);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::ShiftRImm: {
             mix_.aluOps++;
             u64 count = d.imm;
@@ -2357,55 +2442,55 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
                 writeReg(d.rmIdx, sz, res, hi);
             }
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::JccRel:
             mix_.branchOps++;
             state_.rip = evalCondition(d.subOp) ? d.imm : nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::JmpRel:
             mix_.branchOps++;
             state_.rip = d.imm;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::CallRel:
             mix_.branchOps++;
             state_.gpr[RSP] -= 8;
-            if (!mem_.fastWriteBytesFast(state_.gpr[RSP], &nextRip, 8, tlbGen)) { fault("CALL stack fault"); return StepOutcome::Fault; }
+            if (!mem_.fastWriteBytesFast(state_.gpr[RSP], &nextRip, 8, tlbGen)) { fault("CALL stack fault"); outOutcome = StepOutcome::Fault; return 1; }
             codeGen = mem_.codeGeneration();
             state_.rip = d.imm;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::MovzxRR:
             writeReg(d.rIdx, sz, readReg(d.rmIdx, d.srcSize, hi));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::MovzxRMem: {
             u64 src = 0;
-            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &src, d.srcSize, tlbGen)) { fault("MOVZX read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &src, d.srcSize, tlbGen)) { fault("MOVZX read fault"); outOutcome = StepOutcome::Fault; return 1; }
             writeReg(d.rIdx, sz, src);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::MovsxRR:
             writeReg(d.rIdx, sz, static_cast<u64>(signExtend(readReg(d.rmIdx, d.srcSize, hi), d.srcSize)));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::MovsxRMem: {
             u64 src = 0;
-            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &src, d.srcSize, tlbGen)) { fault("MOVSX read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &src, d.srcSize, tlbGen)) { fault("MOVSX read fault"); outOutcome = StepOutcome::Fault; return 1; }
             writeReg(d.rIdx, sz, static_cast<u64>(signExtend(src, d.srcSize)));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::MovsxdRR:
             writeReg(d.rIdx, sz, static_cast<u64>(static_cast<i32>(readReg(d.rmIdx, 4))));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::MovsxdRMem: {
             u32 src = 0;
-            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &src, 4, tlbGen)) { fault("MOVSXD read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &src, 4, tlbGen)) { fault("MOVSXD read fault"); outOutcome = StepOutcome::Fault; return 1; }
             writeReg(d.rIdx, sz, static_cast<u64>(static_cast<i32>(src)));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::ImulRR: {
             u64 a = readReg(d.rIdx, sz), b = readReg(d.rmIdx, sz);
@@ -2417,7 +2502,7 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
             state_.setFlag(RFlags::CF, overflow);
             state_.setFlag(RFlags::OF, overflow);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::ImulRImm: {
             mix_.aluOps++;
@@ -2431,7 +2516,7 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
             state_.setFlag(RFlags::CF, overflow);
             state_.setFlag(RFlags::OF, overflow);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::IncDecR: {
             u64 v = readReg(d.rmIdx, sz, hi);
@@ -2442,16 +2527,90 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
             state_.setFlag(RFlags::CF, oldCf);
             writeReg(d.rmIdx, sz, r, hi);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::SetccR:
             writeReg(d.rmIdx, 1, evalCondition(d.subOp) ? 1 : 0, hi);
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         case FastOp::CmovccRR:
             if (evalCondition(d.subOp)) writeReg(d.rIdx, sz, readReg(d.rmIdx, sz));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
+        case FastOp::CdqCqo:
+            if (sz == 8) state_.gpr[RDX] = (state_.gpr[RAX] & (1ULL << 63)) ? ~0ULL : 0ULL;
+            else state_.gpr[RDX] = (state_.gpr[RAX] & 0x80000000ULL) ? 0xFFFFFFFFULL : 0ULL;
+            state_.rip = nextRip;
+            return 1;
+        case FastOp::XchgRAx: {
+            u64 a = readReg(RAX, sz), b = readReg(d.rmIdx, sz);
+            writeReg(RAX, sz, b);
+            writeReg(d.rmIdx, sz, a);
+            state_.rip = nextRip;
+            return 1;
+        }
+        case FastOp::XorpsPd:
+            mix_.simdOps++;
+            state_.xmm[d.rIdx].setLo64(state_.xmm[d.rIdx].lo64() ^ state_.xmm[d.rmIdx].lo64());
+            state_.xmm[d.rIdx].setHi64(state_.xmm[d.rIdx].hi64() ^ state_.xmm[d.rmIdx].hi64());
+            state_.rip = nextRip;
+            return 1;
+        case FastOp::MovVecRR: {
+            mix_.simdOps++;
+            int dst = (d.flags & kDF_SseLoad) ? d.rIdx : d.rmIdx;
+            int src = (d.flags & kDF_SseLoad) ? d.rmIdx : d.rIdx;
+            state_.xmm[dst] = state_.xmm[src];
+            state_.rip = nextRip;
+            return 1;
+        }
+        case FastOp::MovVecRMem:
+            mix_.simdOps++;
+            if (!mem_.fastReadBytesFast(calcDecodedEa(d), state_.xmm[d.rIdx].bytes, 16, tlbGen)) { fault("MOVVEC read fault"); outOutcome = StepOutcome::Fault; return 1; }
+            state_.rip = nextRip;
+            return 1;
+        case FastOp::MovVecMemR:
+            mix_.simdOps++;
+            if (!mem_.fastWriteBytesFast(calcDecodedEa(d), state_.xmm[d.rIdx].bytes, 16, tlbGen)) { fault("MOVVEC write fault"); outOutcome = StepOutcome::Fault; return 1; }
+            codeGen = mem_.codeGeneration();
+            state_.rip = nextRip;
+            return 1;
+        case FastOp::Cvtsi2SsSd: {
+            mix_.simdOps++;
+            i64 v = (sz == 8) ? static_cast<i64>(state_.gpr[d.rmIdx]) : static_cast<i64>(static_cast<i32>(state_.gpr[d.rmIdx]));
+            if (d.flags & kDF_IsDouble) state_.xmm[d.rIdx].setF64At(0, static_cast<f64>(v));
+            else state_.xmm[d.rIdx].setF32At(0, static_cast<f32>(v));
+            state_.rip = nextRip;
+            return 1;
+        }
+        case FastOp::CvttSsSd2Si: {
+            mix_.simdOps++;
+            f64 v = (d.flags & kDF_IsDouble) ? state_.xmm[d.rmIdx].f64At(0) : static_cast<f64>(state_.xmm[d.rmIdx].f32At(0));
+            u64 res = 0;
+            if (sz == 8) {
+                if (!std::isfinite(v) || v >= 9223372036854775808.0 || v < -9223372036854775808.0) res = 0x8000000000000000ULL;
+                else res = static_cast<u64>(static_cast<i64>(v));
+            } else {
+                if (!std::isfinite(v) || v >= 2147483648.0 || v < -2147483648.0) res = 0x80000000ULL;
+                else res = static_cast<u32>(static_cast<i32>(v));
+            }
+            writeReg(d.rIdx, sz, res);
+            state_.rip = nextRip;
+            return 1;
+        }
+        case FastOp::UcomiSsSd: {
+            mix_.simdOps++;
+            f64 a = (d.flags & kDF_IsDouble) ? state_.xmm[d.rIdx].f64At(0) : static_cast<f64>(state_.xmm[d.rIdx].f32At(0));
+            f64 b = (d.flags & kDF_IsDouble) ? state_.xmm[d.rmIdx].f64At(0) : static_cast<f64>(state_.xmm[d.rmIdx].f32At(0));
+            bool unord = std::isnan(a) || std::isnan(b);
+            state_.setFlag(RFlags::OF, false);
+            state_.setFlag(RFlags::SF, false);
+            state_.setFlag(RFlags::AF, false);
+            state_.setFlag(RFlags::ZF, unord || (a == b));
+            state_.setFlag(RFlags::PF, unord);
+            state_.setFlag(RFlags::CF, unord || (a < b));
+            state_.rip = nextRip;
+            return 1;
+        }
         case FastOp::MovssSdRR: {
             mix_.simdOps++;
             bool isD = (d.flags & kDF_IsDouble) != 0;
@@ -2460,27 +2619,27 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
             if (isD) state_.xmm[dst].setLo64(state_.xmm[src].lo64());
             else state_.xmm[dst].setU32At(0, state_.xmm[src].u32At(0));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::MovssSdRMem: {
             mix_.simdOps++;
             bool isD = (d.flags & kDF_IsDouble) != 0;
             u64 tmp = 0;
-            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &tmp, isD ? 8 : 4, tlbGen)) { fault("MOVSS/SD read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &tmp, isD ? 8 : 4, tlbGen)) { fault("MOVSS/SD read fault"); outOutcome = StepOutcome::Fault; return 1; }
             state_.xmm[d.rIdx] = XmmReg{};
             if (isD) state_.xmm[d.rIdx].setLo64(tmp);
             else state_.xmm[d.rIdx].setU32At(0, static_cast<u32>(tmp));
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::MovssSdMemR: {
             mix_.simdOps++;
             bool isD = (d.flags & kDF_IsDouble) != 0;
             u64 val = isD ? state_.xmm[d.rIdx].lo64() : static_cast<u64>(state_.xmm[d.rIdx].u32At(0));
-            if (!mem_.fastWriteBytesFast(calcDecodedEa(d), &val, isD ? 8 : 4, tlbGen)) { fault("MOVSS/SD write fault"); return StepOutcome::Fault; }
+            if (!mem_.fastWriteBytesFast(calcDecodedEa(d), &val, isD ? 8 : 4, tlbGen)) { fault("MOVSS/SD write fault"); outOutcome = StepOutcome::Fault; return 1; }
             codeGen = mem_.codeGeneration();
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::ArithSsSdRR: {
             mix_.simdOps++;
@@ -2494,13 +2653,13 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
                 state_.xmm[d.rIdx].setF32At(0, r);
             }
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
         }
         case FastOp::ArithSsSdRMem: {
             mix_.simdOps++;
             bool isD = (d.flags & kDF_IsDouble) != 0;
             u64 tmp = 0;
-            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &tmp, isD ? 8 : 4, tlbGen)) { fault("SSE scalar read fault"); return StepOutcome::Fault; }
+            if (!mem_.fastReadBytesFast(calcDecodedEa(d), &tmp, isD ? 8 : 4, tlbGen)) { fault("SSE scalar read fault"); outOutcome = StepOutcome::Fault; return 1; }
             if (isD) {
                 f64 b; std::memcpy(&b, &tmp, 8);
                 f64 a = state_.xmm[d.rIdx].f64At(0);
@@ -2511,13 +2670,68 @@ GUNTHER_ALWAYS_INLINE StepOutcome X86_64Cpu::execDecoded(const DecodedInst& d, u
                 state_.xmm[d.rIdx].setF32At(0, (d.subOp == 0x58) ? (a + b) : (d.subOp == 0x59) ? (a * b) : (d.subOp == 0x5C) ? (a - b) : (a / b));
             }
             state_.rip = nextRip;
-            return StepOutcome::Ok;
+            return 1;
+        }
+        // --- Peephole-fused 2-instruction super-ops ---
+        case FastOp::FusedAluRImmJcc: {
+            state_.instructionsExecuted++;
+            state_.cycles++;
+            mix_.aluOps++; mix_.branchOps++;
+            fusedHits_++;
+            u64 out = 0; bool wb = false;
+            execAlu(d.subOp, readReg(d.rmIdx, sz, hi), d.imm, sz, out, wb);
+            if (wb) writeReg(d.rmIdx, sz, out, hi);
+            state_.rip = evalCondition(d.cc) ? d.branchTarget : nextRip;
+            return 2;
+        }
+        case FastOp::FusedAluRRJcc: {
+            state_.instructionsExecuted++;
+            state_.cycles++;
+            mix_.aluOps++; mix_.branchOps++;
+            fusedHits_++;
+            u64 out = 0; bool wb = false;
+            if (d.flags & kDF_SrcIsReg) {
+                execAlu(d.subOp, readReg(d.rmIdx, sz, hi), readReg(d.rIdx, sz, hi), sz, out, wb);
+                if (wb) writeReg(d.rmIdx, sz, out, hi);
+            } else {
+                execAlu(d.subOp, readReg(d.rIdx, sz, hi), readReg(d.rmIdx, sz, hi), sz, out, wb);
+                if (wb) writeReg(d.rIdx, sz, out, hi);
+            }
+            state_.rip = evalCondition(d.cc) ? d.branchTarget : nextRip;
+            return 2;
+        }
+        case FastOp::FusedTestRRJcc: {
+            state_.instructionsExecuted++;
+            state_.cycles++;
+            mix_.aluOps++; mix_.branchOps++;
+            fusedHits_++;
+            updateFlagsLogic(readReg(d.rmIdx, sz, hi) & readReg(d.rIdx, sz, hi), sz);
+            state_.rip = evalCondition(d.cc) ? d.branchTarget : nextRip;
+            return 2;
+        }
+        case FastOp::FusedIncDecRJcc: {
+            state_.instructionsExecuted++;
+            state_.cycles++;
+            mix_.aluOps++; mix_.branchOps++;
+            fusedHits_++;
+            u64 v = readReg(d.rmIdx, sz, hi);
+            bool oldCf = state_.flag(RFlags::CF);
+            u64 r = (d.subOp == 0 ? (v + 1) : (v - 1)) & sizeMask(sz);
+            if (d.subOp == 0) updateFlagsAdd(v, 1, 0, r, sz);
+            else updateFlagsSub(v, 1, 0, r, sz);
+            state_.setFlag(RFlags::CF, oldCf);
+            writeReg(d.rmIdx, sz, r, hi);
+            state_.rip = evalCondition(d.cc) ? d.branchTarget : nextRip;
+            return 2;
         }
         case FastOp::None:
         default:
             break;
     }
-    return stepSlow(d.rip);
+    state_.instructionsExecuted--;
+    state_.cycles--;
+    outOutcome = stepSlow(d.rip);
+    return 1;
 }
 
 StepOutcome X86_64Cpu::step() {
@@ -2536,14 +2750,21 @@ StepOutcome X86_64Cpu::step() {
         u64 tlbGen = mem_.tlbGeneration();
         u64 codeGen = mem_.codeGeneration();
         DecodedInst& slot = (*decodeCache_)[cacheIndex(ripStart)];
-        if (slot.rip == ripStart && slot.codeGen == codeGen) {
+        if (slot.rip == ripStart && slot.codeGen == codeGen &&
+            slot.kind < FastOp::FusedAluRImmJcc) {
             cacheHits_++;
-            if (slot.kind != FastOp::None) return execDecoded(slot, tlbGen, codeGen);
+            if (slot.kind != FastOp::None) {
+                StepOutcome out = StepOutcome::Ok;
+                execDecoded(slot, tlbGen, codeGen, out);
+                return out;
+            }
             return stepSlow(ripStart);
         }
         cacheMisses_++;
-        if (tryPopulateCache(ripStart, codeGen, tlbGen, slot)) {
-            return execDecoded(slot, tlbGen, codeGen);
+        if (tryPopulateCache(ripStart, codeGen, tlbGen, slot, /*allowFusion=*/false)) {
+            StepOutcome out = StepOutcome::Ok;
+            execDecoded(slot, tlbGen, codeGen, out);
+            return out;
         }
     }
     return stepSlow(ripStart);
@@ -3540,10 +3761,15 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                     continue;
                 }
                 DecodedInst& slot = cachePtr[cacheIndex(curRip)];
+                u8 retired = 1;
                 if (slot.rip == curRip && slot.codeGen == codeGen) {
                     cacheHits_++;
-                    if (slot.kind != FastOp::None) {
-                        last = execDecoded(slot, tlbGen, codeGen);
+                    if (slot.kind >= FastOp::FusedAluRImmJcc && (b + 1 >= burst)) {
+                        last = stepSlow(curRip);
+                        tlbGen = mem_.tlbGeneration();
+                        codeGen = mem_.codeGeneration();
+                    } else if (slot.kind != FastOp::None) {
+                        retired = execDecoded(slot, tlbGen, codeGen, last);
                     } else {
                         last = stepSlow(curRip);
                         tlbGen = mem_.tlbGeneration();
@@ -3551,15 +3777,17 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                     }
                 } else {
                     cacheMisses_++;
-                    if (tryPopulateCache(curRip, codeGen, tlbGen, slot)) {
-                        last = execDecoded(slot, tlbGen, codeGen);
+                    const bool allowFuse = (b + 1 < burst);
+                    if (tryPopulateCache(curRip, codeGen, tlbGen, slot, allowFuse)) {
+                        retired = execDecoded(slot, tlbGen, codeGen, last);
                     } else {
                         last = stepSlow(curRip);
                         tlbGen = mem_.tlbGeneration();
                         codeGen = mem_.codeGeneration();
                     }
                 }
-                ++executed;
+                executed += retired;
+                b += (retired - 1);
                 if (last == StepOutcome::Halted || last == StepOutcome::Fault || last == StepOutcome::Breakpoint) goto done_batch;
             }
             continue;
@@ -3628,29 +3856,37 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
 
         if (cachePtr) {
             DecodedInst& slot = cachePtr[cacheIndex(curRip)];
+            u8 retired = 1;
             if (slot.rip == curRip && slot.codeGen == codeGen) {
                 cacheHits_++;
-                last = (slot.kind != FastOp::None) ? execDecoded(slot, tlbGen, codeGen) : stepSlow(curRip);
-                if (slot.kind == FastOp::None) {
+                if (slot.kind >= FastOp::FusedAluRImmJcc) {
+                    last = stepSlow(curRip);
+                    tlbGen = mem_.tlbGeneration();
+                    codeGen = mem_.codeGeneration();
+                } else if (slot.kind != FastOp::None) {
+                    retired = execDecoded(slot, tlbGen, codeGen, last);
+                } else {
+                    last = stepSlow(curRip);
                     tlbGen = mem_.tlbGeneration();
                     codeGen = mem_.codeGeneration();
                 }
             } else {
                 cacheMisses_++;
-                if (tryPopulateCache(curRip, codeGen, tlbGen, slot)) {
-                    last = execDecoded(slot, tlbGen, codeGen);
+                if (tryPopulateCache(curRip, codeGen, tlbGen, slot, /*allowFusion=*/false)) {
+                    retired = execDecoded(slot, tlbGen, codeGen, last);
                 } else {
                     last = stepSlow(curRip);
                     tlbGen = mem_.tlbGeneration();
                     codeGen = mem_.codeGeneration();
                 }
             }
+            executed += retired;
         } else {
             last = stepSlow(curRip);
             tlbGen = mem_.tlbGeneration();
             codeGen = mem_.codeGeneration();
+            ++executed;
         }
-        ++executed;
         if (last == StepOutcome::Halted || last == StepOutcome::Fault || last == StepOutcome::Breakpoint) {
             break;
         }
