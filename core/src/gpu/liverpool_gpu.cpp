@@ -439,17 +439,48 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                 i32 scMinX = 0, scMinY = 0, scMaxX = static_cast<i32>(fbWidth_) - 1, scMaxY = static_cast<i32>(fbHeight_) - 1;
                 computeScissorLocked(scMinX, scMinY, scMaxX, scMaxY);
                 const u32 blendMode = (flags & 4u) ? 2u : ((flags & 2u) ? 1u : (contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u));
+                const bool bilinear = (flags & 8u) != 0;
                 const u32 srcW = u1 > u0 ? (u1 - u0) : 1u;
                 const u32 srcH = v1 > v0 ? (v1 - v0) : 1u;
                 const u32* tex = rowScratch_.data();
 
+                auto sampleBilinear = [&](f32 fu, f32 fv) -> u32 {
+                    fu = std::clamp(fu, static_cast<f32>(u0), static_cast<f32>(std::min(texW - 1, u1 > 0 ? u1 - 1 : 0)));
+                    fv = std::clamp(fv, static_cast<f32>(v0), static_cast<f32>(std::min(texH - 1, v1 > 0 ? v1 - 1 : 0)));
+                    u32 ix0 = static_cast<u32>(fu), iy0 = static_cast<u32>(fv);
+                    u32 ix1 = std::min(texW - 1, ix0 + 1u), iy1 = std::min(texH - 1, iy0 + 1u);
+                    f32 fx = fu - static_cast<f32>(ix0), fy = fv - static_cast<f32>(iy0);
+                    u32 c00 = tex[static_cast<std::size_t>(iy0) * texW + ix0];
+                    u32 c10 = tex[static_cast<std::size_t>(iy0) * texW + ix1];
+                    u32 c01 = tex[static_cast<std::size_t>(iy1) * texW + ix0];
+                    u32 c11 = tex[static_cast<std::size_t>(iy1) * texW + ix1];
+                    auto ch = [&](int sh) -> u32 {
+                        f32 v00 = static_cast<f32>((c00 >> sh) & 0xFFu);
+                        f32 v10 = static_cast<f32>((c10 >> sh) & 0xFFu);
+                        f32 v01 = static_cast<f32>((c01 >> sh) & 0xFFu);
+                        f32 v11 = static_cast<f32>((c11 >> sh) & 0xFFu);
+                        f32 top = v00 + (v10 - v00) * fx;
+                        f32 bot = v01 + (v11 - v01) * fx;
+                        return static_cast<u32>(std::clamp(top + (bot - top) * fy, 0.0f, 255.0f));
+                    };
+                    return ch(0) | (ch(8) << 8) | (ch(16) << 16) | (ch(24) << 24);
+                };
+
                 for (i32 y = std::max(y0, scMinY); y <= std::min(y1 - 1, scMaxY); ++y) {
                     u32 ty = std::min(texH - 1, v0 + static_cast<u32>(((y - y0) * static_cast<i32>(srcH)) / dy));
+                    f32 fv = static_cast<f32>(v0) + (static_cast<f32>(y - y0) + 0.5f) * static_cast<f32>(srcH) / static_cast<f32>(dy) - 0.5f;
                     const u32* trow = tex + static_cast<std::size_t>(ty) * texW;
                     u32* fbRow = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
                     for (i32 x = std::max(x0, scMinX); x <= std::min(x1 - 1, scMaxX); ++x) {
-                        u32 tx = std::min(texW - 1, u0 + static_cast<u32>(((x - x0) * static_cast<i32>(srcW)) / dx));
-                        u32 sample = modulateColor(trow[tx], tint);
+                        u32 rawTex;
+                        if (bilinear) {
+                            f32 fu = static_cast<f32>(u0) + (static_cast<f32>(x - x0) + 0.5f) * static_cast<f32>(srcW) / static_cast<f32>(dx) - 0.5f;
+                            rawTex = sampleBilinear(fu, fv);
+                        } else {
+                            u32 tx = std::min(texW - 1, u0 + static_cast<u32>(((x - x0) * static_cast<i32>(srcW)) / dx));
+                            rawTex = trow[tx];
+                        }
+                        u32 sample = modulateColor(rawTex, tint);
                         if (((sample >> 24) & 0xFFu) == 0) continue;
                         fbRow[x] = blendPixel(fbRow[x], sample, blendMode);
                     }
@@ -482,7 +513,22 @@ void LiverpoolGpu::executeDrawAuto(u32 vertexCount, u32 primitiveType) {
     const GpuVertex* verts = vertexScratch_.data();
 
     stats_.drawCalls++;
-    if (primitiveType == 2u /* DI_PT_LINELIST */) {
+    if (primitiveType == 1u /* DI_PT_POINTLIST */) {
+        i32 scMinX = 0, scMinY = 0, scMaxX = static_cast<i32>(fbWidth_) - 1, scMaxY = static_cast<i32>(fbHeight_) - 1;
+        computeScissorLocked(scMinX, scMinY, scMaxX, scMaxY);
+        f32 hw = static_cast<f32>(fbWidth_) * 0.5f, hh = static_cast<f32>(fbHeight_) * 0.5f;
+        const u32 blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;
+        for (u32 i = 0; i < vertexCount; ++i) {
+            if (!std::isfinite(verts[i].x) || !std::isfinite(verts[i].y)) continue;
+            i32 px = static_cast<i32>((verts[i].x + 1.0f) * hw);
+            i32 py = static_cast<i32>((1.0f - verts[i].y) * hh);
+            if (px >= scMinX && px <= scMaxX && py >= scMinY && py <= scMaxY) {
+                std::size_t idx = static_cast<std::size_t>(py) * fbWidth_ + static_cast<std::size_t>(px);
+                backBuffer_[idx] = blendPixel(backBuffer_[idx], verts[i].colorRGBA, blendMode);
+            }
+            stats_.primitivesDrawn++;
+        }
+    } else if (primitiveType == 2u /* DI_PT_LINELIST */) {
         for (u32 i = 0; i + 1 < vertexCount; i += 2) {
             rasterizeLine(verts[i], verts[i + 1]);
             stats_.primitivesDrawn++;
@@ -492,11 +538,22 @@ void LiverpoolGpu::executeDrawAuto(u32 vertexCount, u32 primitiveType) {
             rasterizeLine(verts[i], verts[i + 1]);
             stats_.primitivesDrawn++;
         }
+    } else if (primitiveType == 5u /* DI_PT_TRIFAN */) {
+        for (u32 i = 1; i + 1 < vertexCount; ++i) {
+            rasterizeTriangle(verts[0], verts[i], verts[i + 1], true);
+            stats_.primitivesDrawn++;
+        }
     } else if (primitiveType == 6u /* DI_PT_TRISTRIP */) {
         for (u32 i = 0; i + 2 < vertexCount; ++i) {
             if ((i & 1) == 0) rasterizeTriangle(verts[i], verts[i + 1], verts[i + 2], true);
             else rasterizeTriangle(verts[i + 1], verts[i], verts[i + 2], true);
             stats_.primitivesDrawn++;
+        }
+    } else if (primitiveType == 13u /* DI_PT_QUADLIST */) {
+        for (u32 i = 0; i + 3 < vertexCount; i += 4) {
+            rasterizeTriangle(verts[i], verts[i + 1], verts[i + 2], true);
+            rasterizeTriangle(verts[i], verts[i + 2], verts[i + 3], true);
+            stats_.primitivesDrawn += 2;
         }
     } else {
         // DI_PT_TRILIST (default = 4)

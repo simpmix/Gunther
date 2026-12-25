@@ -5,8 +5,8 @@
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v6.0.0-000000)
-![APK Size](https://img.shields.io/badge/APK%20size-3.63%20MiB-18181B)
+![Version](https://img.shields.io/badge/release-v6.1.0-000000)
+![APK Size](https://img.shields.io/badge/APK%20size-3.65%20MiB-18181B)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
@@ -53,23 +53,24 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layout, `.gstate` v2
 
 ---
 
-## Features & Highlights (`v6.0.0`)
+## Features & Highlights (`v6.1.0`)
 
-### Real Gaming Support (`v6.0.0`)
+### Real Gaming & Engine Upgrades (`v6.0.0` → `v6.1.0`)
 - **Cooperative Guest Multi-Threading (`GuestThread` / `Emulator::stepScheduler`):** Real `scePthreadCreate`/`Join`/`Detach`/`Exit`/`Once`/`Rename`, blocking mutexes (`Lock`/`Trylock`/`Unlock`), condvars (`Wait`/`Timedwait`/`Signal`/`Broadcast`), semaphores (`sceKernel*Sema`), and event flags (`sceKernel*EventFlag`) with per-thread stacks & TLS (`fs:[0]`).
-- **`/app0` Game Folder Loader & Fake-PKG Extractor:** `Emulator::loadGameDirectory()` parses `sce_sys/param.sfo`, mounts `/app0`, runs bounded `DT_INIT`, and boots `eboot.bin`/`eboot.elf`/`eboot.self` directly from disk; `extractFakePkgToDir()` unpacks plain unencrypted fake-PKG entries (refusing encrypted retail PKGs). Tap **`+ /APP0 DIR`** on `01 DECK` to mount extracted game folders.
-- **16 Orbis HLE Modules & Full Guest `FILE*` stdio:** Adds `libSceCommonDialog`, `libSceMsgDialog`, `libScePlayGo`, and `libSceNpManager`, VFS-backed `fopen`/`fread`/`fwrite`/`fseek`/`ftell`/`fgets`/`fprintf`, directory listing/mkdir/unlink/rename, and C/C++ runtime helpers (`strdup`, `strcasecmp`, `strtod`, `posix_memalign`, `__cxa_guard_*`).
-- **GPU Blending, Depth Control & Textured Sprites:** `CB_BLEND0_CONTROL` (opaque/alpha/additive glow), explicit `DB_DEPTH_CONTROL` override, `IT_DRAW_INDEX_OFFSET_2`, `IT_DRAW_SOLID_RECT`, and `IT_DRAW_TEX_QUAD` (RGBA8888 tinted sprites/fonts/particles).
+- **`/app0` Game Folder Loader, `DT_INIT_ARRAY` & Fake-PKG Extractor:** `Emulator::loadGameDirectory()` parses `sce_sys/param.sfo`, mounts `/app0`, runs bounded `DT_INIT` and up to 64 **`DT_INIT_ARRAY`** C++ constructors, and boots `eboot.bin`/`eboot.elf`/`eboot.self` directly from disk; `extractFakePkgToDir()` unpacks plain unencrypted fake-PKG entries (refusing encrypted retail PKGs). Tap **`+ /APP0 DIR`** on `01 DECK` to mount extracted game folders.
+- **16 Orbis HLE Modules, Guest `FILE*` stdio & `qsort`/`bsearch`:** Adds `libSceCommonDialog`, `libSceMsgDialog`, `libScePlayGo`, and `libSceNpManager`, VFS-backed `fopen`/`fread`/`fwrite`/`fseek`/`ftell`/`fgets`/`fputs`/`fputc`/`fprintf`, `sceKernelGetdents`/`sceKernelFstat`/`sceKernelGetModuleInfo`, real guest-comparator `qsort`/`bsearch`, directory ops (`mkdir`/`unlink`/`rename`), and C/C++ runtime helpers (`strdup`, `strcasecmp`, `strtod`, `posix_memalign`, `__cxa_guard_*`).
+- **GPU Blending, Bilinear Sprites & Depth Control:** `CB_BLEND0_CONTROL` (opaque/alpha/additive glow), explicit `DB_DEPTH_CONTROL` override, `IT_DRAW_INDEX_OFFSET_2`, `DI_PT_POINTLIST`/`DI_PT_TRIFAN`/`DI_PT_QUADLIST`, `IT_DRAW_SOLID_RECT`, and `IT_DRAW_TEX_QUAD` (RGBA8888 tinted sprites with optional **bilinear filtering** via `flags & 8`).
+- **`.gstate` v3 Multi-Threaded Save States:** Persists `GuestThread` scheduler state, blocking mutexes, semaphores, and event flags with CRC32C verification (keeps full backward compatibility loading `v1` and `v2`).
 
 ### Performance & ARM64 Compatibility
-- **Lean Native Release (`3.63 MiB` APK / `3,810,071 bytes`):** Built with `-O3 -DNDEBUG -fomit-frame-pointer -fno-rtti -fno-exceptions` and R8 shrinking. `libgunther.so` is `349,647 B` compressed (`860,840 B` raw) on `arm64-v8a` and `368,405 B` compressed (`970,280 B` raw) on `x86_64`.
+- **Lean Native Release (`3.65 MiB` APK / `3,829,467 bytes`):** Built with `-O3 -DNDEBUG -fomit-frame-pointer -fno-rtti -fno-exceptions` and R8 shrinking. `libgunther.so` is `358,968 B` compressed (`882,984 B` raw) on `arm64-v8a` and `378,255 B` compressed (`998,744 B` raw) on `x86_64`.
 - **Direct-Slot-Chained 8K Super-Cache (`DecodedInst::nextHint`):** Direct-mapped pre-decoded cache with exact per-page SMC invalidation, zero-dirty-write chained `nextHint` pointers (eliminating per-op hashing on tight loops), 64-instruction burst loop, `kEvenParity[256]`, and slice-cached `tlbLookupFast`.
 - **Peephole Super-Instruction Fusion:** Fuses `ALU/TEST/INC/DEC + Jcc` pairs into single cached dispatches (`FusedAluRImmJcc`, `FusedAluRRJcc`, `FusedTestRRJcc`, `FusedIncDecRJcc`), eliminating **1.26M** dispatches on `orbis_selftest.elf`, with expanded IR coverage (`CDQ`/`CQO`, `XCHG`, `XORPS`/`XORPD`/`PXOR`, `MOVAPS`/`MOVUPS`/`MOVDQA`/`MOVDQU`, `CVTSI2SS/SD`, `CVTTSS/SD2SI`, `UCOMISS/SD`).
 - **ARM64 / Snapdragon / Dimensity Compatibility Layer (`core/include/gunther/cpu/arm64_compat.h`):** Runtime `getauxval(AT_HWCAP)` ISA detection (`NEON`, `CRC32`, `LSE`, `AES`, `FP16`, `DOTPROD`, `SVE`, core count, tier label `FLAGSHIP` / `HIGH` / `STD`), 4× unrolled 128-bit NEON framebuffer clears (`vst1q_u32`), NEON `vqtbl1q_u8` `BGRA→RGBA` row swizzles, and runtime-guarded ARMv8 hardware CRC32C (`__builtin_arm_crc32cd`).
 - **Analytic HD Rasterizer & Zero-Wait Presenter:** Half-space analytic scanline clipping `[xL, xR]` with flat-shaded fast paths, incremental `z`/`r`/`g`/`b` stepping, hoisted frustum checks, and zero-lock TLB `VideoOut` reads for **`540p` / `720p` / `1080p` HD**. Frames present via `frameCv_.notify_one()` (no `4 ms` polling) with hybrid OS-sleep + `1.5 ms` `yield()` tail frame pacing.
 
 ### Benchmarks (`v4.0.0` → `v5.0.0` → `v5.1.0`)
-Verified with **105/105** passing host C++20 tests (`gunther_tests`). All three versions below were benchmarked back-to-back in the same run (Clang 23.1.8 `-O3`, identical host clock/thermals):
+Verified with **109/109** passing host C++20 tests (`gunther_tests`). Latest `v6.1.0` host test-suite peaks (Clang 23.1.8 `-O3`): **`orbis_selftest.elf` `50.80 MIPS` (`127.0 FPS`)**, **`orbis_plasma.elf` `36.03 MIPS` (`90.1 FPS`)**, **`orbis_starfield.elf` `6,151.7 FPS`**, and **`orbis_cube.elf` `4,359.7 FPS`**. Prior 3-way same-run progression (`v4.0.0` → `v5.0.0` → `v5.1.0`):
 
 | Homebrew ELF | Workload | `v4.0.0` | `v5.0.0` (Cache ON) | `v5.1.0` (Fused + Analytic Scanline) | vs `v4.0.0` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -112,10 +113,10 @@ Verified with **105/105** passing host C++20 tests (`gunther_tests`). All three 
 
 ## Installing on Android
 
-1. Download the latest release APK from [GitHub Releases](https://github.com/simpmix/Gunther/releases), or build `v6.0.0` (`3.63 MiB`) from source below.
+1. Download **`Gunther-PS4-Android-v6.1.0.apk`** (`3.65 MiB`) from [GitHub Releases](https://github.com/simpmix/Gunther/releases/latest), or build from source below.
 2. Install on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`) via your file manager or ADB:
    ```bash
-   adb install -r app/build/outputs/apk/release/app-release.apk
+   adb install -r Gunther-PS4-Android-v6.1.0.apk
    ```
 3. Launch **`ZERO-VECTOR`** (`BREW00005`) or any bundled demo immediately, tap **`+ /APP0 DIR`** to mount an extracted unencrypted Orbis game folder (`eboot.bin` + `sce_sys/param.sfo`), or tap **`LOAD BIN / PKG`** to launch an `.elf`/`.self` or extract/inspect an unencrypted fake `.pkg`.
 

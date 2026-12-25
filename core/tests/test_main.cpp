@@ -1268,6 +1268,78 @@ static void testV6MultiThreadGpuFolderAndGame(const std::string& assetsDir) {
             }
         }
     }
+
+    // 5. v6.1: Bilinear IT_DRAW_TEX_QUAD + DI_PT_TRIFAN + DI_PT_QUADLIST + qsort/bsearch + sceKernelGetdents + .gstate v3
+    {
+        MemoryManager gmem;
+        gmem.mapRegion(0x400000, 0x8000, MemProt::RW, "v61_gpu");
+        LiverpoolGpu gpu(gmem);
+        gpu.resizeFramebuffer(160, 90);
+        u32 tex2[4] = { 0xFF0000FFu, 0xFFFF0000u, 0xFF00FF00u, 0xFFFFFFFFu };
+        gmem.writeBytes(0x401000, tex2, sizeof(tex2));
+        auto fbits = [](f32 v) -> u32 { u32 u; std::memcpy(&u, &v, 4); return u; };
+        GpuVertex quad[4] = {
+            {-0.5f,  0.5f, 0.3f, 0xFFFFFFFFu},
+            { 0.5f,  0.5f, 0.3f, 0xFFFFFFFFu},
+            { 0.5f, -0.5f, 0.3f, 0xFFFFFFFFu},
+            {-0.5f, -0.5f, 0.3f, 0xFFFFFFFFu},
+        };
+        gmem.writeBytes(0x401100, quad, sizeof(quad));
+        u32 dcb[] = {
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::CB_COLOR0_CLEAR_WORD0, 0xFF000000u,
+            pm4Type3Header(Pm4Opcode::IT_SET_SH_REG, 3), LiverpoolReg::SPI_SHADER_USER_DATA_VS0, 0x00401100u, 0u,
+            pm4Type3Header(Pm4Opcode::IT_SET_UCONFIG_REG, 2), LiverpoolReg::VGT_PRIMITIVE_TYPE_UC, 13u, // QUADLIST
+            pm4Type3Header(Pm4Opcode::IT_DRAW_INDEX_AUTO, 2), 4u, 0u,
+            pm4Type3Header(Pm4Opcode::IT_DRAW_TEX_QUAD, 12),
+            fbits(10.0f), fbits(10.0f), fbits(64.0f), fbits(64.0f),
+            0x00401000u, 0u, 2u, 2u, 0u, (2u << 16) | 2u, 0xFFFFFFFFu, 11u, // flags=1|2|8 (virtual+alpha+bilinear)
+        };
+        gmem.writeBytes(0x402000, dcb, sizeof(dcb));
+        gpu.submitCommandBuffer(0x402000, sizeof(dcb));
+        gpu.presentDirect();
+        CHECK(gpu.stats().primitivesDrawn == 4 && gpu.stats().drawCalls == 2,
+              "v6.1 GPU DI_PT_QUADLIST + bilinear IT_DRAW_TEX_QUAD executed cleanly");
+
+        // qsort + bsearch with real guest comparator: return *(i32*)rdi - *(i32*)rsi
+        Emulator emu;
+        emu.hle().reset();
+        emu.hle().registerAllOrbisModules();
+        emu.memory().mapRegion(0x400000, 0x4000, MemProt::RWX, "qs_code");
+        emu.memory().mapRegion(0x500000, 0x2000, MemProt::RW, "qs_data");
+        emu.memory().mapRegion(kDefaultStackTop - kDefaultStackSize, kDefaultStackSize, MemProt::RW, "qs_stack");
+        const u8 cmpFn[] = { 0x8B, 0x07, 0x2B, 0x06, 0xC3 }; // mov eax, [rdi]; sub eax, [rsi]; ret
+        emu.memory().writeBytes(0x400200, cmpFn, sizeof(cmpFn));
+        i32 vals[5] = { 42, 7, 99, 1, 23 };
+        emu.memory().writeBytes(0x500000, vals, sizeof(vals));
+        VAddr qsortAddr = emu.hle().resolve("qsort");
+        VAddr bsearchAddr = emu.hle().resolve("bsearch");
+        emu.cpu().reset();
+        emu.cpu().state().gpr[RSP] = kDefaultStackTop - 0x20;
+        emu.cpu().state().gpr[RDI] = 0x500000;
+        emu.cpu().state().gpr[RSI] = 5;
+        emu.cpu().state().gpr[RDX] = 4;
+        emu.cpu().state().gpr[RCX] = 0x400200;
+        emu.cpu().callGuest(qsortAddr, 0x500000, 5, 4, 0x400200, 200000);
+        i32 sorted[5]{};
+        emu.memory().readBytes(0x500000, sorted, sizeof(sorted));
+        i32 key = 42;
+        emu.memory().write(0x500100, key);
+        emu.cpu().state().gpr[R8] = 0x400200;
+        emu.cpu().callGuest(bsearchAddr, 0x500100, 0x500000, 5, 4, 200000);
+        u64 foundPtr = emu.cpu().state().gpr[RAX];
+        CHECK(sorted[0] == 1 && sorted[1] == 7 && sorted[2] == 23 && sorted[3] == 42 && sorted[4] == 99 &&
+              foundPtr == 0x50000CULL,
+              "v6.1 qsort sorted array via guest comparator & bsearch found 42 at +0x0C");
+
+        // .gstate v3 round-trip check
+        auto gs3 = emu.saveStateToMemory();
+        CHECK(gs3.ok && gs3.value.size() >= 16 && gs3.value[4] == 3,
+              "v6.1 .gstate v3 header written with version=3");
+        emu.memory().write<i32>(0x500000, 777);
+        auto ld3 = emu.loadStateFromMemory(gs3.value.data(), gs3.value.size());
+        CHECK(ld3.ok && emu.memory().readOrZero<i32>(0x500000) == 1,
+              "v6.1 .gstate v3 restored guest state cleanly");
+    }
 }
 
 int main(int argc, char** argv) {

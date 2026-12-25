@@ -30,9 +30,11 @@ constexpr u64 kDtSymTab   = 6;
 constexpr u64 kDtRela     = 7;
 constexpr u64 kDtRelaSz   = 8;
 constexpr u64 kDtStrSz    = 10;
-constexpr u64 kDtInit     = 12;
-constexpr u64 kDtFini     = 13;
-constexpr u64 kDtJmpRel   = 23;
+constexpr u64 kDtInit        = 12;
+constexpr u64 kDtFini        = 13;
+constexpr u64 kDtJmpRel      = 23;
+constexpr u64 kDtInitArray   = 25;
+constexpr u64 kDtInitArraySz = 27;
 
 // Orbis-specific dynamic tags
 constexpr u64 kDtSceImportLib    = 0x61000013ULL;
@@ -82,6 +84,8 @@ struct ParsedDynamic {
     u64 relaSz = 0;
     u64 initAddr = 0;
     u64 finiAddr = 0;
+    u64 initArrayAddr = 0;
+    u64 initArraySz = 0;
     std::vector<u32> neededOffsets;
 };
 
@@ -117,6 +121,8 @@ ParsedDynamic parseDynamicTable(const u8* elf, std::size_t size, const ElfProgra
             case kDtSceRelaSz: pd.isOrbis = true; pd.relaSz = val; break;
             case kDtInit: pd.initAddr = val; break;
             case kDtFini: pd.finiAddr = val; break;
+            case kDtInitArray: pd.initArrayAddr = val; break;
+            case kDtInitArraySz: pd.initArraySz = val; break;
             default: break;
         }
     }
@@ -482,6 +488,8 @@ Result<LoadedModule> loadElfIntoMemory(const u8* data, std::size_t size,
         auto pd = parseDynamicTable(elf.data(), elf.size(), *dynPh);
         mod.initAddr = pd.initAddr ? (loadBias + pd.initAddr) : 0;
         mod.finiAddr = pd.finiAddr ? (loadBias + pd.finiAddr) : 0;
+        mod.initArrayAddr = pd.initArrayAddr ? (loadBias + pd.initArrayAddr) : 0;
+        mod.initArraySize = pd.initArraySz;
 
         bool okStr = false, okSym = false, okJmp = false, okRela = false;
         std::size_t strOff = 0, strSz = static_cast<std::size_t>(pd.strSz);

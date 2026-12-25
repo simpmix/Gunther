@@ -940,6 +940,72 @@ void registerLibSceLibcInternal(HleRegistry& reg) {
         cpu.gpr[RAX] = 0;
     });
     reg.registerFunc(kMod, "__cxa_guard_abort", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    reg.registerFunc(kMod, "qsort", [](HleContext& ctx, CpuState& cpu) {
+        // Guest-comparator in-place sort (insertion/shell hybrid — avoids stack explosion in guest callbacks)
+        VAddr base = cpu.gpr[RDI];
+        u64 count = std::min<u64>(cpu.gpr[RSI], 4096);
+        u64 elemSz = cpu.gpr[RDX];
+        VAddr compar = cpu.gpr[RCX];
+        if (base == 0 || compar == 0 || elemSz == 0 || elemSz > 4096 || count < 2) return;
+        std::vector<u8> tmpA(static_cast<std::size_t>(elemSz));
+        std::vector<u8> tmpB(static_cast<std::size_t>(elemSz));
+        for (u64 gap = count / 2; gap > 0; gap /= 2) {
+            for (u64 i = gap; i < count; ++i) {
+                for (u64 j = i; j >= gap; j -= gap) {
+                    VAddr pa = base + (j - gap) * elemSz;
+                    VAddr pb = base + j * elemSz;
+                    ctx.cpu.callGuest(compar, pa, pb, 0, 0, 50000);
+                    i32 cmp = static_cast<i32>(ctx.cpu.state().gpr[RAX]);
+                    if (cmp <= 0) break;
+                    if (!ctx.mem.readBytes(pa, tmpA.data(), tmpA.size()) ||
+                        !ctx.mem.readBytes(pb, tmpB.data(), tmpB.size())) return;
+                    ctx.mem.writeBytes(pa, tmpB.data(), tmpB.size());
+                    ctx.mem.writeBytes(pb, tmpA.data(), tmpA.size());
+                }
+            }
+        }
+    });
+    reg.registerFunc(kMod, "bsearch", [](HleContext& ctx, CpuState& cpu) {
+        VAddr key = cpu.gpr[RDI];
+        VAddr base = cpu.gpr[RSI];
+        u64 count = cpu.gpr[RDX];
+        u64 elemSz = cpu.gpr[RCX];
+        VAddr compar = cpu.gpr[R8];
+        if (key == 0 || base == 0 || compar == 0 || elemSz == 0 || count == 0) { cpu.gpr[RAX] = 0; return; }
+        u64 lo = 0, hi = count;
+        while (lo < hi) {
+            u64 mid = lo + (hi - lo) / 2;
+            VAddr pm = base + mid * elemSz;
+            ctx.cpu.callGuest(compar, key, pm, 0, 0, 50000);
+            i32 cmp = static_cast<i32>(ctx.cpu.state().gpr[RAX]);
+            if (cmp == 0) { cpu.gpr[RAX] = pm; return; }
+            if (cmp < 0) hi = mid;
+            else lo = mid + 1;
+        }
+        cpu.gpr[RAX] = 0;
+    });
+    reg.registerFunc(kMod, "fputs", [](HleContext& ctx, CpuState& cpu) {
+        std::string s = ctx.mem.readCString(cpu.gpr[RDI], 65536);
+        auto it = ctx.stdioFiles.find(cpu.gpr[RSI]);
+        if (it == ctx.stdioFiles.end() || it->second.fd == 1 || it->second.fd == 2) {
+            std::lock_guard<std::mutex> lock(ctx.ioMutex);
+            ctx.stdoutBuffer += s;
+        } else {
+            ctx.vfs.write(it->second.fd, reinterpret_cast<const u8*>(s.data()), s.size());
+        }
+        cpu.gpr[RAX] = static_cast<u64>(s.size());
+    });
+    reg.registerFunc(kMod, "fputc", [](HleContext& ctx, CpuState& cpu) {
+        u8 ch = static_cast<u8>(cpu.gpr[RDI] & 0xFFu);
+        auto it = ctx.stdioFiles.find(cpu.gpr[RSI]);
+        if (it == ctx.stdioFiles.end() || it->second.fd == 1 || it->second.fd == 2) {
+            std::lock_guard<std::mutex> lock(ctx.ioMutex);
+            ctx.stdoutBuffer.push_back(static_cast<char>(ch));
+        } else {
+            ctx.vfs.write(it->second.fd, &ch, 1);
+        }
+        cpu.gpr[RAX] = ch;
+    });
 }
 
 void registerLibSceSaveData(HleRegistry& reg) {

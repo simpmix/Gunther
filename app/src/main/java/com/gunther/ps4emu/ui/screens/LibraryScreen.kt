@@ -827,7 +827,7 @@ private fun CartridgeSleeve(
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             ) {
                 Text(
-                    text = "%02d".format(indexNum),
+                    text = if (item.isGameDir) "PLAYABLE" else "%02d".format(indexNum),
                     style = MonoTabularStyle,
                     color = VoidBlack,
                     fontSize = 8.sp,

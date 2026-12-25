@@ -513,10 +513,21 @@ Result<void> Emulator::loadGameDirectory(const std::string& dirPath) {
         loadedApp0Dir_.clear();
         return res;
     }
-    // Run DT_INIT constructor if present (bounded safely so faulty constructors never hang)
+    // Run DT_INIT & DT_INIT_ARRAY constructors if present (bounded safely so faulty constructors never hang)
     if (mainModule_.initAddr != 0) {
         LOG_INFO("emu", "Executing DT_INIT at %s", toHex(mainModule_.initAddr).c_str());
         cpu_.callGuest(mainModule_.initAddr, 0, 0, 0, 0, 200000);
+    }
+    if (mainModule_.initArrayAddr != 0 && mainModule_.initArraySize >= 8) {
+        u64 count = std::min<u64>(mainModule_.initArraySize / 8u, 64u);
+        for (u64 i = 0; i < count; ++i) {
+            VAddr fn = 0;
+            if (mem_.read(mainModule_.initArrayAddr + i * 8u, fn) && fn != 0 && fn != ~0ULL) {
+                LOG_INFO("emu", "Executing DT_INIT_ARRAY[%llu] at %s",
+                         static_cast<unsigned long long>(i), toHex(fn).c_str());
+                cpu_.callGuest(fn, 0, 0, 0, 0, 200000);
+            }
+        }
     }
     LOG_INFO("emu", "Mounted /app0 -> %s [%s / %s]", dirPath.c_str(), displayName.c_str(), titleId.c_str());
     return Result<void>::success();
@@ -1171,6 +1182,7 @@ namespace {
 constexpr u32 kSaveMagic = 0x54534E47u; // "GNST"
 constexpr u32 kSaveVersionV1 = 1;
 constexpr u32 kSaveVersionV2 = 2;
+constexpr u32 kSaveVersionV3 = 3;
 
 void appendBytes(std::vector<u8>& out, const void* ptr, std::size_t len) {
     const auto* b = static_cast<const u8*>(ptr);
@@ -1205,7 +1217,7 @@ Result<std::vector<u8>> Emulator::saveStateUnsafeLocked() const {
 
     // Header: magic (4), version (4), payloadSize (4), crc32c (4) -> filled at end
     u32 magic = kSaveMagic;
-    u32 ver = kSaveVersionV2;
+    u32 ver = kSaveVersionV3;
     u32 payloadSize = 0;
     u32 checksum = 0;
     appendBytes(out, &magic, 4);
@@ -1362,6 +1374,74 @@ Result<std::vector<u8>> Emulator::saveStateUnsafeLocked() const {
         appendBytes(out, &ev, 8);
     }
 
+    // v3 extension: GuestThread scheduler, blocking mutexes, cond waiters, semaphores, event flags
+    appendBytes(out, &ctx_.activeTid, 4);
+    appendBytes(out, &ctx_.nextTid, 4);
+    appendBytes(out, &ctx_.nextSemaId, 4);
+    appendBytes(out, &ctx_.nextEventFlagId, 4);
+    u32 threadCount = static_cast<u32>(ctx_.threads.size());
+    appendBytes(out, &threadCount, 4);
+    for (const auto& t : ctx_.threads) {
+        appendBytes(out, &t.tid, 4);
+        appendStr(out, t.name);
+        u8 st = static_cast<u8>(t.status);
+        u8 det = t.detached ? 1 : 0;
+        appendBytes(out, &st, 1);
+        appendBytes(out, &det, 1);
+        const CpuState& tcpu = (t.tid == ctx_.activeTid) ? cs : t.cpu;
+        appendBytes(out, tcpu.gpr.data(), sizeof(tcpu.gpr));
+        appendBytes(out, &tcpu.rip, 8);
+        appendBytes(out, &tcpu.rflags, 8);
+        appendBytes(out, &tcpu.fsBase, 8);
+        appendBytes(out, &tcpu.gsBase, 8);
+        appendBytes(out, tcpu.xmm.data(), sizeof(tcpu.xmm));
+        appendBytes(out, &tcpu.mxcsr, 4);
+        appendBytes(out, &t.stackBase, 8);
+        appendBytes(out, &t.stackSize, 8);
+        appendBytes(out, &t.tlsBase, 8);
+        appendBytes(out, &t.exitValue, 8);
+        appendBytes(out, &t.sleepUntilUs, 8);
+        appendBytes(out, &t.waitAddr, 8);
+        appendBytes(out, &t.waitAuxAddr, 8);
+        appendBytes(out, &t.waitHandle, 4);
+        appendBytes(out, &t.waitCount, 4);
+        appendBytes(out, &t.waitPattern, 8);
+        appendBytes(out, &t.waitMode, 4);
+        appendBytes(out, &t.waitOutPtr, 8);
+    }
+    u32 gMtxCount = static_cast<u32>(ctx_.mutexes.size());
+    appendBytes(out, &gMtxCount, 4);
+    for (const auto& [addr, m] : ctx_.mutexes) {
+        appendBytes(out, &addr, 8);
+        appendBytes(out, &m.ownerTid, 4);
+        appendBytes(out, &m.lockCount, 4);
+        u32 wc = static_cast<u32>(m.waiters.size());
+        appendBytes(out, &wc, 4);
+        for (i32 wt : m.waiters) appendBytes(out, &wt, 4);
+    }
+    u32 semaCount = static_cast<u32>(ctx_.semaphores.size());
+    appendBytes(out, &semaCount, 4);
+    for (const auto& [id, s] : ctx_.semaphores) {
+        appendBytes(out, &id, 4);
+        appendStr(out, s.name);
+        appendBytes(out, &s.count, 4);
+        appendBytes(out, &s.maxCount, 4);
+        u32 wc = static_cast<u32>(s.waiters.size());
+        appendBytes(out, &wc, 4);
+        for (i32 wt : s.waiters) appendBytes(out, &wt, 4);
+    }
+    u32 evfCount = static_cast<u32>(ctx_.eventFlags.size());
+    appendBytes(out, &evfCount, 4);
+    for (const auto& [id, ef] : ctx_.eventFlags) {
+        appendBytes(out, &id, 4);
+        appendStr(out, ef.name);
+        appendBytes(out, &ef.pattern, 8);
+        appendBytes(out, &ef.attr, 4);
+        u32 wc = static_cast<u32>(ef.waiters.size());
+        appendBytes(out, &wc, 4);
+        for (i32 wt : ef.waiters) appendBytes(out, &wt, 4);
+    }
+
     // Finalize payload length & CRC32C checksum
     payloadSize = static_cast<u32>(out.size() - 16);
     checksum = crc32c(out.data() + 16, payloadSize);
@@ -1393,11 +1473,11 @@ Result<void> Emulator::loadStateFromMemory(const u8* data, std::size_t size) {
     if (!consumeBytes(data, size, off, &magic, 4) || !consumeBytes(data, size, off, &ver, 4)) {
         return Result<void>::failure("Truncated save-state header");
     }
-    if (magic != kSaveMagic || (ver != kSaveVersionV1 && ver != kSaveVersionV2)) {
+    if (magic != kSaveMagic || (ver != kSaveVersionV1 && ver != kSaveVersionV2 && ver != kSaveVersionV3)) {
         return Result<void>::failure("Incompatible save-state format or version");
     }
 
-    if (ver == kSaveVersionV2) {
+    if (ver >= kSaveVersionV2) {
         u32 payloadSize = 0, storedCrc = 0;
         if (!consumeBytes(data, size, off, &payloadSize, 4) || !consumeBytes(data, size, off, &storedCrc, 4)) {
             return Result<void>::failure("Truncated v2 save-state header");
@@ -1441,7 +1521,7 @@ Result<void> Emulator::loadStateFromMemory(const u8* data, std::size_t size) {
         return Result<void>::failure("Truncated memory header");
     }
 
-    if (ver == kSaveVersionV2) {
+    if (ver >= kSaveVersionV2) {
         u32 regionCount = 0;
         if (!consumeBytes(data, size, off, &regionCount, 4) || regionCount > 4096) {
             resumeWorkerIfWasRunning(wasRunning);
@@ -1510,7 +1590,7 @@ Result<void> Emulator::loadStateFromMemory(const u8* data, std::size_t size) {
             return Result<void>::failure("Truncated memory page index");
         }
         std::vector<u8> pg(kPageSize, 0);
-        if (ver == kSaveVersionV2) {
+        if (ver >= kSaveVersionV2) {
             u8 isZero = 0;
             if (!consumeBytes(data, size, off, &isZero, 1)) {
                 resumeWorkerIfWasRunning(wasRunning);
@@ -1540,7 +1620,7 @@ Result<void> Emulator::loadStateFromMemory(const u8* data, std::size_t size) {
     bool hasGpuSnap = false;
     HleStateSnapshot hleSnap;
     bool hasHleSnap = false;
-    if (ver == kSaveVersionV2) {
+    if (ver >= kSaveVersionV2) {
         auto failLoad = [&](const char* msg) -> Result<void> {
             resumeWorkerIfWasRunning(wasRunning);
             return Result<void>::failure(msg);
@@ -1684,6 +1764,99 @@ Result<void> Emulator::loadStateFromMemory(const u8* data, std::size_t size) {
         hasHleSnap = true;
     }
 
+    // Optional v3 scheduler/sync state
+    bool hasV3Threads = false;
+    i32 v3ActiveTid = 1, v3NextTid = 2, v3NextSema = 1, v3NextEvf = 1;
+    std::vector<GuestThread> v3Threads;
+    std::unordered_map<VAddr, GuestMutex> v3Mutexes;
+    std::unordered_map<i32, GuestSema> v3Semas;
+    std::unordered_map<i32, GuestEventFlag> v3Evfs;
+    if (ver >= kSaveVersionV3) {
+        auto failV3 = [&](const char* msg) -> Result<void> {
+            resumeWorkerIfWasRunning(wasRunning);
+            return Result<void>::failure(msg);
+        };
+        u32 tc = 0;
+        if (!consumeBytes(data, size, off, &v3ActiveTid, 4) ||
+            !consumeBytes(data, size, off, &v3NextTid, 4) ||
+            !consumeBytes(data, size, off, &v3NextSema, 4) ||
+            !consumeBytes(data, size, off, &v3NextEvf, 4) ||
+            !consumeBytes(data, size, off, &tc, 4) || tc > 256) {
+            return failV3("Corrupt v3 thread header");
+        }
+        v3Threads.reserve(tc);
+        for (u32 i = 0; i < tc; ++i) {
+            GuestThread t;
+            u8 st = 0, det = 0;
+            if (!consumeBytes(data, size, off, &t.tid, 4) ||
+                !consumeStr(data, size, off, t.name, 64) ||
+                !consumeBytes(data, size, off, &st, 1) ||
+                !consumeBytes(data, size, off, &det, 1) ||
+                !consumeBytes(data, size, off, t.cpu.gpr.data(), sizeof(t.cpu.gpr)) ||
+                !consumeBytes(data, size, off, &t.cpu.rip, 8) ||
+                !consumeBytes(data, size, off, &t.cpu.rflags, 8) ||
+                !consumeBytes(data, size, off, &t.cpu.fsBase, 8) ||
+                !consumeBytes(data, size, off, &t.cpu.gsBase, 8) ||
+                !consumeBytes(data, size, off, t.cpu.xmm.data(), sizeof(t.cpu.xmm)) ||
+                !consumeBytes(data, size, off, &t.cpu.mxcsr, 4) ||
+                !consumeBytes(data, size, off, &t.stackBase, 8) ||
+                !consumeBytes(data, size, off, &t.stackSize, 8) ||
+                !consumeBytes(data, size, off, &t.tlsBase, 8) ||
+                !consumeBytes(data, size, off, &t.exitValue, 8) ||
+                !consumeBytes(data, size, off, &t.sleepUntilUs, 8) ||
+                !consumeBytes(data, size, off, &t.waitAddr, 8) ||
+                !consumeBytes(data, size, off, &t.waitAuxAddr, 8) ||
+                !consumeBytes(data, size, off, &t.waitHandle, 4) ||
+                !consumeBytes(data, size, off, &t.waitCount, 4) ||
+                !consumeBytes(data, size, off, &t.waitPattern, 8) ||
+                !consumeBytes(data, size, off, &t.waitMode, 4) ||
+                !consumeBytes(data, size, off, &t.waitOutPtr, 8)) {
+                return failV3("Truncated v3 guest thread entry");
+            }
+            t.status = static_cast<GuestThreadStatus>(std::min<u8>(st, static_cast<u8>(GuestThreadStatus::Finished)));
+            t.detached = (det != 0);
+            v3Threads.push_back(std::move(t));
+        }
+        u32 mc = 0;
+        if (!consumeBytes(data, size, off, &mc, 4) || mc > 4096) return failV3("Corrupt v3 mutex count");
+        for (u32 i = 0; i < mc; ++i) {
+            VAddr addr = 0; GuestMutex m; u32 wc = 0;
+            if (!consumeBytes(data, size, off, &addr, 8) ||
+                !consumeBytes(data, size, off, &m.ownerTid, 4) ||
+                !consumeBytes(data, size, off, &m.lockCount, 4) ||
+                !consumeBytes(data, size, off, &wc, 4) || wc > 256) return failV3("Truncated v3 mutex");
+            for (u32 j = 0; j < wc; ++j) { i32 wt = 0; if (!consumeBytes(data, size, off, &wt, 4)) return failV3("Truncated v3 mutex waiter"); m.waiters.push_back(wt); }
+            v3Mutexes[addr] = std::move(m);
+        }
+        u32 sc = 0;
+        if (!consumeBytes(data, size, off, &sc, 4) || sc > 1024) return failV3("Corrupt v3 sema count");
+        for (u32 i = 0; i < sc; ++i) {
+            i32 id = 0; GuestSema s; u32 wc = 0;
+            if (!consumeBytes(data, size, off, &id, 4) ||
+                !consumeStr(data, size, off, s.name, 64) ||
+                !consumeBytes(data, size, off, &s.count, 4) ||
+                !consumeBytes(data, size, off, &s.maxCount, 4) ||
+                !consumeBytes(data, size, off, &wc, 4) || wc > 256) return failV3("Truncated v3 sema");
+            s.id = id;
+            for (u32 j = 0; j < wc; ++j) { i32 wt = 0; if (!consumeBytes(data, size, off, &wt, 4)) return failV3("Truncated v3 sema waiter"); s.waiters.push_back(wt); }
+            v3Semas[id] = std::move(s);
+        }
+        u32 ec = 0;
+        if (!consumeBytes(data, size, off, &ec, 4) || ec > 1024) return failV3("Corrupt v3 event flag count");
+        for (u32 i = 0; i < ec; ++i) {
+            i32 id = 0; GuestEventFlag ef; u32 wc = 0;
+            if (!consumeBytes(data, size, off, &id, 4) ||
+                !consumeStr(data, size, off, ef.name, 64) ||
+                !consumeBytes(data, size, off, &ef.pattern, 8) ||
+                !consumeBytes(data, size, off, &ef.attr, 4) ||
+                !consumeBytes(data, size, off, &wc, 4) || wc > 256) return failV3("Truncated v3 event flag");
+            ef.id = id;
+            for (u32 j = 0; j < wc; ++j) { i32 wt = 0; if (!consumeBytes(data, size, off, &wt, 4)) return failV3("Truncated v3 evf waiter"); ef.waiters.push_back(wt); }
+            v3Evfs[id] = std::move(ef);
+        }
+        hasV3Threads = true;
+    }
+
     mem_.restoreSnapshot(memSnap);
     cpu_.state() = cs;
     cpu_.state().faulted = false;
@@ -1691,6 +1864,18 @@ Result<void> Emulator::loadStateFromMemory(const u8* data, std::size_t size) {
     cpu_.state().faultReason.clear();
     if (hasGpuSnap) gpu_.restoreSnapshot(gpuSnap);
     if (hasHleSnap) ctx_.restoreSnapshot(hleSnap);
+    if (hasV3Threads) {
+        ctx_.activeTid = v3ActiveTid;
+        ctx_.nextTid = v3NextTid;
+        ctx_.nextSemaId = v3NextSema;
+        ctx_.nextEventFlagId = v3NextEvf;
+        ctx_.threads = std::move(v3Threads);
+        ctx_.mutexes = std::move(v3Mutexes);
+        ctx_.semaphores = std::move(v3Semas);
+        ctx_.eventFlags = std::move(v3Evfs);
+        ctx_.condWaiters.clear();
+        ctx_.activeThreadCount.store(ctx_.threads.empty() ? 1u : static_cast<u32>(ctx_.threads.size()), std::memory_order_relaxed);
+    }
     pad_.setLightBar(r, g, b);
     {
         std::lock_guard<std::mutex> lock(rewindMutex_);

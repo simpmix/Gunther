@@ -1,5 +1,15 @@
 # Changelog
 
+## [6.1.0] - 2026-12-25 — `DT_INIT_ARRAY`, `.gstate` v3, Bilinear Sprites, `qsort`/`bsearch` & Enemy Fire
+
+### Added & Improved
+- **`DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` C++ Constructor Boot (`elf_loader.cpp`, `emulator.cpp`):** Parses and executes up to 64 bounded `.init_array` global constructors when loading games, unlocking standard Clang/LLVM/OpenOrbis C++ binaries.
+- **`.gstate` v3 Multi-Threaded Save States (`emulator.cpp`):** Persists `GuestThread` scheduler state (`activeTid`, `nextTid`, stacks, TLS, wait descriptors), blocking mutexes, semaphores, and event flags with CRC32C verification (keeps full backward compatibility loading `v1` and `v2`).
+- **Expanded Libc & Kernel VFS Calls (`libkernel.cpp`, `libScePeripheralsAndLibc.cpp`):** Added real guest-comparator `qsort` and `bsearch`, `fputs`/`fputc`, `sceKernelGetdents` (FreeBSD/Orbis `dirent` records), `sceKernelFstat`, and `sceKernelGetModuleInfo`.
+- **GPU Bilinear Sprites & Extra Primitives (`liverpool_gpu.cpp`):** Added smooth bilinear filtering (`flags & 8`) on `IT_DRAW_TEX_QUAD` plus `DI_PT_POINTLIST`, `DI_PT_TRIFAN`, and `DI_PT_QUADLIST` primitive topologies.
+- **`ZERO-VECTOR` (`BREW00005`) & UI Polish:** Added enemy return plasma fire with player collision, damage SFX, red flash & rumble, plus crisp `PLAYABLE` micro-badges on `/app0` game cartridges in `01 DECK`.
+- **Verified (`109/109` tests, `0 failure(s)`):** `orbis_selftest.elf` hit **`50.80 MIPS` (`127.0 FPS`)**, `orbis_plasma.elf` **`36.03 MIPS` (`90.1 FPS`)**, `orbis_starfield.elf` **`6,151.7 FPS`**, and `orbis_cube.elf` **`4,359.7 FPS`** (Clang 23.1.8 `-O3`).
+
 ## [6.0.0] - 2026-12-25 — Playable Gaming Engine, Multi-Threading, `/app0` Folders & `ZERO-VECTOR`
 
 ### Added — Real Gaming Support (Unencrypted / Extracted Games & Homebrew)

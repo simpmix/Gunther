@@ -731,6 +731,51 @@ void registerLibKernel(HleRegistry& reg) {
             ctx.mem.readCString(cpu.gpr[RDI]), ctx.mem.readCString(cpu.gpr[RSI]))));
     });
     reg.registerFunc(kMod, "sceKernelSync", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelFstat", [](HleContext& ctx, CpuState& cpu) {
+        i32 fd = static_cast<i32>(cpu.gpr[RDI]);
+        VAddr stPtr = cpu.gpr[RSI];
+        i64 cur = ctx.vfs.lseek(fd, 0, SEEK_CUR);
+        i64 end = (cur >= 0) ? ctx.vfs.lseek(fd, 0, SEEK_END) : -1;
+        if (cur >= 0) ctx.vfs.lseek(fd, cur, SEEK_SET);
+        if (end < 0) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EBADF)); return; }
+        if (stPtr != 0) {
+            ctx.mem.zeroRange(stPtr, 120);
+            ctx.mem.write(stPtr + 8, static_cast<u16>(0100644));
+            ctx.mem.write(stPtr + 72, end);
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelGetdents", [](HleContext& ctx, CpuState& cpu) {
+        // (fd, buf, nbytes) - encodes FreeBSD/Orbis dirent records for /app0 or mounted path
+        std::string dirPath = ctx.mem.readCString(cpu.gpr[RDI]);
+        VAddr dst = cpu.gpr[RSI];
+        u64 cap = std::min<u64>(cpu.gpr[RDX], 65536);
+        auto entries = ctx.vfs.listDirectory(dirPath.empty() ? "/app0" : dirPath);
+        u64 off = 0;
+        u32 inode = 1;
+        for (const auto& e : entries) {
+            u16 namLen = static_cast<u16>(std::min<std::size_t>(e.name.size(), 255));
+            u16 recLen = static_cast<u16>((8u + namLen + 1u + 3u) & ~3u);
+            if (off + recLen > cap) break;
+            ctx.mem.zeroRange(dst + off, recLen);
+            ctx.mem.write(dst + off + 0, inode++);
+            ctx.mem.write(dst + off + 4, recLen);
+            ctx.mem.write(dst + off + 6, static_cast<u8>(e.isDir ? 4 : 8)); // DT_DIR=4, DT_REG=8
+            ctx.mem.write(dst + off + 7, static_cast<u8>(namLen));
+            ctx.mem.writeBytes(dst + off + 8, e.name.data(), namLen);
+            off += recLen;
+        }
+        cpu.gpr[RAX] = off;
+    });
+    reg.registerFunc(kMod, "sceKernelGetModuleInfo", [](HleContext& ctx, CpuState& cpu) {
+        VAddr infoPtr = cpu.gpr[RSI];
+        if (infoPtr != 0) {
+            ctx.mem.zeroRange(infoPtr, 160);
+            ctx.mem.write(infoPtr + 0, static_cast<u64>(160));
+            ctx.mem.writeCString(infoPtr + 8, "eboot.bin");
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
     reg.registerFunc(kMod, "scePthreadRwlockInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadRwlockRdlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadRwlockWrlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });

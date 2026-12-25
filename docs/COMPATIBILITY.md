@@ -28,6 +28,6 @@ Gunther focuses on clean-room accuracy, transparency, and verifiable homebrew ex
 | GCN 1.1 Shaders | **Cached Analyzer + Lifter** | Disassembles 13 encodings (incl. `SOPC`/`VOP3`) with FNV-1a analysis cache and lifts `SOP`/`VOP`/`VOP3`/`EXP` flows to GLSL 450; no full SPIR-V draw pipeline yet |
 | Vulkan 1.1+ Presentation | **Hardened** | Zero-wait `frameCv_` wake, swapchain-only resize reuse, bounded fence waits, `BLIT_SRC`/`DST` check, Linear/Nearest filter toggle, pure black letterbox, `ANativeWindow` fallback |
 | AAudio 48 kHz Stereo | **Hardened** | Lock-free SPSC ring buffer, fixed float mono (`param == 2`), atomic-safe reset, underrun exponential fade-out |
-| Save States & Rewind | **v2 + Rewind** | CRC32C-verified zero-page-compressed `.gstate` v2 (atomic write, v1 compat) + deduplicated Copy-on-Write Time-Travel Rewind Ring Buffer |
+| Save States & Rewind | **v3 + Rewind** | CRC32C-verified zero-page-compressed `.gstate` v3 (threads, mutexes, semaphores, event flags; atomic write, v1/v2 compat) + deduplicated Copy-on-Write Time-Travel Rewind Ring Buffer |
 | Diagnostics & Stability | **Flight Recorder** | Execution Watchdog, rolling 60-sample frame latency/MIPS profiler & dashed-target sparkline HUD, unresolved NID stub tracker, `A+`–`F` stability grade |
 | Commercial Encrypted Retail AAA | **Not Supported** | Gunther executes unencrypted/extracted games & homebrew only — no Sony DRM decryption keys, full GCN→SPIR-V shader compiler, or raw AArch64 JIT yet |

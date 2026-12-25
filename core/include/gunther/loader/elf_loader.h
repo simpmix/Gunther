@@ -51,6 +51,8 @@ struct LoadedModule {
     VAddr procParamAddr = 0;
     VAddr initAddr = 0;
     VAddr finiAddr = 0;
+    VAddr initArrayAddr = 0;
+    u64 initArraySize = 0;
     std::vector<std::string> neededLibs;
     std::vector<ElfProgramHeader> programHeaders;
     std::vector<ElfSymbolInfo> symbols;
