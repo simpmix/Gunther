@@ -95,6 +95,7 @@ struct TelemetrySnapshot {
     f32 p95FrameMs = 0.0f;
     f32 maxFrameMs = 0.0f;
     f32 onePctLowFps = 0.0f;
+    u32 activeThreads = 1;
     u64 guardedFaults = 0;
     u64 watchdogTriggers = 0;
 };
@@ -114,6 +115,9 @@ public:
     Result<void> loadElfMemory(const u8* data, std::size_t size, const std::string& displayName,
                                const std::string& titleId = "BREW00000");
     Result<void> loadElfFile(const std::string& path);
+    // Load an extracted unencrypted PS4 game/homebrew directory (mounts /app0, reads sce_sys/param.sfo, boots eboot.bin)
+    Result<void> loadGameDirectory(const std::string& dirPath);
+    const std::string& loadedApp0Dir() const { return loadedApp0Dir_; }
 
     // Register extra file into VFS /app0 (e.g., PARAM.SFO or asset bundled alongside homebrew)
     void registerAppFile(const std::string& guestPath, std::vector<u8> bytes);
@@ -178,6 +182,7 @@ private:
     void renderIdleBanner();
     void updateCpuSnapshotLocked();
     void recordFrameSample(f32 frameMs, f32 mips);
+    bool stepScheduler(u64& outMinSleepUs); // Returns false if all guest threads finished
     bool pauseWorkerAndWait(bool* outSettled = nullptr) const;
     void resumeWorkerIfWasRunning(bool wasRunning) const;
     Result<std::vector<u8>> saveStateUnsafeLocked() const;
@@ -194,6 +199,7 @@ private:
     HleContext ctx_;
     LoadedModule mainModule_{};
     std::vector<u8> loadedBinaryCopy_;
+    std::string loadedApp0Dir_;
     std::string loadedDisplayName_;
     std::string loadedTitleId_ = "BREW00000";
 

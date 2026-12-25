@@ -1591,6 +1591,859 @@ def build_orbis_starfield() -> bytes:
     return build_orbis_elf64(a, imports, needed)
 
 
+# ---------------------------------------------------------------------------
+# Game 5: ZERO-VECTOR (BREW00005) — Playable 60 FPS /app0 Arcade Shooter!
+# Uses: /app0 asset loading (sceKernelOpen/Read/Close), IT_DRAW_SOLID_RECT,
+#       IT_DRAW_TEX_QUAD (8x8 RGBA ship sprite!), CB_BLEND0_CONTROL additive
+#       glow particles, DualShock 4 stick/D-Pad/buttons/lightbar/vibration,
+#       and synthesized AudioOut SFX.
+# ---------------------------------------------------------------------------
+def build_orbis_zerovector():
+    a = Asm()
+    imports = [
+        "sceSysmoduleLoadModule",
+        "sceVideoOutOpen",
+        "scePadInit",
+        "scePadOpen",
+        "scePadReadState",
+        "scePadSetLightBar",
+        "scePadSetVibration",
+        "sceAudioOutInit",
+        "sceAudioOutOpen",
+        "sceAudioOutOutput",
+        "sceGnmSubmitAndFlipCommandBuffers",
+        "sceKernelOpen",
+        "sceKernelRead",
+        "sceKernelClose",
+        "puts",
+    ]
+    needed = [
+        "libkernel.sprx", "libSceGnmDriver.sprx", "libSceVideoOut.sprx",
+        "libScePad.sprx", "libSceAudioOut.sprx", "libSceLibcInternal.sprx",
+    ]
+
+    # Helpers for emitting PM4 packets into [r12] (cursor advanced in r12)
+    def pm4_write_reg(ctx_reg: int, val_reg: str):
+        a.mov_mem_imm32("r12", pm4_hdr(0x69, 2), 0)
+        a.mov_mem_imm32("r12", ctx_reg, 4)
+        a.mov_mem_r32("r12", val_reg, 8)
+        a.add_r64_imm("r12", 12)
+
+    def pm4_write_reg_imm(ctx_reg: int, val: int):
+        a.mov_mem_imm32("r12", pm4_hdr(0x69, 2), 0)
+        a.mov_mem_imm32("r12", ctx_reg, 4)
+        a.mov_mem_imm32("r12", val, 8)
+        a.add_r64_imm("r12", 12)
+
+    # Emit IT_DRAW_SOLID_RECT (opcode 0x59, 6 dwords, flags=1 -> 640x360 virtual coords)
+    # x_reg, y_reg = xmm registers (f32); w, h = immediate f32; col_imm or col_reg
+    def emit_rect_xmm(xr: str, yr: str, w: float, h: float, col_imm: int):
+        a.mov_mem_imm32("r12", pm4_hdr(0x59, 6), 0)
+        a.movss_mem_xmm("r12", xr, 4)
+        a.movss_mem_xmm("r12", yr, 8)
+        a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", w))[0], 12)
+        a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", h))[0], 16)
+        a.mov_mem_imm32("r12", col_imm, 20)
+        a.mov_mem_imm32("r12", 1, 24)
+        a.add_r64_imm("r12", 28)
+
+    def emit_rect_imm(x: float, y: float, w: float, h: float, col_imm: int):
+        a.mov_mem_imm32("r12", pm4_hdr(0x59, 6), 0)
+        a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", x))[0], 4)
+        a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", y))[0], 8)
+        a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", w))[0], 12)
+        a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", h))[0], 16)
+        a.mov_mem_imm32("r12", col_imm, 20)
+        a.mov_mem_imm32("r12", 1, 24)
+        a.add_r64_imm("r12", 28)
+
+    # BSS layout anchored at r15 = 0x408000:
+    # +0x0000: padData (128)
+    # +0x0080: lightBar (16)
+    # +0x0090: vibration (16)
+    # +0x00A0: dcbPtrs[1] (8), dcbSizes[1] (4)
+    # +0x0100: levelCfg[4] (bgCol, accentCol, enemyCol, baseSpeed)
+    # +0x0120: gameState struct:
+    #   +0x00 px(i32)  +0x04 py(i32)  +0x08 score(i32)  +0x0C lives(i32)
+    #   +0x10 wave(i32)+0x14 cool(i32)+0x18 frame(i32)  +0x1C gameOver(i32)
+    #   +0x20 sndTimer(i32) +0x24 sndFreq(i32) +0x28 vibTimer(i32) +0x2C fleetDir(i32)
+    #   +0x30 fleetSpeed(i32) +0x34 aliveCnt(i32)
+    # +0x0200: bullets[12] (each 12 bytes: x(i32), y(i32), active(i32))
+    # +0x0300: enemies[12] (each 12 bytes: x(i32), y(i32), active(i32))
+    # +0x0400: particles[12] (each 16 bytes: x(i32), y(i32), vx(i32), vy_life(i32)) -- simplified: vy in upper 16? No, 20 bytes!
+    # +0x0400: particles[12] (each 20 bytes: x, y, vx, vy, life) = 240B
+    # +0x0600: audio PCM buffer (256 * 4 = 1024B)
+    # +0x0B00: ship 8x8 RGBA8888 sprite (256B)
+    # +0x0D00: enemy 8x8 RGBA8888 sprite (256B)
+    # +0x1000: PM4 DCB command buffer (up to 16 KiB)
+
+    ST = 0x120
+    BUL = 0x200
+    ENE = 0x300
+    PRT = 0x400
+    AUD = 0x600
+    SHIP_TEX = 0xB00
+    ENE_TEX = 0xD00
+    DCB = 0x1000
+
+    a.label("_start")
+    a.sub_r64_imm("rsp", 8)
+    a.mov_r64_imm64("r15", 0x408000)
+
+    # Default config in case /app0/assets/level.dat isn't mounted
+    a.mov_mem_imm32("r15", 0xFF0A0A0D, 0x100)  # bg clear
+    a.mov_mem_imm32("r15", 0xFFFFFFFF, 0x104)  # accent
+    a.mov_mem_imm32("r15", 0xFF4477FF, 0x108)  # enemy tint (warm coral-red ABGR)
+    a.mov_mem_imm32("r15", 2, 0x10C)           # base speed
+
+    # Load real game data from /app0/assets/level.dat via Orbis libkernel!
+    a.lea_r64_rip("rdi", "path_level")
+    a.mov_r32_imm32("esi", 0)  # O_RDONLY
+    a.mov_r32_imm32("edx", 0)
+    a.call("plt_sceKernelOpen")
+    a.cmp_r32_imm("eax", 0)
+    a.jl("skip_level")
+    a.mov_r64_r64("rbx", "rax")  # fd
+    a.mov_r64_r64("rdi", "rbx")
+    a.mov_r64_r64("rsi", "r15")
+    a.add_r64_imm("rsi", 0x100)
+    a.mov_r32_imm32("edx", 16)
+    a.call("plt_sceKernelRead")
+    a.mov_r64_r64("rdi", "rbx")
+    a.call("plt_sceKernelClose")
+    a.lea_r64_rip("rdi", "str_loaded_app0")
+    a.call("plt_puts")
+    a.label("skip_level")
+
+    a.lea_r64_rip("rdi", "str_banner")
+    a.call("plt_puts")
+
+    # Copy 8x8 RGBA ship & enemy sprites into BSS
+    a.lea_r64_rip("rsi", "spr_ship")
+    a.mov_r64_r64("rdi", "r15")
+    a.add_r64_imm("rdi", SHIP_TEX)
+    a.mov_r32_imm32("ecx", 64)
+    a.label("cp_ship")
+    a.mov_r32_mem("eax", "rsi", 0)
+    a.mov_mem_r32("rdi", "eax", 0)
+    a.add_r64_imm("rsi", 4)
+    a.add_r64_imm("rdi", 4)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("cp_ship")
+
+    a.lea_r64_rip("rsi", "spr_enemy")
+    a.mov_r64_r64("rdi", "r15")
+    a.add_r64_imm("rdi", ENE_TEX)
+    a.mov_r32_imm32("ecx", 64)
+    a.label("cp_ene")
+    a.mov_r32_mem("eax", "rsi", 0)
+    a.mov_mem_r32("rdi", "eax", 0)
+    a.add_r64_imm("rsi", 4)
+    a.add_r64_imm("rdi", 4)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("cp_ene")
+
+    # Init Orbis services
+    a.mov_r32_imm32("edi", 0x0011)
+    a.call("plt_sceSysmoduleLoadModule")
+    a.mov_r32_imm32("edi", 0xFF)
+    a.mov_r32_imm32("esi", 0)
+    a.mov_r32_imm32("edx", 0)
+    a.mov_r32_imm32("ecx", 0)
+    a.call("plt_sceVideoOutOpen")
+    a.call("plt_scePadInit")
+    a.mov_r32_imm32("edi", 1)
+    a.mov_r32_imm32("esi", 0)
+    a.mov_r32_imm32("edx", 0)
+    a.mov_r32_imm32("ecx", 0)
+    a.call("plt_scePadOpen")
+    a.mov_r64_r64("r13", "rax")  # r13 = padHandle
+
+    a.call("plt_sceAudioOutInit")
+    a.mov_r32_imm32("edi", 1)
+    a.mov_r32_imm32("esi", 0)
+    a.mov_r32_imm32("edx", 0)
+    a.mov_r32_imm32("ecx", 256)
+    a.mov_r32_imm32("r8", 48000)
+    a.mov_r32_imm32("r9", 1)
+    a.call("plt_sceAudioOutOpen")
+    a.mov_r64_r64("r14", "rax")  # r14 = audioHandle
+
+    # --- reset_game subroutine (inlined at start + triggered on restart) ---
+    a.label("reset_game")
+    a.mov_mem_imm32("r15", 304, ST + 0x00)   # px
+    a.mov_mem_imm32("r15", 306, ST + 0x04)   # py
+    a.mov_mem_imm32("r15", 0,   ST + 0x08)   # score
+    a.mov_mem_imm32("r15", 3,   ST + 0x0C)   # lives
+    a.mov_mem_imm32("r15", 1,   ST + 0x10)   # wave
+    a.mov_mem_imm32("r15", 0,   ST + 0x14)   # cool
+    a.mov_mem_imm32("r15", 0,   ST + 0x18)   # frame
+    a.mov_mem_imm32("r15", 0,   ST + 0x1C)   # gameOver
+    a.mov_mem_imm32("r15", 0,   ST + 0x20)   # sndTimer
+    a.mov_mem_imm32("r15", 4,   ST + 0x24)   # sndFreq
+    a.mov_mem_imm32("r15", 0,   ST + 0x28)   # vibTimer
+    a.mov_mem_imm32("r15", 1,   ST + 0x2C)   # fleetDir
+    a.mov_r32_mem("eax", "r15", 0x10C)
+    a.mov_mem_r32("r15", "eax", ST + 0x30)   # fleetSpeed
+    # clear bullets & particles
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", BUL)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("clr_bul")
+    a.mov_mem_imm32("rbx", 0, 8)
+    a.add_r64_imm("rbx", 12)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("clr_bul")
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", PRT)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("clr_prt")
+    a.mov_mem_imm32("rbx", 0, 16)
+    a.add_r64_imm("rbx", 20)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("clr_prt")
+
+    a.label("spawn_wave")
+    # 2 rows x 6 cols = 12 enemies
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", ENE)
+    a.mov_r32_imm32("ecx", 0)  # idx
+    a.label("sp_ene_loop")
+    a.mov_r32_r32("eax", "ecx")
+    a.cmp_r32_imm("eax", 6)
+    a.jl("sp_row0")
+    a.sub_r32_imm("eax", 6)
+    a.mov_r32_imm32("edx", 96)   # row 1 y
+    a.jmp("sp_place")
+    a.label("sp_row0")
+    a.mov_r32_imm32("edx", 52)   # row 0 y
+    a.label("sp_place")
+    # reload clean column index
+    a.mov_r32_r32("eax", "ecx")
+    a.cmp_r32_imm("eax", 6)
+    a.jl("sp_col_ok")
+    a.sub_r32_imm("eax", 6)
+    a.label("sp_col_ok")
+    a.mov_r32_imm32("esi", 78)
+    a.imul_r32_r32("eax", "esi")
+    a.add_r32_imm("eax", 92)
+    a.mov_mem_r32("rbx", "eax", 0)
+    a.mov_mem_r32("rbx", "edx", 4)
+    a.mov_mem_imm32("rbx", 1, 8)
+    a.add_r64_imm("rbx", 12)
+    a.add_r32_imm("ecx", 1)
+    a.cmp_r32_imm("ecx", 12)
+    a.jl("sp_ene_loop")
+    a.mov_mem_imm32("r15", 12, ST + 0x34)
+
+    # ======================== MAIN 60 FPS GAME LOOP ========================
+    a.label("frame_loop")
+    # frame++
+    a.mov_r32_mem("eax", "r15", ST + 0x18)
+    a.add_r32_imm("eax", 1)
+    a.mov_mem_r32("r15", "eax", ST + 0x18)
+
+    # Read DualShock 4 pad state
+    a.mov_r64_r64("rdi", "r13")
+    a.mov_r64_r64("rsi", "r15")
+    a.call("plt_scePadReadState")
+    a.mov_r32_mem("ebx", "r15", 0)  # ebx = buttons mask
+
+    # If game over, wait for CROSS (1<<14) or OPTIONS (1<<3) to restart
+    a.mov_r32_mem("eax", "r15", ST + 0x1C)
+    a.cmp_r32_imm("eax", 0)
+    a.je("active_update")
+    a.test_r32_imm("ebx", (1 << 14) | (1 << 3))
+    a.jne("reset_game")
+    a.jmp("render_scene")
+
+    a.label("active_update")
+    # Horizontal player movement (D-pad LEFT/RIGHT or Left Stick X)
+    a.mov_r32_mem("eax", "r15", ST + 0x00)
+    a.test_r32_imm("ebx", 1 << 7)  # LEFT
+    a.je("no_left")
+    a.sub_r32_imm("eax", 5)
+    a.label("no_left")
+    a.test_r32_imm("ebx", 1 << 5)  # RIGHT
+    a.je("no_right")
+    a.add_r32_imm("eax", 5)
+    a.label("no_right")
+    a.movzx_r32_mem8("ecx", "r15", 4)  # LX
+    a.sub_r32_imm("ecx", 128)
+    a.cmp_r32_imm("ecx", -24)
+    a.jge("stk_not_l")
+    a.sub_r32_imm("eax", 5)
+    a.label("stk_not_l")
+    a.cmp_r32_imm("ecx", 24)
+    a.jle("stk_not_r")
+    a.add_r32_imm("eax", 5)
+    a.label("stk_not_r")
+    a.cmp_r32_imm("eax", 20)
+    a.jge("px_lo_ok")
+    a.mov_r32_imm32("eax", 20)
+    a.label("px_lo_ok")
+    a.cmp_r32_imm("eax", 588)
+    a.jle("px_hi_ok")
+    a.mov_r32_imm32("eax", 588)
+    a.label("px_hi_ok")
+    a.mov_mem_r32("r15", "eax", ST + 0x00)
+
+    # Fire cooldown & plasma bolts (CROSS / R1 / R2)
+    a.mov_r32_mem("ecx", "r15", ST + 0x14)
+    a.cmp_r32_imm("ecx", 0)
+    a.jle("cool_zero")
+    a.sub_r32_imm("ecx", 1)
+    a.mov_mem_r32("r15", "ecx", ST + 0x14)
+    a.jmp("skip_fire")
+    a.label("cool_zero")
+    a.test_r32_imm("ebx", (1 << 14) | (1 << 11) | (1 << 9))
+    a.je("skip_fire")
+    # Spawn first inactive bullet
+    a.mov_r64_r64("rsi", "r15")
+    a.add_r64_imm("rsi", BUL)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("find_bul")
+    a.mov_r32_mem("edx", "rsi", 8)
+    a.cmp_r32_imm("edx", 0)
+    a.je("do_spawn_bul")
+    a.add_r64_imm("rsi", 12)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("find_bul")
+    a.jmp("skip_fire")
+    a.label("do_spawn_bul")
+    a.add_r32_imm("eax", 13)
+    a.mov_mem_r32("rsi", "eax", 0)
+    a.mov_r32_mem("edx", "r15", ST + 0x04)
+    a.sub_r32_imm("edx", 8)
+    a.mov_mem_r32("rsi", "edx", 4)
+    a.mov_mem_imm32("rsi", 1, 8)
+    a.mov_mem_imm32("r15", 8, ST + 0x14)    # cooldown 8 frames
+    a.mov_mem_imm32("r15", 4, ST + 0x20)    # laser sound timer
+    a.mov_mem_imm32("r15", 9, ST + 0x24)    # high chirp
+    a.label("skip_fire")
+
+    # Update bullets + enemy collision
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", BUL)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("upd_bul_loop")
+    a.mov_r32_mem("eax", "rbx", 8)
+    a.cmp_r32_imm("eax", 0)
+    a.je("bul_next")
+    a.mov_r32_mem("eax", "rbx", 4)
+    a.sub_r32_imm("eax", 9)
+    a.mov_mem_r32("rbx", "eax", 4)
+    a.cmp_r32_imm("eax", 16)
+    a.jg("bul_chk_hit")
+    a.mov_mem_imm32("rbx", 0, 8)
+    a.jmp("bul_next")
+
+    a.label("bul_chk_hit")
+    a.mov_r32_mem("r8d", "rbx", 0)  # bx
+    a.mov_r32_mem("r9d", "rbx", 4)  # by
+    a.mov_r64_r64("rsi", "r15")
+    a.add_r64_imm("rsi", ENE)
+    a.mov_r32_imm32("r10d", 12)
+    a.label("hit_ene_loop")
+    a.mov_r32_mem("eax", "rsi", 8)
+    a.cmp_r32_imm("eax", 0)
+    a.je("hit_ene_next")
+    a.mov_r32_mem("edx", "rsi", 0)  # ex
+    a.mov_r32_r32("eax", "r8d")
+    a.sub_r32_r32("eax", "edx")
+    a.cmp_r32_imm("eax", -6)
+    a.jl("hit_ene_next")
+    a.cmp_r32_imm("eax", 34)
+    a.jg("hit_ene_next")
+    a.mov_r32_mem("edx", "rsi", 4)  # ey
+    a.mov_r32_r32("eax", "r9d")
+    a.sub_r32_r32("eax", "edx")
+    a.cmp_r32_imm("eax", -8)
+    a.jl("hit_ene_next")
+    a.cmp_r32_imm("eax", 26)
+    a.jg("hit_ene_next")
+
+    # HIT! Destroy enemy + bullet, score += 100, trigger boom audio + vibration + particles
+    a.mov_mem_imm32("rsi", 0, 8)
+    a.mov_mem_imm32("rbx", 0, 8)
+    a.mov_r32_mem("eax", "r15", ST + 0x08)
+    a.add_r32_imm("eax", 100)
+    a.mov_mem_r32("r15", "eax", ST + 0x08)
+    a.mov_r32_mem("eax", "r15", ST + 0x34)
+    a.sub_r32_imm("eax", 1)
+    a.mov_mem_r32("r15", "eax", ST + 0x34)
+    a.mov_mem_imm32("r15", 8, ST + 0x20)   # boom snd timer
+    a.mov_mem_imm32("r15", 3, ST + 0x24)   # low boom freq
+    a.mov_mem_imm32("r15", 8, ST + 0x28)   # vib timer
+    # Spawn 4 spark particles at enemy center
+    a.mov_r32_mem("r11d", "rsi", 0)
+    a.add_r32_imm("r11d", 14)
+    a.mov_r32_mem("edi", "rsi", 4)
+    a.add_r32_imm("edi", 10)
+    a.mov_r64_r64("r12", "r15")
+    a.add_r64_imm("r12", PRT)
+    a.mov_r32_imm32("edx", 0)
+    a.label("sp_prt")
+    a.mov_mem_r32("r12", "r11d", 0)
+    a.mov_mem_r32("r12", "edi", 4)
+    a.mov_r32_r32("eax", "edx")
+    a.and_r32_imm("eax", 1)
+    a.cmp_r32_imm("eax", 0)
+    a.je("pvx_neg")
+    a.mov_mem_imm32("r12", 4, 8)
+    a.jmp("pvy_set")
+    a.label("pvx_neg")
+    a.mov_mem_imm32("r12", -4 & 0xFFFFFFFF, 8)
+    a.label("pvy_set")
+    a.mov_r32_r32("eax", "edx")
+    a.and_r32_imm("eax", 2)
+    a.cmp_r32_imm("eax", 0)
+    a.je("pvy_neg")
+    a.mov_mem_imm32("r12", 3, 12)
+    a.jmp("plife_set")
+    a.label("pvy_neg")
+    a.mov_mem_imm32("r12", -3 & 0xFFFFFFFF, 12)
+    a.label("plife_set")
+    a.mov_mem_imm32("r12", 16, 16)
+    a.add_r64_imm("r12", 20)
+    a.add_r32_imm("edx", 1)
+    a.cmp_r32_imm("edx", 4)
+    a.jl("sp_prt")
+    a.jmp("bul_next")
+
+    a.label("hit_ene_next")
+    a.add_r64_imm("rsi", 12)
+    a.sub_r32_imm("r10d", 1)
+    a.jne("hit_ene_loop")
+
+    a.label("bul_next")
+    a.add_r64_imm("rbx", 12)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("upd_bul_loop")
+
+    # Next wave if all enemies cleared!
+    a.mov_r32_mem("eax", "r15", ST + 0x34)
+    a.cmp_r32_imm("eax", 0)
+    a.jg("move_fleet")
+    a.mov_r32_mem("eax", "r15", ST + 0x10)
+    a.add_r32_imm("eax", 1)
+    a.mov_mem_r32("r15", "eax", ST + 0x10)
+    a.mov_r32_mem("eax", "r15", ST + 0x30)
+    a.cmp_r32_imm("eax", 5)
+    a.jge("spd_cap")
+    a.add_r32_imm("eax", 1)
+    a.mov_mem_r32("r15", "eax", ST + 0x30)
+    a.label("spd_cap")
+    a.jmp("spawn_wave")
+
+    # Move enemy fleet horizontally & drop down when bouncing off wall
+    a.label("move_fleet")
+    a.mov_r32_mem("r8d", "r15", ST + 0x2C)  # dir (+/-1)
+    a.mov_r32_mem("r9d", "r15", ST + 0x30)  # speed
+    a.imul_r32_r32("r9d", "r8d")            # dx
+    a.mov_r32_imm32("r10d", 0)              # hitWall flag
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", ENE)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("mv_ene_loop")
+    a.mov_r32_mem("eax", "rbx", 8)
+    a.cmp_r32_imm("eax", 0)
+    a.je("mv_ene_next")
+    a.mov_r32_mem("eax", "rbx", 0)
+    a.add_r32_r32("eax", "r9d")
+    a.mov_mem_r32("rbx", "eax", 0)
+    a.cmp_r32_imm("eax", 16)
+    a.jle("ene_hit_wall")
+    a.cmp_r32_imm("eax", 590)
+    a.jge("ene_hit_wall")
+    a.jmp("mv_ene_next")
+    a.label("ene_hit_wall")
+    a.mov_r32_imm32("r10d", 1)
+    a.label("mv_ene_next")
+    a.add_r64_imm("rbx", 12)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("mv_ene_loop")
+
+    a.cmp_r32_imm("r10d", 0)
+    a.je("upd_particles")
+    # Flip direction & descend 16px
+    a.xor_r32_r32("eax", "eax")
+    a.sub_r32_r32("eax", "r8d")
+    a.mov_mem_r32("r15", "eax", ST + 0x2C)
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", ENE)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("drop_ene_loop")
+    a.mov_r32_mem("eax", "rbx", 8)
+    a.cmp_r32_imm("eax", 0)
+    a.je("drop_next")
+    a.mov_r32_mem("eax", "rbx", 4)
+    a.add_r32_imm("eax", 16)
+    a.mov_mem_r32("rbx", "eax", 4)
+    a.cmp_r32_imm("eax", 278)
+    a.jl("drop_next")
+    # Breach! Lose 1 life & reset wave
+    a.mov_r32_mem("edx", "r15", ST + 0x0C)
+    a.sub_r32_imm("edx", 1)
+    a.mov_mem_r32("r15", "edx", ST + 0x0C)
+    a.mov_mem_imm32("r15", 16, ST + 0x28)
+    a.cmp_r32_imm("edx", 0)
+    a.jg("spawn_wave")
+    a.mov_mem_imm32("r15", 1, ST + 0x1C)
+    a.jmp("render_scene")
+    a.label("drop_next")
+    a.add_r64_imm("rbx", 12)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("drop_ene_loop")
+
+    # Update particles
+    a.label("upd_particles")
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", PRT)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("upd_prt_loop")
+    a.mov_r32_mem("eax", "rbx", 16)
+    a.cmp_r32_imm("eax", 0)
+    a.jle("prt_next")
+    a.sub_r32_imm("eax", 1)
+    a.mov_mem_r32("rbx", "eax", 16)
+    a.mov_r32_mem("eax", "rbx", 0)
+    a.mov_r32_mem("edx", "rbx", 8)
+    a.add_r32_r32("eax", "edx")
+    a.mov_mem_r32("rbx", "eax", 0)
+    a.mov_r32_mem("eax", "rbx", 4)
+    a.mov_r32_mem("edx", "rbx", 12)
+    a.add_r32_r32("eax", "edx")
+    a.mov_mem_r32("rbx", "eax", 4)
+    a.label("prt_next")
+    a.add_r64_imm("rbx", 20)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("upd_prt_loop")
+
+    # ======================== RENDER SCENE (PM4) ========================
+    a.label("render_scene")
+    a.mov_r64_r64("r12", "r15")
+    a.add_r64_imm("r12", DCB)
+
+    # Clear background using loaded /app0 level palette!
+    a.mov_r32_mem("eax", "r15", 0x100)
+    pm4_write_reg(0x031F, "eax")  # CB_COLOR0_CLEAR_WORD0
+    pm4_write_reg_imm(0x01E0, 0)  # CB_BLEND0_CONTROL = opaque
+
+    # Scrolling background starfield (18 scattered cosmic stars)
+    a.mov_r32_mem("r9d", "r15", ST + 0x18)  # frame
+    a.mov_r32_imm32("ecx", 0)
+    a.label("star_loop")
+    a.mov_r32_r32("eax", "ecx")
+    a.mov_r32_imm32("esi", 173)
+    a.imul_r32_r32("eax", "esi")
+    a.add_r32_imm("eax", 47)
+    a.mov_r32_r32("edx", "ecx")
+    a.shl_r32_imm("edx", 5)
+    a.xor_r32_r32("eax", "edx")
+    a.and_r32_imm("eax", 0x1FF)
+    a.add_r32_imm("eax", 64)
+    a.cvtsi2ss("xmm0", "eax")
+
+    a.mov_r32_r32("eax", "ecx")
+    a.mov_r32_imm32("esi", 97)
+    a.imul_r32_r32("eax", "esi")
+    a.add_r32_imm("eax", 29)
+    a.add_r32_r32("eax", "r9d")
+    a.add_r32_r32("eax", "r9d")
+    a.and_r32_imm("eax", 0xFF)
+    a.add_r32_imm("eax", 28)
+    a.cvtsi2ss("xmm1", "eax")
+    emit_rect_xmm("xmm0", "xmm1", 2.0, 2.0, 0xFF5A5A68)
+    a.add_r32_imm("ecx", 1)
+    a.cmp_r32_imm("ecx", 18)
+    a.jl("star_loop")
+
+    # Subtle horizon / defense line
+    emit_rect_imm(0.0, 294.0, 640.0, 1.5, 0xFF2E2E36)
+
+    # Top HUD bar
+    emit_rect_imm(0.0, 0.0, 640.0, 24.0, 0xFF141418)
+    emit_rect_imm(0.0, 24.0, 640.0, 1.5, 0xFFFFFFFF)
+
+    # Score progress pips (1 bright pip per 100 pts, up to 24 across top)
+    a.mov_r32_mem("r8d", "r15", ST + 0x08)
+    a.mov_r32_imm32("ecx", 0)
+    a.label("hud_score_loop")
+    a.cmp_r32_imm("r8d", 100)
+    a.jl("hud_lives")
+    a.sub_r32_imm("r8d", 100)
+    a.mov_r32_r32("eax", "ecx")
+    a.mov_r32_imm32("esi", 12)
+    a.imul_r32_r32("eax", "esi")
+    a.add_r32_imm("eax", 16)
+    a.cvtsi2ss("xmm0", "eax")
+    a.mov_r32_imm32("eax", 7)
+    a.cvtsi2ss("xmm1", "eax")
+    emit_rect_xmm("xmm0", "xmm1", 8.0, 10.0, 0xFFFFFFFF)
+    a.add_r32_imm("ecx", 1)
+    a.cmp_r32_imm("ecx", 24)
+    a.jl("hud_score_loop")
+
+    # Lives pips (top-right, glowing cyan-white)
+    a.label("hud_lives")
+    a.mov_r32_mem("r8d", "r15", ST + 0x0C)
+    a.mov_r32_imm32("ecx", 0)
+    a.label("hud_life_loop")
+    a.cmp_r32_r32("ecx", "r8d")
+    a.jge("draw_sprites")
+    a.mov_r32_r32("eax", "ecx")
+    a.mov_r32_imm32("esi", 22)
+    a.imul_r32_r32("eax", "esi")
+    a.mov_r32_imm32("edx", 612)
+    a.sub_r32_r32("edx", "eax")
+    a.cvtsi2ss("xmm0", "edx")
+    a.mov_r32_imm32("eax", 7)
+    a.cvtsi2ss("xmm1", "eax")
+    emit_rect_xmm("xmm0", "xmm1", 14.0, 10.0, 0xFFFFEE55)
+    a.add_r32_imm("ecx", 1)
+    a.jmp("hud_life_loop")
+
+    # --- Draw textured 8x8 RGBA Player Ship (IT_DRAW_TEX_QUAD!) ---
+    a.label("draw_sprites")
+    a.mov_r32_mem("eax", "r15", ST + 0x00)
+    a.cvtsi2ss("xmm0", "eax")
+    a.mov_r32_mem("eax", "r15", ST + 0x04)
+    a.cvtsi2ss("xmm1", "eax")
+    a.mov_mem_imm32("r12", pm4_hdr(0x58, 12), 0)
+    a.movss_mem_xmm("r12", "xmm0", 4)
+    a.movss_mem_xmm("r12", "xmm1", 8)
+    a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", 32.0))[0], 12)
+    a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", 32.0))[0], 16)
+    a.mov_r64_r64("rax", "r15")
+    a.add_r64_imm("rax", SHIP_TEX)
+    a.mov_mem_r64("r12", "rax", 20)
+    a.mov_mem_imm32("r12", 8, 28)            # texW
+    a.mov_mem_imm32("r12", 8, 32)            # texH
+    a.mov_mem_imm32("r12", 0, 36)            # u0v0
+    a.mov_mem_imm32("r12", (8 << 16) | 8, 40)# u1v1
+    a.mov_mem_imm32("r12", 0xFFFFFFFF, 44)   # tint
+    a.mov_mem_imm32("r12", 3, 48)            # flags: virtual 640x360 + alpha blend
+    a.add_r64_imm("r12", 52)
+
+    # Switch to additive glow blend for engine plume, bullets, and explosions!
+    pm4_write_reg_imm(0x01E0, 2)
+    a.mov_r32_mem("eax", "r15", ST + 0x00)
+    a.add_r32_imm("eax", 12)
+    a.cvtsi2ss("xmm0", "eax")
+    a.mov_r32_mem("eax", "r15", ST + 0x04)
+    a.add_r32_imm("eax", 32)
+    a.cvtsi2ss("xmm1", "eax")
+    emit_rect_xmm("xmm0", "xmm1", 8.0, 10.0, 0xFFFFCC44)
+
+    # Draw active bullets (glowing cyan-white bolts)
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", BUL)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("drw_bul_loop")
+    a.mov_r32_mem("eax", "rbx", 8)
+    a.cmp_r32_imm("eax", 0)
+    a.je("drw_bul_next")
+    a.mov_r32_mem("eax", "rbx", 0)
+    a.cvtsi2ss("xmm0", "eax")
+    a.mov_r32_mem("eax", "rbx", 4)
+    a.cvtsi2ss("xmm1", "eax")
+    emit_rect_xmm("xmm0", "xmm1", 5.0, 14.0, 0xFFFFFFFF)
+    a.label("drw_bul_next")
+    a.add_r64_imm("rbx", 12)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("drw_bul_loop")
+
+    # Draw alpha-blended additive explosion particles!
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", PRT)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("drw_prt_loop")
+    a.mov_r32_mem("eax", "rbx", 16)
+    a.cmp_r32_imm("eax", 0)
+    a.jle("drw_prt_next")
+    a.mov_r32_mem("eax", "rbx", 0)
+    a.cvtsi2ss("xmm0", "eax")
+    a.mov_r32_mem("eax", "rbx", 4)
+    a.cvtsi2ss("xmm1", "eax")
+    emit_rect_xmm("xmm0", "xmm1", 7.0, 7.0, 0xCC44BBFF)
+    a.label("drw_prt_next")
+    a.add_r64_imm("rbx", 20)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("drw_prt_loop")
+
+    # Draw enemies via textured 8x8 RGBA sprite + /app0 palette tint!
+    pm4_write_reg_imm(0x01E0, 1)
+    a.mov_r32_mem("r9d", "r15", 0x108)  # enemy tint
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", ENE)
+    a.mov_r32_imm32("ecx", 12)
+    a.label("drw_ene_loop")
+    a.mov_r32_mem("eax", "rbx", 8)
+    a.cmp_r32_imm("eax", 0)
+    a.je("drw_ene_next")
+    a.mov_r32_mem("eax", "rbx", 0)
+    a.cvtsi2ss("xmm0", "eax")
+    a.mov_r32_mem("eax", "rbx", 4)
+    a.cvtsi2ss("xmm1", "eax")
+    a.mov_mem_imm32("r12", pm4_hdr(0x58, 12), 0)
+    a.movss_mem_xmm("r12", "xmm0", 4)
+    a.movss_mem_xmm("r12", "xmm1", 8)
+    a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", 32.0))[0], 12)
+    a.mov_mem_imm32("r12", struct.unpack("<I", struct.pack("<f", 24.0))[0], 16)
+    a.mov_r64_r64("rax", "r15")
+    a.add_r64_imm("rax", ENE_TEX)
+    a.mov_mem_r64("r12", "rax", 20)
+    a.mov_mem_imm32("r12", 8, 28)
+    a.mov_mem_imm32("r12", 8, 32)
+    a.mov_mem_imm32("r12", 0, 36)
+    a.mov_mem_imm32("r12", (8 << 16) | 8, 40)
+    a.mov_mem_r32("r12", "r9d", 44)
+    a.mov_mem_imm32("r12", 3, 48)
+    a.add_r64_imm("r12", 52)
+    a.label("drw_ene_next")
+    a.add_r64_imm("rbx", 12)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("drw_ene_loop")
+
+    # Game-over stark monochrome card overlay
+    a.mov_r32_mem("eax", "r15", ST + 0x1C)
+    a.cmp_r32_imm("eax", 0)
+    a.je("submit_frame")
+    pm4_write_reg_imm(0x01E0, 0)
+    emit_rect_imm(170.0, 130.0, 300.0, 90.0, 0xFFFFFFFF)
+    emit_rect_imm(174.0, 134.0, 292.0, 82.0, 0xFF0A0A0D)
+    emit_rect_imm(210.0, 162.0, 220.0, 8.0, 0xFFFFFFFF)
+    emit_rect_imm(250.0, 182.0, 140.0, 6.0, 0xFF4477FF)
+
+    # Submit PM4 DCB + Flip!
+    a.label("submit_frame")
+    a.mov_r64_r64("rax", "r15")
+    a.add_r64_imm("rax", DCB)
+    a.mov_r64_r64("rdx", "r12")
+    a.sub_r64_r64("rdx", "rax")        # dcb size in bytes
+    a.mov_mem_r64("r15", "rax", 0xA0)
+    a.mov_mem_r32("r15", "edx", 0xA8)
+    a.mov_r32_imm32("edi", 1)
+    a.mov_r64_r64("rsi", "r15")
+    a.add_r64_imm("rsi", 0xA0)
+    a.mov_r64_r64("rdx", "r15")
+    a.add_r64_imm("rdx", 0xA8)
+    a.mov_r32_imm32("ecx", 0)
+    a.mov_r32_imm32("r8", 0)
+    a.mov_r32_imm32("r9", 1)
+    a.call("plt_sceGnmSubmitAndFlipCommandBuffers")
+
+    # Reactive DS4 LightBar + Vibration
+    a.mov_r32_mem("eax", "r15", ST + 0x28)
+    a.cmp_r32_imm("eax", 0)
+    a.jle("vib_off")
+    a.sub_r32_imm("eax", 1)
+    a.mov_mem_r32("r15", "eax", ST + 0x28)
+    a.mov_mem_imm32("r15", 0x000080C0, 0x90)
+    a.mov_mem_imm32("r15", 0x003344FF, 0x80)
+    a.jmp("send_pad_fx")
+    a.label("vib_off")
+    a.mov_mem_imm32("r15", 0, 0x90)
+    a.mov_mem_imm32("r15", 0x00FFEE44, 0x80)
+    a.label("send_pad_fx")
+    a.mov_r64_r64("rdi", "r13")
+    a.mov_r64_r64("rsi", "r15")
+    a.add_r64_imm("rsi", 0x80)
+    a.call("plt_scePadSetLightBar")
+    a.mov_r64_r64("rdi", "r13")
+    a.mov_r64_r64("rsi", "r15")
+    a.add_r64_imm("rsi", 0x90)
+    a.call("plt_scePadSetVibration")
+
+    # Synthesize crisp square-wave laser / boom SFX onto AAudio
+    a.mov_r32_mem("r8d", "r15", ST + 0x20)
+    a.mov_r64_r64("rbx", "r15")
+    a.add_r64_imm("rbx", AUD)
+    a.cmp_r32_imm("r8d", 0)
+    a.jle("aud_silence")
+    a.sub_r32_imm("r8d", 1)
+    a.mov_mem_r32("r15", "r8d", ST + 0x20)
+    a.mov_r32_mem("r9d", "r15", ST + 0x24)
+    a.mov_r32_imm32("ecx", 0)
+    a.label("aud_wave_loop")
+    a.mov_r32_r32("eax", "ecx")
+    a.shr_r32_imm("eax", 4)
+    a.imul_r32_r32("eax", "r9d")
+    a.and_r32_imm("eax", 16)
+    a.cmp_r32_imm("eax", 0)
+    a.je("aud_neg")
+    a.mov_mem_imm32("rbx", 0x16001600, 0)
+    a.jmp("aud_step")
+    a.label("aud_neg")
+    a.mov_mem_imm32("rbx", 0xEA00EA00, 0)
+    a.label("aud_step")
+    a.add_r64_imm("rbx", 4)
+    a.add_r32_imm("ecx", 1)
+    a.cmp_r32_imm("ecx", 256)
+    a.jl("aud_wave_loop")
+    a.jmp("aud_send")
+    a.label("aud_silence")
+    a.mov_r32_imm32("ecx", 256)
+    a.label("aud_sil_loop")
+    a.mov_mem_imm32("rbx", 0, 0)
+    a.add_r64_imm("rbx", 4)
+    a.sub_r32_imm("ecx", 1)
+    a.jne("aud_sil_loop")
+    a.label("aud_send")
+    a.mov_r64_r64("rdi", "r14")
+    a.mov_r64_r64("rsi", "r15")
+    a.add_r64_imm("rsi", AUD)
+    a.call("plt_sceAudioOutOutput")
+
+    a.jmp("frame_loop")
+
+    # Data & 8x8 RGBA sprites
+    a.align(4)
+    a.label("spr_ship")
+    ship_rows = [
+        "...WW...",
+        "...WW...",
+        "..WCCW..",
+        ".WWCCWW.",
+        "WWWCCWWW",
+        "WC.WW.CW",
+        "W..WW..W",
+        "...CC...",
+    ]
+    pal = {".": 0x00000000, "W": 0xFFFFFFFF, "C": 0xFFFFEE44}
+    for row in ship_rows:
+        for ch in row:
+            a.u32(pal[ch])
+
+    a.label("spr_enemy")
+    ene_rows = [
+        "..WWWW..",
+        ".WWWWWW.",
+        "WW.WW.WW",
+        "WWWWWWWW",
+        ".W.WW.W.",
+        "W..WW..W",
+        ".W....W.",
+        "W......W",
+    ]
+    for row in ene_rows:
+        for ch in row:
+            a.u32(0xFFFFFFFF if ch == "W" else 0x00000000)
+
+    a.label("path_level")
+    a.cstr("/app0/assets/level.dat")
+    a.label("str_loaded_app0")
+    a.cstr("[ZERO-VECTOR] Loaded /app0/assets/level.dat successfully!")
+    a.label("str_banner")
+    a.cstr("[Gunther] ZERO-VECTOR (BREW00005) booted at 60 FPS!")
+
+    elf_bytes = build_orbis_elf64(a, imports, needed, bss_size=0x20000)
+    # 16-byte /app0/assets/level.dat: bg=0xFF100B0B, accent=0xFFFFFFFF, enemyTint=0xFF6688FF, speed=2
+    level_dat = struct.pack("<IIII", 0xFF100B0B, 0xFFFFFFFF, 0xFF6688FF, 2)
+    return elf_bytes, level_dat
+
+
 def main():
     out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -1638,6 +2491,26 @@ def main():
         with open(os.path.join(out_dir, sfo_name), "wb") as f:
             f.write(sfo_bytes)
         print(f"Generated {fname} ({len(elf_bytes)} bytes) + {sfo_name} ({len(sfo_bytes)} bytes)")
+
+    # Generate full extracted /app0 game folder for BREW00005 ZERO-VECTOR
+    zv_elf, zv_level = build_orbis_zerovector()
+    zv_dir = os.path.join(out_dir, "games", "BREW00005")
+    os.makedirs(os.path.join(zv_dir, "sce_sys"), exist_ok=True)
+    os.makedirs(os.path.join(zv_dir, "assets"), exist_ok=True)
+    zv_sfo = build_sfo({
+        "TITLE": "ZERO-VECTOR",
+        "TITLE_ID": "BREW00005",
+        "APP_VER": "01.00",
+        "CATEGORY": "gd",
+        "SYSTEM_VER": 0x09000000,
+    })
+    with open(os.path.join(zv_dir, "eboot.bin"), "wb") as f:
+        f.write(zv_elf)
+    with open(os.path.join(zv_dir, "sce_sys", "param.sfo"), "wb") as f:
+        f.write(zv_sfo)
+    with open(os.path.join(zv_dir, "assets", "level.dat"), "wb") as f:
+        f.write(zv_level)
+    print(f"Generated games/BREW00005/ (eboot.bin={len(zv_elf)}B, param.sfo={len(zv_sfo)}B, level.dat={len(zv_level)}B)")
 
     sample_sfo = build_sfo({
         "TITLE": "Gunther Sample fPKG",

@@ -75,12 +75,32 @@ void HleContext::reset() {
     pthreadKeys.clear();
     nextPthreadKey = 1;
     mutexStates.clear();
+    mutexes.clear();
+    condWaiters.clear();
+    threads.clear();
+    activeTid = 1;
+    nextTid = 2;
+    threadExitThunk = 0;
+    yieldRequested.store(false, std::memory_order_relaxed);
+    activeThreadCount.store(1, std::memory_order_relaxed);
+    semaphores.clear();
+    nextSemaId = 1;
+    eventFlags.clear();
+    nextEventFlagId = 1;
+    stdioFiles.clear();
+    stdinFileAddr = 0;
+    stdoutFileAddr = 0;
+    stderrFileAddr = 0;
     equeues.clear();
     equeuePendingEvents.clear();
     flipEventEqueues.clear();
     nextEqueueHandle = 1;
     saveDataInitialized = false;
     appContentInitialized = false;
+    commonDialogInitialized = false;
+    msgDialogStatus = 0;
+    playGoInitialized = false;
+    npState = 1;
     stopRequested.store(false);
     exitCalled.store(false);
     exitCode = 0;
@@ -89,6 +109,204 @@ void HleContext::reset() {
         std::lock_guard<std::mutex> lock(ioMutex);
         stdoutBuffer.clear();
     }
+}
+
+void HleContext::ensureMainThreadLocked(const CpuState& curCpu) {
+    if (!threads.empty()) return;
+    GuestThread mainT;
+    mainT.tid = 1;
+    mainT.name = "main";
+    mainT.status = GuestThreadStatus::Runnable;
+    mainT.cpu = curCpu;
+    mainT.stackBase = kDefaultStackTop - kDefaultStackSize;
+    mainT.stackSize = kDefaultStackSize;
+    mainT.tlsBase = curCpu.fsBase;
+    threads.push_back(std::move(mainT));
+    activeTid = 1;
+}
+
+GuestThread* HleContext::findThread(i32 tid) {
+    for (auto& t : threads) {
+        if (t.tid == tid) return &t;
+    }
+    return nullptr;
+}
+
+const GuestThread* HleContext::findThread(i32 tid) const {
+    for (const auto& t : threads) {
+        if (t.tid == tid) return &t;
+    }
+    return nullptr;
+}
+
+bool HleContext::acquireOrBlockMutex(VAddr mutexAddr, CpuState& curCpu) {
+    if (!hasMultipleThreads()) {
+        auto& mtx = mutexes[mutexAddr];
+        if (mtx.ownerTid == 0 || mtx.ownerTid == activeTid) {
+            mtx.ownerTid = activeTid;
+            mtx.lockCount++;
+            mutexStates[mutexAddr] = 1;
+            return true;
+        }
+        return true;
+    }
+    auto& mtx = mutexes[mutexAddr];
+    if (mtx.ownerTid == 0 || mtx.ownerTid == activeTid) {
+        mtx.ownerTid = activeTid;
+        mtx.lockCount++;
+        mutexStates[mutexAddr] = 1;
+        return true;
+    }
+    GuestThread* cur = findThread(activeTid);
+    if (cur) {
+        cur->status = GuestThreadStatus::WaitingMutex;
+        cur->waitAddr = mutexAddr;
+        mtx.waiters.push_back(activeTid);
+        yieldRequested.store(true, std::memory_order_release);
+    }
+    (void)curCpu;
+    return false;
+}
+
+void HleContext::wakeMutexWaiters(VAddr mutexAddr) {
+    auto it = mutexes.find(mutexAddr);
+    if (it == mutexes.end()) {
+        mutexStates[mutexAddr] = 0;
+        return;
+    }
+    auto& mtx = it->second;
+    if (mtx.lockCount > 0) mtx.lockCount--;
+    if (mtx.lockCount > 0) return;
+    while (!mtx.waiters.empty()) {
+        i32 nextTid = mtx.waiters.front();
+        mtx.waiters.pop_front();
+        GuestThread* wt = findThread(nextTid);
+        if (wt && wt->status == GuestThreadStatus::WaitingMutex) {
+            mtx.ownerTid = nextTid;
+            mtx.lockCount = 1;
+            mutexStates[mutexAddr] = 1;
+            wt->status = GuestThreadStatus::Runnable;
+            wt->waitAddr = 0;
+            wt->cpu.gpr[RAX] = SCE_OK;
+            return;
+        }
+    }
+    mtx.ownerTid = 0;
+    mutexStates[mutexAddr] = 0;
+}
+
+void HleContext::wakeCondWaiters(VAddr condAddr, bool broadcast) {
+    auto it = condWaiters.find(condAddr);
+    if (it == condWaiters.end()) return;
+    auto& q = it->second;
+    while (!q.empty()) {
+        i32 tid = q.front();
+        q.pop_front();
+        GuestThread* wt = findThread(tid);
+        if (!wt || wt->status != GuestThreadStatus::WaitingCond) continue;
+        VAddr mtxAddr = wt->waitAuxAddr;
+        wt->waitAddr = 0;
+        wt->waitAuxAddr = 0;
+        if (mtxAddr != 0) {
+            auto& mtx = mutexes[mtxAddr];
+            if (mtx.ownerTid == 0 || mtx.ownerTid == tid) {
+                mtx.ownerTid = tid;
+                mtx.lockCount++;
+                mutexStates[mtxAddr] = 1;
+                wt->status = GuestThreadStatus::Runnable;
+                wt->cpu.gpr[RAX] = SCE_OK;
+            } else {
+                wt->status = GuestThreadStatus::WaitingMutex;
+                wt->waitAddr = mtxAddr;
+                mtx.waiters.push_back(tid);
+            }
+        } else {
+            wt->status = GuestThreadStatus::Runnable;
+            wt->cpu.gpr[RAX] = SCE_OK;
+        }
+        if (!broadcast) break;
+    }
+}
+
+void HleContext::wakeSemaWaiters(i32 semaId) {
+    auto it = semaphores.find(semaId);
+    if (it == semaphores.end()) return;
+    auto& s = it->second;
+    while (!s.waiters.empty()) {
+        i32 tid = s.waiters.front();
+        GuestThread* wt = findThread(tid);
+        if (!wt || wt->status != GuestThreadStatus::WaitingSema) {
+            s.waiters.pop_front();
+            continue;
+        }
+        if (s.count >= wt->waitCount) {
+            s.count -= wt->waitCount;
+            s.waiters.pop_front();
+            wt->status = GuestThreadStatus::Runnable;
+            wt->waitHandle = 0;
+            wt->waitCount = 0;
+            wt->cpu.gpr[RAX] = SCE_OK;
+        } else {
+            break;
+        }
+    }
+}
+
+void HleContext::wakeEventFlagWaiters(i32 evfId) {
+    auto it = eventFlags.find(evfId);
+    if (it == eventFlags.end()) return;
+    auto& ef = it->second;
+    std::deque<i32> remaining;
+    while (!ef.waiters.empty()) {
+        i32 tid = ef.waiters.front();
+        ef.waiters.pop_front();
+        GuestThread* wt = findThread(tid);
+        if (!wt || wt->status != GuestThreadStatus::WaitingEventFlag) continue;
+        const bool needAll = (wt->waitMode & 0x02u) != 0; // SCE_KERNEL_EVF_WAITMODE_AND vs OR
+        const bool matched = needAll ? ((ef.pattern & wt->waitPattern) == wt->waitPattern)
+                                     : ((ef.pattern & wt->waitPattern) != 0);
+        if (matched) {
+            if (wt->waitOutPtr != 0) mem.write(wt->waitOutPtr, ef.pattern);
+            if (wt->waitMode & 0x10u) ef.pattern = 0; // CLEAR_ALL
+            else if (wt->waitMode & 0x20u) ef.pattern &= ~wt->waitPattern; // CLEAR_PAT
+            wt->status = GuestThreadStatus::Runnable;
+            wt->waitHandle = 0;
+            wt->waitPattern = 0;
+            wt->waitMode = 0;
+            wt->waitOutPtr = 0;
+            wt->cpu.gpr[RAX] = SCE_OK;
+        } else {
+            remaining.push_back(tid);
+        }
+    }
+    ef.waiters = std::move(remaining);
+}
+
+void HleContext::finishThread(i32 tid, u64 exitVal) {
+    GuestThread* t = findThread(tid);
+    if (!t) return;
+    t->status = GuestThreadStatus::Finished;
+    t->exitValue = exitVal;
+    for (auto& other : threads) {
+        if (other.status == GuestThreadStatus::WaitingJoin && other.waitHandle == tid) {
+            if (other.waitOutPtr != 0) mem.write(other.waitOutPtr, exitVal);
+            other.status = GuestThreadStatus::Runnable;
+            other.waitHandle = 0;
+            other.waitOutPtr = 0;
+            other.cpu.gpr[RAX] = SCE_OK;
+        }
+    }
+    yieldRequested.store(true, std::memory_order_release);
+}
+
+void HleContext::ensureStdioInitialized() {
+    if (stdinFileAddr != 0) return;
+    stdinFileAddr = mem.heapAlloc(32);
+    stdoutFileAddr = mem.heapAlloc(32);
+    stderrFileAddr = mem.heapAlloc(32);
+    if (stdinFileAddr) stdioFiles[stdinFileAddr] = GuestStdioFile{stdinFileAddr, 0, false, false, -1, true};
+    if (stdoutFileAddr) stdioFiles[stdoutFileAddr] = GuestStdioFile{stdoutFileAddr, 1, false, false, -1, true};
+    if (stderrFileAddr) stdioFiles[stderrFileAddr] = GuestStdioFile{stderrFileAddr, 2, false, false, -1, true};
 }
 
 HleRegistry::HleRegistry(MemoryManager& mem) : mem_(mem) {}
@@ -251,7 +469,11 @@ void HleRegistry::registerAllOrbisModules() {
     modules::registerLibSceLibcInternal(*this);
     modules::registerLibSceSaveData(*this);
     modules::registerLibSceAppContent(*this);
-    LOG_INFO("hle", "Registered %zu Orbis HLE symbols across 12 modules", entries_.size());
+    modules::registerLibSceCommonDialog(*this);
+    modules::registerLibSceMsgDialog(*this);
+    modules::registerLibScePlayGo(*this);
+    modules::registerLibSceNpManager(*this);
+    LOG_INFO("hle", "Registered %zu Orbis HLE symbols across 16 modules", entries_.size());
 }
 
 } // namespace gunther

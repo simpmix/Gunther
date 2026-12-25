@@ -2,7 +2,11 @@ package com.gunther.ps4emu
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
@@ -71,8 +75,20 @@ fun GuntherApp() {
         }
     }
 
+    val scope = rememberCoroutineScope()
     val bundledTitles = remember {
         listOf(
+            HomebrewTitle(
+                id = "BREW00005",
+                title = "ZERO-VECTOR",
+                subtitle = "Playable 60 FPS /app0 arcade shooter — textured sprites, glow particles, DS4 rumble & audio.",
+                assetFile = null,
+                sfoFile = null,
+                tag = "ARCADE / 60FPS",
+                category = "GAME",
+                assetGameDir = "homebrew/games/BREW00005",
+                isGameDir = true
+            ),
             HomebrewTitle(
                 id = "BREW00001",
                 title = "Orbis 3D Cube",
@@ -163,6 +179,50 @@ fun GuntherApp() {
         tab = AppTab.PLAYING
     }
 
+    fun launchGameDir(dirPath: String, name: String, titleId: String, resumeAutoSave: Boolean = false) {
+        errorBanner = null
+        val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
+        applyNativeConfig(effective)
+        titleMeta = LibraryStore.recordLaunch(context, name)
+        val err = EmulatorBridge.nativeLoadGameDir(dirPath)
+        activeTitle = name
+        if (err.isNotEmpty()) {
+            errorBanner = err
+        } else {
+            if (resumeAutoSave) {
+                val path = SettingsStore.autoSavePath(context, name)
+                if (File(path).exists()) {
+                    val loadErr = EmulatorBridge.nativeLoadState(path)
+                    if (loadErr.isNotEmpty()) errorBanner = "Auto-resume failed: $loadErr"
+                }
+            }
+            EmulatorBridge.nativeStart()
+        }
+        tab = AppTab.PLAYING
+    }
+
+    fun launchElfFile(filePath: String, name: String, titleId: String, resumeAutoSave: Boolean = false) {
+        errorBanner = null
+        val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
+        applyNativeConfig(effective)
+        titleMeta = LibraryStore.recordLaunch(context, name)
+        val err = EmulatorBridge.nativeLoadElfFile(filePath)
+        activeTitle = name
+        if (err.isNotEmpty()) {
+            errorBanner = err
+        } else {
+            if (resumeAutoSave) {
+                val path = SettingsStore.autoSavePath(context, name)
+                if (File(path).exists()) {
+                    val loadErr = EmulatorBridge.nativeLoadState(path)
+                    if (loadErr.isNotEmpty()) errorBanner = "Auto-resume failed: $loadErr"
+                }
+            }
+            EmulatorBridge.nativeStart()
+        }
+        tab = AppTab.PLAYING
+    }
+
     fun readAsset(path: String): ByteArray? = try {
         context.assets.open(path).use { it.readBytes() }
     } catch (_: Exception) {
@@ -181,12 +241,64 @@ fun GuntherApp() {
         tab = AppTab.INSPECTOR
     }
 
+    val openGameFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri: Uri? ->
+        if (treeUri != null) {
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    val docId = DocumentsContract.getTreeDocumentId(treeUri)
+                    val folderName = docId.substringAfterLast('/').substringAfterLast(':').ifEmpty { "MountedGame" }
+                    val destDir = File(context.filesDir, "games/${SettingsStore.safeSlug(folderName)}")
+                    if (destDir.exists()) destDir.deleteRecursively()
+                    destDir.mkdirs()
+                    copyDocumentTree(context, treeUri, docId, destDir)
+                    destDir to folderName
+                }
+                val (destDir, folderName) = result
+                val hasBoot = listOf("eboot.bin", "eboot.elf", "eboot.self", "EBOOT.BIN").any { File(destDir, it).exists() }
+                if (!hasBoot) {
+                    errorBanner = "No eboot.bin / eboot.elf / eboot.self found in selected folder."
+                    inspectionReport = "Folder mount failed: $folderName\nExpected eboot.bin + optional sce_sys/param.sfo + assets/."
+                    tab = AppTab.INSPECTOR
+                } else {
+                    val imported = LibraryStore.importGameDirTitle(context, folderName, "GAME${(userTitles.size + 1).toString().padStart(5, '0')}", destDir.absolutePath)
+                    userTitles = LibraryStore.loadUserTitles(context)
+                    launchGameDir(destDir.absolutePath, imported.title, imported.id)
+                }
+            }
+        }
+    }
+
     val openForRun = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             val name = queryDisplayName(context, uri)
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            if (bytes != null) {
-                if (name.endsWith(".pkg", ignoreCase = true) || name.endsWith(".sfo", ignoreCase = true)) {
+            scope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                } ?: return@launch
+                if (name.endsWith(".pkg", ignoreCase = true)) {
+                    val extRes = withContext(Dispatchers.IO) {
+                        val tmpDir = File(context.filesDir, "tmp_pkg").apply { mkdirs() }
+                        val pkgFile = File(tmpDir, SettingsStore.safeSlug(name))
+                        pkgFile.writeBytes(bytes)
+                        val slug = SettingsStore.safeSlug(name.substringBeforeLast('.'))
+                        val outDir = File(context.filesDir, "games/$slug")
+                        val resStr = EmulatorBridge.nativeExtractFakePkg(pkgFile.absolutePath, outDir.absolutePath)
+                        Triple(resStr, outDir, slug)
+                    }
+                    val (resStr, outDir, slug) = extRes
+                    val hasBoot = listOf("eboot.bin", "eboot.elf", "eboot.self", "EBOOT.BIN").any { File(outDir, it).exists() }
+                    if (!resStr.startsWith("ERR:") && hasBoot) {
+                        val imported = LibraryStore.importGameDirTitle(context, slug, "FPKG${(userTitles.size + 1).toString().padStart(5, '0')}", outDir.absolutePath)
+                        userTitles = LibraryStore.loadUserTitles(context)
+                        launchGameDir(outDir.absolutePath, imported.title, imported.id)
+                    } else {
+                        val base = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
+                        val hashes = EmulatorBridge.nativeComputeChecksums(bytes)
+                        val note = if (resStr.startsWith("ERR:")) "\n\nExtract note: ${resStr.removePrefix("ERR:")}" else "\n\nExtracted $resStr plain entries to ${outDir.name}/ (no eboot.bin present)."
+                        inspectionReport = "$base$note\n\n--- Preservation Checksums ---\n$hashes"
+                        tab = AppTab.INSPECTOR
+                    }
+                } else if (name.endsWith(".sfo", ignoreCase = true)) {
                     val base = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
                     val hashes = EmulatorBridge.nativeComputeChecksums(bytes)
                     inspectionReport = "$base\n--- Preservation Checksums ---\n$hashes"
@@ -194,7 +306,8 @@ fun GuntherApp() {
                 } else {
                     val imported = LibraryStore.importUserTitle(context, name, bytes)
                     userTitles = LibraryStore.loadUserTitles(context)
-                    launchBytes(bytes, imported.title, imported.id)
+                    if (imported.storedPath != null) launchElfFile(imported.storedPath, imported.title, imported.id)
+                    else launchBytes(bytes, imported.title, imported.id)
                 }
             }
         }
@@ -261,18 +374,35 @@ fun GuntherApp() {
                         connectedGamepads = connectedGamepads.size,
                         resumeVersion = resumeVersion,
                         onLaunchTitle = { item, resume ->
-                            val bytes = when {
-                                item.storedPath != null -> try { File(item.storedPath).readBytes() } catch (_: Exception) { null }
-                                item.assetFile != null -> readAsset(item.assetFile)
-                                else -> null
+                            when {
+                                item.assetGameDir != null -> {
+                                    scope.launch {
+                                        val dir = withContext(Dispatchers.IO) {
+                                            val outDir = File(context.filesDir, "games/${item.id}")
+                                            copyAssetDir(context, item.assetGameDir, outDir)
+                                            outDir
+                                        }
+                                        launchGameDir(dir.absolutePath, item.title, item.id, resumeAutoSave = resume)
+                                    }
+                                }
+                                item.isGameDir && item.storedPath != null -> {
+                                    launchGameDir(item.storedPath, item.title, item.id, resumeAutoSave = resume)
+                                }
+                                item.storedPath != null -> {
+                                    launchElfFile(item.storedPath, item.title, item.id, resumeAutoSave = resume)
+                                }
+                                item.assetFile != null -> {
+                                    val bytes = readAsset(item.assetFile)
+                                    if (bytes != null) launchBytes(bytes, item.title, item.id, resumeAutoSave = resume)
+                                }
                             }
-                            if (bytes != null) launchBytes(bytes, item.title, item.id, resumeAutoSave = resume)
                         },
                         onDeleteUserTitle = { item ->
                             userTitles = LibraryStore.deleteUserTitle(context, item)
                             resumeVersion++
                         },
                         onImportBinary = { openForRun.launch(arrayOf("*/*")) },
+                        onImportGameFolder = { openGameFolder.launch(null) },
                         onInspectSamplePkg = { inspectSamplePkg() }
                     )
                     AppTab.INSPECTOR -> InspectorScreen(
@@ -388,5 +518,53 @@ private fun queryDisplayName(context: Context, uri: Uri): String {
         } ?: "homebrew.elf"
     } catch (_: Exception) {
         "homebrew.elf"
+    }
+}
+
+private fun copyAssetDir(context: Context, assetPath: String, outDir: File) {
+    val entries = context.assets.list(assetPath) ?: return
+    if (entries.isEmpty()) {
+        outDir.parentFile?.mkdirs()
+        if (!outDir.exists()) {
+            context.assets.open(assetPath).use { inp ->
+                outDir.outputStream().use { out -> inp.copyTo(out) }
+            }
+        }
+        return
+    }
+    outDir.mkdirs()
+    for (entry in entries) {
+        copyAssetDir(context, "$assetPath/$entry", File(outDir, entry))
+    }
+}
+
+private fun copyDocumentTree(context: Context, treeUri: Uri, parentDocId: String, destDir: File) {
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+    val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE
+    )
+    context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+        while (cursor.moveToNext()) {
+            val childId = cursor.getString(0) ?: continue
+            val name = cursor.getString(1) ?: continue
+            val mime = cursor.getString(2) ?: ""
+            // Sanitize relative names to avoid path traversal
+            if (name.contains('/') || name.contains('\\') || name == "." || name == "..") continue
+            val target = File(destDir, name)
+            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                target.mkdirs()
+                copyDocumentTree(context, treeUri, childId, target)
+            } else {
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                try {
+                    context.contentResolver.openInputStream(docUri)?.use { inp ->
+                        target.outputStream().use { out -> inp.copyTo(out) }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 }

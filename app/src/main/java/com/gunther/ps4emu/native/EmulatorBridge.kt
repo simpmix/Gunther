@@ -35,6 +35,9 @@ object EmulatorBridge {
     )
 
     external fun nativeLoadElfBytes(data: ByteArray, displayName: String, titleId: String): String
+    external fun nativeLoadElfFile(filePath: String): String
+    external fun nativeLoadGameDir(dirPath: String): String
+    external fun nativeExtractFakePkg(pkgPath: String, outDir: String): String
     external fun nativeAttachSurface(surface: android.view.Surface)
     external fun nativeSurfaceChanged(surface: android.view.Surface)
     external fun nativeDetachSurface()

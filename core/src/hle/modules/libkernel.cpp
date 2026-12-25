@@ -27,6 +27,16 @@ void registerLibKernel(HleRegistry& reg) {
 
     reg.registerFunc(kMod, "sceKernelUsleep", [](HleContext& ctx, CpuState& cpu) {
         u64 us = cpu.gpr[RDI];
+        if (ctx.hasMultipleThreads()) {
+            ctx.ensureMainThreadLocked(cpu);
+            if (auto* t = ctx.findThread(ctx.activeTid)) {
+                t->status = GuestThreadStatus::Sleeping;
+                t->sleepUntilUs = ctx.elapsedUs() + std::min<u64>(us, 100000ULL);
+                ctx.yieldRequested.store(true, std::memory_order_release);
+            }
+            cpu.gpr[RAX] = SCE_OK;
+            return;
+        }
         if (us > 0 && us <= 100000) {
             if (!ctx.stopRequested.load()) {
                 std::this_thread::sleep_for(std::chrono::microseconds(std::min<u64>(us, 20000)));
@@ -170,21 +180,154 @@ void registerLibKernel(HleRegistry& reg) {
         cpu.gpr[RAX] = SCE_OK;
     });
 
+    reg.registerFunc(kMod, "__gunther_thread_exit", [](HleContext& ctx, CpuState& cpu) {
+        ctx.finishThread(ctx.activeTid, cpu.gpr[RAX]);
+        cpu.halted = true;
+    });
+
+    reg.registerFunc(kMod, "scePthreadCreate", [](HleContext& ctx, CpuState& cpu) {
+        // (ScePthread* outThread, const ScePthreadAttr* attr, void*(*entry)(void*), void* arg, const char* name)
+        VAddr outThreadPtr = cpu.gpr[RDI];
+        VAddr entryAddr = cpu.gpr[RDX];
+        VAddr arg = cpu.gpr[RCX];
+        std::string tname = (cpu.gpr[R8] != 0) ? ctx.mem.readCString(cpu.gpr[R8], 32) : "worker";
+        if (entryAddr == 0) {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL));
+            return;
+        }
+        ctx.ensureMainThreadLocked(cpu);
+        if (ctx.threadExitThunk == 0) {
+            ctx.threadExitThunk = ctx.registry.resolve("__gunther_thread_exit");
+        }
+        const u64 stackSize = 512ULL * 1024ULL;
+        const u64 tlsSize = 64ULL * 1024ULL;
+        auto stackRes = ctx.mem.mapFlexible(stackSize, MemProt::RW, "pthread_stack_" + tname);
+        auto tlsRes = ctx.mem.mapFlexible(tlsSize, MemProt::RW, "pthread_tls_" + tname);
+        if (!stackRes || !tlsRes) {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ENOMEM));
+            return;
+        }
+        ctx.mem.write(tlsRes.value, tlsRes.value); // fs:[0] self-pointer
+        VAddr stackTop = stackRes.value + stackSize;
+        // Return target when entry function executes `ret`
+        ctx.mem.write(stackTop - 8, ctx.threadExitThunk != 0 ? ctx.threadExitThunk : kExitSentinelAddr);
+
+        GuestThread gt;
+        gt.tid = ctx.nextTid++;
+        gt.name = std::move(tname);
+        gt.status = GuestThreadStatus::Runnable;
+        gt.stackBase = stackRes.value;
+        gt.stackSize = stackSize;
+        gt.tlsBase = tlsRes.value;
+        gt.cpu.reset();
+        gt.cpu.fsBase = tlsRes.value;
+        gt.cpu.rip = entryAddr;
+        gt.cpu.gpr[RDI] = arg;
+        gt.cpu.gpr[RSP] = stackTop - 8;
+        ctx.threads.push_back(std::move(gt));
+        ctx.activeThreadCount.store(static_cast<u32>(ctx.threads.size()), std::memory_order_relaxed);
+        i32 newTid = ctx.threads.back().tid;
+        if (outThreadPtr != 0) ctx.mem.write(outThreadPtr, static_cast<u64>(newTid));
+        ctx.yieldRequested.store(true, std::memory_order_release);
+        LOG_INFO("pthread", "Spawned guest thread tid=%d entry=%s", newTid, toHex(entryAddr).c_str());
+        cpu.gpr[RAX] = SCE_OK;
+    });
+
+    reg.registerFunc(kMod, "scePthreadExit", [](HleContext& ctx, CpuState& cpu) {
+        u64 val = cpu.gpr[RDI];
+        if (ctx.activeTid == 1 && !ctx.hasMultipleThreads()) {
+            ctx.exitCode = static_cast<i32>(val);
+            ctx.exitCalled.store(true);
+            cpu.halted = true;
+            return;
+        }
+        ctx.finishThread(ctx.activeTid, val);
+        cpu.halted = true;
+    });
+
+    reg.registerFunc(kMod, "scePthreadJoin", [](HleContext& ctx, CpuState& cpu) {
+        i32 targetTid = static_cast<i32>(cpu.gpr[RDI]);
+        VAddr retValPtr = cpu.gpr[RSI];
+        if (targetTid == ctx.activeTid) {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL));
+            return;
+        }
+        GuestThread* target = ctx.findThread(targetTid);
+        if (!target) {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ESRCH));
+            return;
+        }
+        if (target->status == GuestThreadStatus::Finished) {
+            if (retValPtr != 0) ctx.mem.write(retValPtr, target->exitValue);
+            cpu.gpr[RAX] = SCE_OK;
+            return;
+        }
+        ctx.ensureMainThreadLocked(cpu);
+        if (GuestThread* cur = ctx.findThread(ctx.activeTid)) {
+            cur->status = GuestThreadStatus::WaitingJoin;
+            cur->waitHandle = targetTid;
+            cur->waitOutPtr = retValPtr;
+            ctx.yieldRequested.store(true, std::memory_order_release);
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+
+    reg.registerFunc(kMod, "scePthreadDetach", [](HleContext& ctx, CpuState& cpu) {
+        if (GuestThread* t = ctx.findThread(static_cast<i32>(cpu.gpr[RDI]))) {
+            t->detached = true;
+            cpu.gpr[RAX] = SCE_OK;
+        } else {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ESRCH));
+        }
+    });
+
     reg.registerFunc(kMod, "scePthreadMutexInit", [](HleContext& ctx, CpuState& cpu) {
         VAddr m = cpu.gpr[RDI];
         ctx.mutexStates[m] = 0;
+        ctx.mutexes[m] = GuestMutex{};
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "scePthreadMutexLock", [](HleContext& ctx, CpuState& cpu) {
-        ctx.mutexStates[cpu.gpr[RDI]] = 1;
-        cpu.gpr[RAX] = SCE_OK;
+        if (ctx.acquireOrBlockMutex(cpu.gpr[RDI], cpu)) {
+            cpu.gpr[RAX] = SCE_OK;
+        }
+    });
+    reg.registerFunc(kMod, "scePthreadMutexTrylock", [](HleContext& ctx, CpuState& cpu) {
+        VAddr m = cpu.gpr[RDI];
+        auto& mtx = ctx.mutexes[m];
+        if (mtx.ownerTid == 0 || mtx.ownerTid == ctx.activeTid) {
+            mtx.ownerTid = ctx.activeTid;
+            mtx.lockCount++;
+            ctx.mutexStates[m] = 1;
+            cpu.gpr[RAX] = SCE_OK;
+        } else {
+            cpu.gpr[RAX] = 16; // EBUSY
+        }
     });
     reg.registerFunc(kMod, "scePthreadMutexUnlock", [](HleContext& ctx, CpuState& cpu) {
-        ctx.mutexStates[cpu.gpr[RDI]] = 0;
+        ctx.wakeMutexWaiters(cpu.gpr[RDI]);
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "scePthreadMutexDestroy", [](HleContext& ctx, CpuState& cpu) {
         ctx.mutexStates.erase(cpu.gpr[RDI]);
+        ctx.mutexes.erase(cpu.gpr[RDI]);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadOnce", [](HleContext& ctx, CpuState& cpu) {
+        VAddr oncePtr = cpu.gpr[RDI];
+        VAddr initFn = cpu.gpr[RSI];
+        i32 flag = 0;
+        if (oncePtr != 0) ctx.mem.read(oncePtr, flag);
+        if (flag == 0 && initFn != 0) {
+            if (oncePtr != 0) ctx.mem.write(oncePtr, static_cast<i32>(1));
+            ctx.cpu.callGuest(initFn, 0, 0, 0, 0, 250000);
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadRename", [](HleContext& ctx, CpuState& cpu) {
+        if (GuestThread* t = ctx.findThread(static_cast<i32>(cpu.gpr[RDI]))) {
+            t->name = ctx.mem.readCString(cpu.gpr[RSI], 32);
+        }
         cpu.gpr[RAX] = SCE_OK;
     });
 
@@ -336,8 +479,8 @@ void registerLibKernel(HleRegistry& reg) {
         cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EAGAIN));
     });
 
-    reg.registerFunc(kMod, "scePthreadSelf", [](HleContext&, CpuState& cpu) {
-        cpu.gpr[RAX] = 1;
+    reg.registerFunc(kMod, "scePthreadSelf", [](HleContext& ctx, CpuState& cpu) {
+        cpu.gpr[RAX] = static_cast<u64>(ctx.activeTid);
     });
     reg.registerFunc(kMod, "scePthreadAttrInit", [](HleContext&, CpuState& cpu) {
         cpu.gpr[RAX] = SCE_OK;
@@ -345,13 +488,21 @@ void registerLibKernel(HleRegistry& reg) {
     reg.registerFunc(kMod, "scePthreadAttrDestroy", [](HleContext&, CpuState& cpu) {
         cpu.gpr[RAX] = SCE_OK;
     });
+    reg.registerFunc(kMod, "scePthreadAttrSetstacksize", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrGetstacksize", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u64>(512ULL * 1024ULL));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadAttrSetdetachstate", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadCondInit", [](HleContext&, CpuState& cpu) {
         cpu.gpr[RAX] = SCE_OK;
     });
-    reg.registerFunc(kMod, "scePthreadCondSignal", [](HleContext&, CpuState& cpu) {
+    reg.registerFunc(kMod, "scePthreadCondSignal", [](HleContext& ctx, CpuState& cpu) {
+        ctx.wakeCondWaiters(cpu.gpr[RDI], false);
         cpu.gpr[RAX] = SCE_OK;
     });
-    reg.registerFunc(kMod, "scePthreadCondDestroy", [](HleContext&, CpuState& cpu) {
+    reg.registerFunc(kMod, "scePthreadCondDestroy", [](HleContext& ctx, CpuState& cpu) {
+        ctx.condWaiters.erase(cpu.gpr[RDI]);
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "sceKernelMmap", [](HleContext& ctx, CpuState& cpu) {
@@ -417,17 +568,180 @@ void registerLibKernel(HleRegistry& reg) {
     reg.registerFunc(kMod, "scePthreadMutexattrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadMutexattrSettype", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadMutexattrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadCondWait", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadCondTimedwait", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadCondBroadcast", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadCondWait", [](HleContext& ctx, CpuState& cpu) {
+        if (!ctx.hasMultipleThreads()) { cpu.gpr[RAX] = SCE_OK; return; }
+        VAddr condAddr = cpu.gpr[RDI];
+        VAddr mtxAddr = cpu.gpr[RSI];
+        ctx.wakeMutexWaiters(mtxAddr);
+        ctx.ensureMainThreadLocked(cpu);
+        if (GuestThread* cur = ctx.findThread(ctx.activeTid)) {
+            cur->status = GuestThreadStatus::WaitingCond;
+            cur->waitAddr = condAddr;
+            cur->waitAuxAddr = mtxAddr;
+            ctx.condWaiters[condAddr].push_back(ctx.activeTid);
+            ctx.yieldRequested.store(true, std::memory_order_release);
+        }
+    });
+    reg.registerFunc(kMod, "scePthreadCondTimedwait", [](HleContext& ctx, CpuState& cpu) {
+        if (!ctx.hasMultipleThreads()) { cpu.gpr[RAX] = SCE_OK; return; }
+        VAddr condAddr = cpu.gpr[RDI];
+        VAddr mtxAddr = cpu.gpr[RSI];
+        ctx.wakeMutexWaiters(mtxAddr);
+        ctx.ensureMainThreadLocked(cpu);
+        if (GuestThread* cur = ctx.findThread(ctx.activeTid)) {
+            cur->status = GuestThreadStatus::WaitingCond;
+            cur->waitAddr = condAddr;
+            cur->waitAuxAddr = mtxAddr;
+            cur->sleepUntilUs = ctx.elapsedUs() + 16000ULL;
+            ctx.condWaiters[condAddr].push_back(ctx.activeTid);
+            ctx.yieldRequested.store(true, std::memory_order_release);
+        }
+    });
+    reg.registerFunc(kMod, "scePthreadCondBroadcast", [](HleContext& ctx, CpuState& cpu) {
+        ctx.wakeCondWaiters(cpu.gpr[RDI], true);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelCreateSema", [](HleContext& ctx, CpuState& cpu) {
+        // (outSema*, name, attr, initCount, maxCount, opt)
+        VAddr outPtr = cpu.gpr[RDI];
+        std::string nm = ctx.mem.readCString(cpu.gpr[RSI], 32);
+        i32 initCnt = static_cast<i32>(cpu.gpr[RCX]);
+        i32 maxCnt = std::max<i32>(1, static_cast<i32>(cpu.gpr[R8]));
+        i32 id = ctx.nextSemaId++;
+        ctx.semaphores[id] = GuestSema{id, nm, std::clamp(initCnt, 0, maxCnt), maxCnt, {}};
+        if (outPtr != 0) ctx.mem.write(outPtr, static_cast<u64>(id));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelDeleteSema", [](HleContext& ctx, CpuState& cpu) {
+        ctx.semaphores.erase(static_cast<i32>(cpu.gpr[RDI]));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelPollSema", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.semaphores.find(static_cast<i32>(cpu.gpr[RDI]));
+        i32 need = std::max<i32>(1, static_cast<i32>(cpu.gpr[RSI]));
+        if (it == ctx.semaphores.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        if (it->second.count >= need) { it->second.count -= need; cpu.gpr[RAX] = SCE_OK; }
+        else { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EAGAIN)); }
+    });
+    reg.registerFunc(kMod, "sceKernelWaitSema", [](HleContext& ctx, CpuState& cpu) {
+        i32 id = static_cast<i32>(cpu.gpr[RDI]);
+        i32 need = std::max<i32>(1, static_cast<i32>(cpu.gpr[RSI]));
+        auto it = ctx.semaphores.find(id);
+        if (it == ctx.semaphores.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        if (it->second.count >= need) { it->second.count -= need; cpu.gpr[RAX] = SCE_OK; return; }
+        if (!ctx.hasMultipleThreads()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EAGAIN)); return; }
+        if (GuestThread* cur = ctx.findThread(ctx.activeTid)) {
+            cur->status = GuestThreadStatus::WaitingSema;
+            cur->waitHandle = id;
+            cur->waitCount = need;
+            it->second.waiters.push_back(ctx.activeTid);
+            ctx.yieldRequested.store(true, std::memory_order_release);
+        }
+    });
+    reg.registerFunc(kMod, "sceKernelSignalSema", [](HleContext& ctx, CpuState& cpu) {
+        i32 id = static_cast<i32>(cpu.gpr[RDI]);
+        i32 inc = std::max<i32>(1, static_cast<i32>(cpu.gpr[RSI]));
+        auto it = ctx.semaphores.find(id);
+        if (it == ctx.semaphores.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        it->second.count = std::min(it->second.maxCount, it->second.count + inc);
+        ctx.wakeSemaWaiters(id);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelCreateEventFlag", [](HleContext& ctx, CpuState& cpu) {
+        VAddr outPtr = cpu.gpr[RDI];
+        std::string nm = ctx.mem.readCString(cpu.gpr[RSI], 32);
+        u32 attr = static_cast<u32>(cpu.gpr[RDX]);
+        u64 initPat = cpu.gpr[RCX];
+        i32 id = ctx.nextEventFlagId++;
+        ctx.eventFlags[id] = GuestEventFlag{id, nm, initPat, attr, {}};
+        if (outPtr != 0) ctx.mem.write(outPtr, static_cast<u64>(id));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelDeleteEventFlag", [](HleContext& ctx, CpuState& cpu) {
+        ctx.eventFlags.erase(static_cast<i32>(cpu.gpr[RDI]));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelSetEventFlag", [](HleContext& ctx, CpuState& cpu) {
+        i32 id = static_cast<i32>(cpu.gpr[RDI]);
+        auto it = ctx.eventFlags.find(id);
+        if (it == ctx.eventFlags.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        it->second.pattern |= cpu.gpr[RSI];
+        ctx.wakeEventFlagWaiters(id);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelClearEventFlag", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.eventFlags.find(static_cast<i32>(cpu.gpr[RDI]));
+        if (it == ctx.eventFlags.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        it->second.pattern &= cpu.gpr[RSI];
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelPollEventFlag", [](HleContext& ctx, CpuState& cpu) {
+        i32 id = static_cast<i32>(cpu.gpr[RDI]);
+        u64 bitPat = cpu.gpr[RSI];
+        u32 mode = static_cast<u32>(cpu.gpr[RDX]);
+        VAddr resultPtr = cpu.gpr[RCX];
+        auto it = ctx.eventFlags.find(id);
+        if (it == ctx.eventFlags.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        bool needAll = (mode & 0x02u) != 0;
+        bool matched = needAll ? ((it->second.pattern & bitPat) == bitPat) : ((it->second.pattern & bitPat) != 0);
+        if (resultPtr != 0) ctx.mem.write(resultPtr, it->second.pattern);
+        if (matched) {
+            if (mode & 0x10u) it->second.pattern = 0;
+            else if (mode & 0x20u) it->second.pattern &= ~bitPat;
+            cpu.gpr[RAX] = SCE_OK;
+        } else {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EAGAIN));
+        }
+    });
+    reg.registerFunc(kMod, "sceKernelWaitEventFlag", [](HleContext& ctx, CpuState& cpu) {
+        i32 id = static_cast<i32>(cpu.gpr[RDI]);
+        u64 bitPat = cpu.gpr[RSI];
+        u32 mode = static_cast<u32>(cpu.gpr[RDX]);
+        VAddr resultPtr = cpu.gpr[RCX];
+        auto it = ctx.eventFlags.find(id);
+        if (it == ctx.eventFlags.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        bool needAll = (mode & 0x02u) != 0;
+        bool matched = needAll ? ((it->second.pattern & bitPat) == bitPat) : ((it->second.pattern & bitPat) != 0);
+        if (matched) {
+            if (resultPtr != 0) ctx.mem.write(resultPtr, it->second.pattern);
+            if (mode & 0x10u) it->second.pattern = 0;
+            else if (mode & 0x20u) it->second.pattern &= ~bitPat;
+            cpu.gpr[RAX] = SCE_OK;
+            return;
+        }
+        if (!ctx.hasMultipleThreads()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EAGAIN)); return; }
+        if (GuestThread* cur = ctx.findThread(ctx.activeTid)) {
+            cur->status = GuestThreadStatus::WaitingEventFlag;
+            cur->waitHandle = id;
+            cur->waitPattern = bitPat;
+            cur->waitMode = mode;
+            cur->waitOutPtr = resultPtr;
+            it->second.waiters.push_back(ctx.activeTid);
+            ctx.yieldRequested.store(true, std::memory_order_release);
+        }
+    });
+    reg.registerFunc(kMod, "sceKernelMkdir", [](HleContext& ctx, CpuState& cpu) {
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(ctx.vfs.mkdir(ctx.mem.readCString(cpu.gpr[RDI]))));
+    });
+    reg.registerFunc(kMod, "sceKernelUnlink", [](HleContext& ctx, CpuState& cpu) {
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(ctx.vfs.unlink(ctx.mem.readCString(cpu.gpr[RDI]))));
+    });
+    reg.registerFunc(kMod, "sceKernelRename", [](HleContext& ctx, CpuState& cpu) {
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(ctx.vfs.rename(
+            ctx.mem.readCString(cpu.gpr[RDI]), ctx.mem.readCString(cpu.gpr[RSI]))));
+    });
+    reg.registerFunc(kMod, "sceKernelSync", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadRwlockInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadRwlockRdlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadRwlockWrlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadRwlockUnlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadRwlockDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadGetthreadid", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
+    reg.registerFunc(kMod, "scePthreadGetthreadid", [](HleContext& ctx, CpuState& cpu) { cpu.gpr[RAX] = static_cast<u64>(ctx.activeTid); });
     reg.registerFunc(kMod, "scePthreadEqual", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = (cpu.gpr[RDI] == cpu.gpr[RSI]) ? 1 : 0; });
-    reg.registerFunc(kMod, "scePthreadYield", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadYield", [](HleContext& ctx, CpuState& cpu) {
+        if (ctx.hasMultipleThreads()) ctx.yieldRequested.store(true, std::memory_order_release);
+        cpu.gpr[RAX] = SCE_OK;
+    });
 }
 
 } // namespace gunther::modules

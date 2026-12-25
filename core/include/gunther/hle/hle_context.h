@@ -2,11 +2,13 @@
 
 #include "gunther/audio/audio_mixer.h"
 #include "gunther/common/types.h"
+#include "gunther/cpu/x86_64_state.h"
 #include "gunther/gpu/liverpool_gpu.h"
 #include "gunther/input/pad_state.h"
 #include "gunther/vfs/vfs.h"
 
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -41,6 +43,70 @@ struct VideoOutHandle {
     i32 lastBufferIndex = 0;
     u64 lastFlipTimeUs = 0;
     bool preferGuestMemory = true;
+};
+
+enum class GuestThreadStatus : u8 {
+    Runnable = 0,
+    Sleeping = 1,
+    WaitingMutex = 2,
+    WaitingCond = 3,
+    WaitingJoin = 4,
+    WaitingSema = 5,
+    WaitingEventFlag = 6,
+    Finished = 7,
+};
+
+struct GuestThread {
+    i32 tid = 1;
+    std::string name = "main";
+    GuestThreadStatus status = GuestThreadStatus::Runnable;
+    CpuState cpu{};
+    VAddr stackBase = 0;
+    u64 stackSize = 0;
+    VAddr tlsBase = 0;
+    bool detached = false;
+    u64 exitValue = 0;
+    u64 sleepUntilUs = 0;
+    // Wait descriptors (resolved directly by the waker without replaying HLE thunk!)
+    VAddr waitAddr = 0;      // mutex addr / cond addr
+    VAddr waitAuxAddr = 0;   // associated mutex for cond_wait
+    i32 waitHandle = 0;      // sema / evf / target tid
+    i32 waitCount = 0;       // sema need
+    u64 waitPattern = 0;     // evf pattern
+    u32 waitMode = 0;        // evf mode
+    VAddr waitOutPtr = 0;    // join retval* or evf result*
+    std::unordered_map<u32, u64> tlsSlots;
+};
+
+struct GuestMutex {
+    i32 ownerTid = 0;
+    u32 lockCount = 0;
+    std::deque<i32> waiters;
+};
+
+struct GuestSema {
+    i32 id = 0;
+    std::string name;
+    i32 count = 0;
+    i32 maxCount = 1;
+    std::deque<i32> waiters;
+};
+
+struct GuestEventFlag {
+    i32 id = 0;
+    std::string name;
+    u64 pattern = 0;
+    u32 attr = 0;
+    std::deque<i32> waiters;
+};
+
+struct GuestStdioFile {
+    VAddr guestAddr = 0;
+    i32 fd = -1;
+    bool eof = false;
+    bool err = false;
+    i32 ungetChar = -1;
+    bool isStdStream = false;
 };
 
 struct HleStateSnapshot {
@@ -81,12 +147,32 @@ struct HleContext {
     std::unordered_map<u32, u64> pthreadKeys;
     i32 nextPthreadKey = 1;
     std::unordered_map<VAddr, u64> mutexStates;
+    std::unordered_map<VAddr, GuestMutex> mutexes;
+    std::unordered_map<VAddr, std::deque<i32>> condWaiters;
+    std::vector<GuestThread> threads;
+    i32 activeTid = 1;
+    i32 nextTid = 2;
+    VAddr threadExitThunk = 0;
+    std::atomic<bool> yieldRequested{false};
+    std::atomic<u32> activeThreadCount{1};
+    std::unordered_map<i32, GuestSema> semaphores;
+    i32 nextSemaId = 1;
+    std::unordered_map<i32, GuestEventFlag> eventFlags;
+    i32 nextEventFlagId = 1;
+    std::unordered_map<VAddr, GuestStdioFile> stdioFiles;
+    VAddr stdinFileAddr = 0;
+    VAddr stdoutFileAddr = 0;
+    VAddr stderrFileAddr = 0;
     std::unordered_map<i32, std::string> equeues;
     std::unordered_map<i32, u64> equeuePendingEvents;
     std::vector<i32> flipEventEqueues;
     i32 nextEqueueHandle = 1;
     bool saveDataInitialized = false;
     bool appContentInitialized = false;
+    bool commonDialogInitialized = false;
+    i32 msgDialogStatus = 0; // 0=NONE, 1=INITIALIZED, 2=RUNNING, 3=FINISHED
+    bool playGoInitialized = false;
+    u32 npState = 1; // 1 = SIGNED_OUT (offline)
     u32 rngState = 0x517CC1B7u;
     std::atomic<bool> stopRequested{false};
     std::atomic<bool> exitCalled{false};
@@ -113,6 +199,19 @@ struct HleContext {
     u64 elapsedUs() const;
     void reset();
     void signalFlipEvents();
+    // Guest threading helpers
+    void ensureMainThreadLocked(const CpuState& curCpu);
+    GuestThread* findThread(i32 tid);
+    const GuestThread* findThread(i32 tid) const;
+    bool hasMultipleThreads() const { return threads.size() > 1; }
+    void wakeMutexWaiters(VAddr mutexAddr);
+    void wakeCondWaiters(VAddr condAddr, bool broadcast);
+    void wakeSemaWaiters(i32 semaId);
+    void wakeEventFlagWaiters(i32 evfId);
+    void finishThread(i32 tid, u64 exitVal);
+    bool acquireOrBlockMutex(VAddr mutexAddr, CpuState& curCpu);
+    void ensureStdioInitialized();
+
     HleStateSnapshot captureSnapshot() const;
     void restoreSnapshot(const HleStateSnapshot& snap);
 };
@@ -130,6 +229,10 @@ void registerLibSceRtc(HleRegistry& reg);
 void registerLibSceLibcInternal(HleRegistry& reg);
 void registerLibSceSaveData(HleRegistry& reg);
 void registerLibSceAppContent(HleRegistry& reg);
+void registerLibSceCommonDialog(HleRegistry& reg);
+void registerLibSceMsgDialog(HleRegistry& reg);
+void registerLibScePlayGo(HleRegistry& reg);
+void registerLibSceNpManager(HleRegistry& reg);
 } // namespace modules
 
 } // namespace gunther

@@ -57,7 +57,8 @@ public:
                  const std::atomic<u64>* flipCounter, u64 flipBaseline,
                  bool watchdogEnabled, u64 watchdogMaxSpinSteps,
                  u64& spinSteps, VAddr& prevRip, std::array<u64, 16>& spinGprSnap,
-                 u64& spinRflagsSnap, bool& watchdogFired);
+                 u64& spinRflagsSnap, bool& watchdogFired,
+                 std::atomic<bool>* yieldFlag = nullptr);
 
     // Pre-decoded instruction cache controls (exact SMC invalidation via MemoryManager codeGen)
     void setDecodeCacheEnabled(bool enabled) { decodeCacheEnabled_ = enabled; }
@@ -201,6 +202,7 @@ private:
         u8 scale = 0;
         u8 flags = 0;
         u8 srcSize = 0;
+        DecodedInst* nextHint = nullptr; // Chained direct-slot hint (zero hash on hot edges!)
     };
 
     static constexpr std::size_t kDecodeCacheSize = 8192;

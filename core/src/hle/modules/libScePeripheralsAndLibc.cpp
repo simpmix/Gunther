@@ -4,6 +4,8 @@
 #include "gunther/hle/hle_registry.h"
 #include "gunther/memory/memory_manager.h"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -689,6 +691,255 @@ void registerLibSceLibcInternal(HleRegistry& reg) {
     reg.registerFunc(kMod, "floor", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::floor(cpu.xmm[0].f64At(0))); });
     reg.registerFunc(kMod, "ceil", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::ceil(cpu.xmm[0].f64At(0))); });
     reg.registerFunc(kMod, "atan2", [](HleContext&, CpuState& cpu) { cpu.xmm[0].setF64At(0, std::atan2(cpu.xmm[0].f64At(0), cpu.xmm[1].f64At(0))); });
+
+    // --- Guest stdio FILE* backed directly by VirtualFileSystem (/app0, /data, /savedata0, /tmp) ---
+    reg.registerFunc(kMod, "fopen", [](HleContext& ctx, CpuState& cpu) {
+        ctx.ensureStdioInitialized();
+        std::string path = ctx.mem.readCString(cpu.gpr[RDI]);
+        std::string mode = ctx.mem.readCString(cpu.gpr[RSI]);
+        i32 flags = 0; // O_RDONLY
+        if (mode.find('w') != std::string::npos) flags = 0x0002 | 0x0200 | 0x0400; // O_RDWR|O_CREAT|O_TRUNC
+        else if (mode.find('a') != std::string::npos) flags = 0x0002 | 0x0200;
+        else if (mode.find('+') != std::string::npos) flags = 0x0002;
+        i32 fd = ctx.vfs.open(path, flags, 0644);
+        if (fd < 0) { cpu.gpr[RAX] = 0; return; }
+        VAddr handle = ctx.mem.heapAlloc(32);
+        if (handle == 0) { ctx.vfs.close(fd); cpu.gpr[RAX] = 0; return; }
+        ctx.stdioFiles[handle] = GuestStdioFile{handle, fd, false, false, -1, false};
+        cpu.gpr[RAX] = handle;
+    });
+    reg.registerFunc(kMod, "fclose", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.stdioFiles.find(cpu.gpr[RDI]);
+        if (it == ctx.stdioFiles.end()) { cpu.gpr[RAX] = static_cast<u64>(-1); return; }
+        if (!it->second.isStdStream) {
+            ctx.vfs.close(it->second.fd);
+            ctx.mem.heapFree(it->first);
+            ctx.stdioFiles.erase(it);
+        }
+        cpu.gpr[RAX] = 0;
+    });
+    reg.registerFunc(kMod, "fread", [](HleContext& ctx, CpuState& cpu) {
+        VAddr ptr = cpu.gpr[RDI];
+        u64 elemSz = cpu.gpr[RSI];
+        u64 count = cpu.gpr[RDX];
+        auto it = ctx.stdioFiles.find(cpu.gpr[RCX]);
+        if (it == ctx.stdioFiles.end() || elemSz == 0 || count == 0) { cpu.gpr[RAX] = 0; return; }
+        u64 total = std::min<u64>(elemSz * count, 16u * 1024u * 1024u);
+        u64 copied = 0;
+        if (it->second.ungetChar >= 0 && total > 0) {
+            u8 ch = static_cast<u8>(it->second.ungetChar);
+            it->second.ungetChar = -1;
+            ctx.mem.writeBytes(ptr, &ch, 1);
+            copied = 1;
+        }
+        ctx.ioScratch.resize(65536);
+        while (copied < total) {
+            u64 chunk = std::min<u64>(total - copied, 65536);
+            i64 got = ctx.vfs.read(it->second.fd, ctx.ioScratch.data(), chunk);
+            if (got <= 0) { it->second.eof = (got == 0); it->second.err = (got < 0); break; }
+            ctx.mem.writeBytes(ptr + copied, ctx.ioScratch.data(), static_cast<std::size_t>(got));
+            copied += static_cast<u64>(got);
+            if (static_cast<u64>(got) < chunk) { it->second.eof = true; break; }
+        }
+        cpu.gpr[RAX] = copied / elemSz;
+    });
+    reg.registerFunc(kMod, "fwrite", [](HleContext& ctx, CpuState& cpu) {
+        VAddr ptr = cpu.gpr[RDI];
+        u64 elemSz = cpu.gpr[RSI];
+        u64 count = cpu.gpr[RDX];
+        auto it = ctx.stdioFiles.find(cpu.gpr[RCX]);
+        if (it == ctx.stdioFiles.end() || elemSz == 0 || count == 0) { cpu.gpr[RAX] = 0; return; }
+        u64 total = std::min<u64>(elemSz * count, 16u * 1024u * 1024u);
+        u64 written = 0;
+        ctx.ioScratch.resize(65536);
+        while (written < total) {
+            u64 chunk = std::min<u64>(total - written, 65536);
+            if (!ctx.mem.readBytes(ptr + written, ctx.ioScratch.data(), static_cast<std::size_t>(chunk))) break;
+            if (it->second.fd == 1 || it->second.fd == 2) {
+                std::lock_guard<std::mutex> lock(ctx.ioMutex);
+                ctx.stdoutBuffer.append(reinterpret_cast<const char*>(ctx.ioScratch.data()), static_cast<std::size_t>(chunk));
+                if (ctx.stdoutBuffer.size() > 8192) ctx.stdoutBuffer.erase(0, ctx.stdoutBuffer.size() - 8192);
+                written += chunk;
+            } else {
+                i64 n = ctx.vfs.write(it->second.fd, ctx.ioScratch.data(), chunk);
+                if (n <= 0) { it->second.err = true; break; }
+                written += static_cast<u64>(n);
+            }
+        }
+        cpu.gpr[RAX] = written / elemSz;
+    });
+    reg.registerFunc(kMod, "fseek", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.stdioFiles.find(cpu.gpr[RDI]);
+        if (it == ctx.stdioFiles.end()) { cpu.gpr[RAX] = static_cast<u64>(-1); return; }
+        it->second.eof = false;
+        it->second.ungetChar = -1;
+        i64 r = ctx.vfs.lseek(it->second.fd, static_cast<i64>(cpu.gpr[RSI]), static_cast<i32>(cpu.gpr[RDX]));
+        cpu.gpr[RAX] = (r >= 0) ? 0ULL : static_cast<u64>(-1);
+    });
+    reg.registerFunc(kMod, "ftell", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.stdioFiles.find(cpu.gpr[RDI]);
+        if (it == ctx.stdioFiles.end()) { cpu.gpr[RAX] = static_cast<u64>(-1); return; }
+        i64 pos = ctx.vfs.lseek(it->second.fd, 0, SEEK_CUR);
+        if (pos > 0 && it->second.ungetChar >= 0) pos -= 1;
+        cpu.gpr[RAX] = static_cast<u64>(pos);
+    });
+    reg.registerFunc(kMod, "feof", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.stdioFiles.find(cpu.gpr[RDI]);
+        cpu.gpr[RAX] = (it != ctx.stdioFiles.end() && it->second.eof) ? 1 : 0;
+    });
+    reg.registerFunc(kMod, "ferror", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.stdioFiles.find(cpu.gpr[RDI]);
+        cpu.gpr[RAX] = (it != ctx.stdioFiles.end() && it->second.err) ? 1 : 0;
+    });
+    reg.registerFunc(kMod, "clearerr", [](HleContext& ctx, CpuState& cpu) {
+        if (auto it = ctx.stdioFiles.find(cpu.gpr[RDI]); it != ctx.stdioFiles.end()) {
+            it->second.eof = false;
+            it->second.err = false;
+        }
+    });
+    reg.registerFunc(kMod, "fflush", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    reg.registerFunc(kMod, "fgetc", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.stdioFiles.find(cpu.gpr[RDI]);
+        if (it == ctx.stdioFiles.end()) { cpu.gpr[RAX] = static_cast<u64>(-1); return; }
+        if (it->second.ungetChar >= 0) {
+            i32 ch = it->second.ungetChar;
+            it->second.ungetChar = -1;
+            cpu.gpr[RAX] = static_cast<u64>(ch);
+            return;
+        }
+        u8 b = 0;
+        if (ctx.vfs.read(it->second.fd, &b, 1) == 1) cpu.gpr[RAX] = b;
+        else { it->second.eof = true; cpu.gpr[RAX] = static_cast<u64>(-1); }
+    });
+    reg.registerFunc(kMod, "ungetc", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.stdioFiles.find(cpu.gpr[RSI]);
+        if (it == ctx.stdioFiles.end()) { cpu.gpr[RAX] = static_cast<u64>(-1); return; }
+        it->second.ungetChar = static_cast<i32>(cpu.gpr[RDI] & 0xFFu);
+        it->second.eof = false;
+        cpu.gpr[RAX] = static_cast<u64>(it->second.ungetChar);
+    });
+    reg.registerFunc(kMod, "fgets", [](HleContext& ctx, CpuState& cpu) {
+        VAddr dst = cpu.gpr[RDI];
+        i32 maxN = static_cast<i32>(cpu.gpr[RSI]);
+        auto it = ctx.stdioFiles.find(cpu.gpr[RDX]);
+        if (it == ctx.stdioFiles.end() || dst == 0 || maxN <= 1) { cpu.gpr[RAX] = 0; return; }
+        std::string line;
+        for (i32 i = 0; i < maxN - 1; ++i) {
+            u8 b = 0;
+            if (it->second.ungetChar >= 0) {
+                b = static_cast<u8>(it->second.ungetChar);
+                it->second.ungetChar = -1;
+            } else if (ctx.vfs.read(it->second.fd, &b, 1) != 1) {
+                it->second.eof = true;
+                break;
+            }
+            line.push_back(static_cast<char>(b));
+            if (b == '\n') break;
+        }
+        if (line.empty()) { cpu.gpr[RAX] = 0; return; }
+        ctx.mem.writeCString(dst, line);
+        cpu.gpr[RAX] = dst;
+    });
+    reg.registerFunc(kMod, "fprintf", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.stdioFiles.find(cpu.gpr[RDI]);
+        std::string fmt = ctx.mem.readCString(cpu.gpr[RSI]);
+        std::string formatted = formatGuestPrintf(ctx, cpu, fmt, 2);
+        if (it == ctx.stdioFiles.end() || it->second.fd == 1 || it->second.fd == 2) {
+            std::lock_guard<std::mutex> lock(ctx.ioMutex);
+            ctx.stdoutBuffer += formatted;
+            if (ctx.stdoutBuffer.size() > 8192) ctx.stdoutBuffer.erase(0, ctx.stdoutBuffer.size() - 8192);
+        } else {
+            ctx.vfs.write(it->second.fd, reinterpret_cast<const u8*>(formatted.data()), formatted.size());
+        }
+        cpu.gpr[RAX] = formatted.size();
+    });
+
+    // --- Extra C/C++ runtime essentials used by OpenOrbis & compiled games ---
+    reg.registerFunc(kMod, "strdup", [](HleContext& ctx, CpuState& cpu) {
+        std::string s = ctx.mem.readCString(cpu.gpr[RDI], 65536);
+        VAddr p = ctx.mem.heapAlloc(s.size() + 1);
+        if (p != 0) ctx.mem.writeCString(p, s);
+        cpu.gpr[RAX] = p;
+    });
+    reg.registerFunc(kMod, "strrchr", [](HleContext& ctx, CpuState& cpu) {
+        std::string s = ctx.mem.readCString(cpu.gpr[RDI], 65536);
+        char ch = static_cast<char>(cpu.gpr[RSI]);
+        auto pos = s.rfind(ch);
+        cpu.gpr[RAX] = (pos == std::string::npos) ? 0 : (cpu.gpr[RDI] + pos);
+    });
+    reg.registerFunc(kMod, "strcasecmp", [](HleContext& ctx, CpuState& cpu) {
+        std::string a = ctx.mem.readCString(cpu.gpr[RDI], 65536);
+        std::string b = ctx.mem.readCString(cpu.gpr[RSI], 65536);
+        for (auto& c : a) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (auto& c : b) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(a.compare(b)));
+    });
+    reg.registerFunc(kMod, "strncasecmp", [](HleContext& ctx, CpuState& cpu) {
+        std::size_t n = static_cast<std::size_t>(std::min<u64>(cpu.gpr[RDX], 65536));
+        std::string a = ctx.mem.readCString(cpu.gpr[RDI], n);
+        std::string b = ctx.mem.readCString(cpu.gpr[RSI], n);
+        for (auto& c : a) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (auto& c : b) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(a.compare(b)));
+    });
+    reg.registerFunc(kMod, "strtod", [](HleContext& ctx, CpuState& cpu) {
+        std::string s = ctx.mem.readCString(cpu.gpr[RDI], 128);
+        char* end = nullptr;
+        double v = std::strtod(s.c_str(), &end);
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], cpu.gpr[RDI] + static_cast<u64>(end - s.c_str()));
+        cpu.xmm[0].setF64At(0, v);
+    });
+    reg.registerFunc(kMod, "strtof", [](HleContext& ctx, CpuState& cpu) {
+        std::string s = ctx.mem.readCString(cpu.gpr[RDI], 128);
+        char* end = nullptr;
+        float v = std::strtof(s.c_str(), &end);
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], cpu.gpr[RDI] + static_cast<u64>(end - s.c_str()));
+        cpu.xmm[0].setF32At(0, v);
+    });
+    reg.registerFunc(kMod, "isspace", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = std::isspace(static_cast<unsigned char>(cpu.gpr[RDI])) ? 1 : 0; });
+    reg.registerFunc(kMod, "isdigit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = std::isdigit(static_cast<unsigned char>(cpu.gpr[RDI])) ? 1 : 0; });
+    reg.registerFunc(kMod, "isalpha", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = std::isalpha(static_cast<unsigned char>(cpu.gpr[RDI])) ? 1 : 0; });
+    reg.registerFunc(kMod, "isalnum", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = std::isalnum(static_cast<unsigned char>(cpu.gpr[RDI])) ? 1 : 0; });
+    reg.registerFunc(kMod, "tolower", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = static_cast<u64>(std::tolower(static_cast<unsigned char>(cpu.gpr[RDI]))); });
+    reg.registerFunc(kMod, "toupper", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = static_cast<u64>(std::toupper(static_cast<unsigned char>(cpu.gpr[RDI]))); });
+    reg.registerFunc(kMod, "time", [](HleContext& ctx, CpuState& cpu) {
+        u64 t = static_cast<u64>(std::time(nullptr));
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], t);
+        cpu.gpr[RAX] = t;
+    });
+    reg.registerFunc(kMod, "clock", [](HleContext& ctx, CpuState& cpu) { cpu.gpr[RAX] = ctx.elapsedUs(); });
+    reg.registerFunc(kMod, "posix_memalign", [](HleContext& ctx, CpuState& cpu) {
+        VAddr outPtr = cpu.gpr[RDI];
+        u64 align = std::max<u64>(16, cpu.gpr[RSI]);
+        u64 sz = cpu.gpr[RDX];
+        VAddr p = ctx.mem.heapAlloc(sz, align);
+        if (outPtr != 0) ctx.mem.write(outPtr, p);
+        cpu.gpr[RAX] = (p != 0) ? 0ULL : 12ULL; // ENOMEM
+    });
+    reg.registerFunc(kMod, "aligned_alloc", [](HleContext& ctx, CpuState& cpu) {
+        cpu.gpr[RAX] = ctx.mem.heapAlloc(cpu.gpr[RSI], std::max<u64>(16, cpu.gpr[RDI]));
+    });
+    reg.registerFunc(kMod, "getenv", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    reg.registerFunc(kMod, "abort", [](HleContext& ctx, CpuState& cpu) {
+        ctx.exitCode = -6;
+        ctx.exitCalled.store(true);
+        cpu.faulted = true;
+        cpu.faultReason = "Guest called abort()";
+    });
+    reg.registerFunc(kMod, "__stack_chk_fail", [](HleContext&, CpuState& cpu) {
+        cpu.faulted = true;
+        cpu.faultReason = "Guest stack canary check failed";
+    });
+    reg.registerFunc(kMod, "__cxa_guard_acquire", [](HleContext& ctx, CpuState& cpu) {
+        u8 val = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI], val);
+        cpu.gpr[RAX] = (val == 0) ? 1 : 0;
+    });
+    reg.registerFunc(kMod, "__cxa_guard_release", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<u8>(1));
+        cpu.gpr[RAX] = 0;
+    });
+    reg.registerFunc(kMod, "__cxa_guard_abort", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
 }
 
 void registerLibSceSaveData(HleRegistry& reg) {
@@ -732,6 +983,90 @@ void registerLibSceAppContent(HleRegistry& reg) {
         if (cpu.gpr[RSI] != 0) ctx.mem.writeCString(cpu.gpr[RSI], "/tmp");
         cpu.gpr[RAX] = SCE_OK;
     });
+}
+
+void registerLibSceCommonDialog(HleRegistry& reg) {
+    constexpr const char* kMod = "libSceCommonDialog";
+    reg.registerFunc(kMod, "sceCommonDialogInitialize", [](HleContext& ctx, CpuState& cpu) {
+        ctx.commonDialogInitialized = true;
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceCommonDialogIsUsed", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = 0;
+    });
+}
+
+void registerLibSceMsgDialog(HleRegistry& reg) {
+    constexpr const char* kMod = "libSceMsgDialog";
+    reg.registerFunc(kMod, "sceMsgDialogInitialize", [](HleContext& ctx, CpuState& cpu) {
+        ctx.msgDialogStatus = 1;
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceMsgDialogOpen", [](HleContext& ctx, CpuState& cpu) {
+        ctx.msgDialogStatus = 3; // Auto-complete immediately so dialogs never hang headless games
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceMsgDialogUpdateStatus", [](HleContext& ctx, CpuState& cpu) {
+        cpu.gpr[RAX] = static_cast<u64>(ctx.msgDialogStatus);
+    });
+    reg.registerFunc(kMod, "sceMsgDialogGetResult", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) {
+            ctx.mem.zeroRange(cpu.gpr[RDI], 16);
+            ctx.mem.write(cpu.gpr[RDI] + 4, static_cast<i32>(1)); // OK button pressed
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceMsgDialogClose", [](HleContext& ctx, CpuState& cpu) {
+        ctx.msgDialogStatus = 3;
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceMsgDialogTerminate", [](HleContext& ctx, CpuState& cpu) {
+        ctx.msgDialogStatus = 0;
+        cpu.gpr[RAX] = SCE_OK;
+    });
+}
+
+void registerLibScePlayGo(HleRegistry& reg) {
+    constexpr const char* kMod = "libScePlayGo";
+    reg.registerFunc(kMod, "scePlayGoInitialize", [](HleContext& ctx, CpuState& cpu) {
+        ctx.playGoInitialized = true;
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePlayGoOpen", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<i32>(1));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePlayGoGetLocus", [](HleContext& ctx, CpuState& cpu) {
+        VAddr outLoci = cpu.gpr[RCX];
+        u32 numChunks = std::min<u32>(static_cast<u32>(cpu.gpr[RDX]), 1024u);
+        for (u32 i = 0; outLoci != 0 && i < numChunks; ++i) {
+            ctx.mem.write(outLoci + i, static_cast<u8>(3)); // SCE_PLAYGO_LOCUS_LOCAL_FAST
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePlayGoGetProgress", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RCX] != 0) ctx.mem.zeroRange(cpu.gpr[RCX], 16);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePlayGoClose", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePlayGoTerminate", [](HleContext& ctx, CpuState& cpu) {
+        ctx.playGoInitialized = false;
+        cpu.gpr[RAX] = SCE_OK;
+    });
+}
+
+void registerLibSceNpManager(HleRegistry& reg) {
+    constexpr const char* kMod = "libSceNpManager";
+    reg.registerFunc(kMod, "sceNpSetNpTitleId", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceNpGetState", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], ctx.npState); // offline signed-out
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceNpCheckAvailability", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EAGAIN));
+    });
+    reg.registerFunc(kMod, "sceNpRegisterStateCallback", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
+    reg.registerFunc(kMod, "sceNpUnregisterStateCallback", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 }
 
 } // namespace gunther::modules

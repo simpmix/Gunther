@@ -31,12 +31,19 @@ constexpr u32 IT_SET_CONTEXT_REG       = 0x69;
 constexpr u32 IT_SET_SH_REG            = 0x76;
 constexpr u32 IT_SET_UCONFIG_REG       = 0x79;
 constexpr u32 IT_DRAW_INDEX_OFFSET_2   = 0x35;
+// Gunther clean-room accelerated textured/tinted quad packet (sprites, HUD, fonts, particles):
+// payload: [dstX, dstY, dstW, dstH (f32 in NDC or i32 pixels when bit0 of flags set),
+//           texAddrLo, texAddrHi, texW, texH, u0v0, u1v1, tintRGBA, flags]
+constexpr u32 IT_DRAW_TEX_QUAD         = 0x58;
+// Payload: [x(f32), y(f32), w(f32), h(f32), colorRGBA] fast screen-aligned rect fill
+constexpr u32 IT_DRAW_SOLID_RECT       = 0x59;
 } // namespace Pm4Opcode
 
 // Key Liverpool / GCN 1.1 register offsets (relative to their register bank base)
 namespace LiverpoolReg {
 // Context regs (offset from 0xA000)
-constexpr u32 DB_DEPTH_CONTROL         = 0x0200; // 0xA200
+constexpr u32 CB_BLEND0_CONTROL        = 0x01E0; // 0xA1E0 (0=opaque, 1=alpha blend, 2=additive)
+constexpr u32 DB_DEPTH_CONTROL         = 0x0200; // 0xA200 (0=default test+write, bit15=override: bit0=test, bit1=write)
 constexpr u32 CB_COLOR_CONTROL         = 0x0202; // 0xA202
 constexpr u32 PA_SC_SCREEN_SCISSOR_TL  = 0x000C; // 0xA00C
 constexpr u32 PA_SC_SCREEN_SCISSOR_BR  = 0x000D; // 0xA00D
@@ -95,6 +102,9 @@ inline const char* pm4OpcodeName(u32 opcode) {
         case Pm4Opcode::IT_SET_CONTEXT_REG: return "IT_SET_CONTEXT_REG";
         case Pm4Opcode::IT_SET_SH_REG: return "IT_SET_SH_REG";
         case Pm4Opcode::IT_SET_UCONFIG_REG: return "IT_SET_UCONFIG_REG";
+        case Pm4Opcode::IT_DRAW_INDEX_OFFSET_2: return "IT_DRAW_INDEX_OFFSET_2";
+        case Pm4Opcode::IT_DRAW_TEX_QUAD: return "IT_DRAW_TEX_QUAD";
+        case Pm4Opcode::IT_DRAW_SOLID_RECT: return "IT_DRAW_SOLID_RECT";
         default: return "IT_UNKNOWN";
     }
 }

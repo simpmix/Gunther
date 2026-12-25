@@ -68,6 +68,7 @@ fun LibraryScreen(
     onLaunchTitle: (HomebrewTitle, Boolean) -> Unit,
     onDeleteUserTitle: (HomebrewTitle) -> Unit,
     onImportBinary: () -> Unit,
+    onImportGameFolder: () -> Unit,
     onInspectSamplePkg: () -> Unit
 ) {
     val context = LocalContext.current
@@ -78,7 +79,7 @@ fun LibraryScreen(
     var quipIndex by remember { mutableIntStateOf(0) }
     var configTarget by remember { mutableStateOf<HomebrewTitle?>(null) }
     var configVersion by remember { mutableIntStateOf(0) }
-    val filters = listOf("ALL", "PM4", "VIDEO", "DIAG", "USER")
+    val filters = listOf("ALL", "GAME", "PM4", "VIDEO", "DIAG", "USER")
     val archBadge = remember {
         try {
             val line = EmulatorBridge.nativeGetArchInfo().lineSequence().firstOrNull().orEmpty()
@@ -378,41 +379,62 @@ fun LibraryScreen(
                 ) {
                     Box(
                         modifier = Modifier
-                            .weight(1.45f)
+                            .weight(1.25f)
                             .background(PureWhite)
                             .border(1.dp, PureWhite, RoundedCornerShape(RadiusControl))
                             .clickable { onImportBinary() }
-                            .padding(vertical = 10.dp, horizontal = 10.dp),
+                            .padding(vertical = 10.dp, horizontal = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(GuntherIcons.FolderOpen, contentDescription = null, tint = VoidBlack, modifier = Modifier.size(14.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Icon(GuntherIcons.FolderOpen, contentDescription = null, tint = VoidBlack, modifier = Modifier.size(13.dp))
                             Text(
-                                text = "LOAD ELF / SELF / PKG",
+                                text = "LOAD BIN / PKG",
                                 style = MonoTabularStyle,
                                 color = VoidBlack,
-                                fontSize = 9.5.sp,
+                                fontSize = 9.sp,
                                 fontWeight = FontWeight.Black,
-                                letterSpacing = 0.6.sp
+                                letterSpacing = 0.6.sp,
+                                maxLines = 1
                             )
                         }
                     }
                     Box(
                         modifier = Modifier
-                            .weight(0.95f)
-                            .background(SurfaceCard)
-                            .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
-                            .clickable { onInspectSamplePkg() }
+                            .weight(1.05f)
+                            .background(SurfaceElevated)
+                            .border(1.dp, PureWhite, RoundedCornerShape(RadiusControl))
+                            .clickable { onImportGameFolder() }
                             .padding(vertical = 10.dp, horizontal = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "INSPECT fPKG",
+                            text = "+ /APP0 DIR",
+                            style = MonoTabularStyle,
+                            color = PureWhite,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.6.sp,
+                            maxLines = 1
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(0.7f)
+                            .background(SurfaceCard)
+                            .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
+                            .clickable { onInspectSamplePkg() }
+                            .padding(vertical = 10.dp, horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "fPKG",
                             style = MonoTabularStyle,
                             color = OffWhite,
-                            fontSize = 9.5.sp,
+                            fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
+                            letterSpacing = 0.6.sp,
+                            maxLines = 1
                         )
                     }
                 }

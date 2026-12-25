@@ -101,6 +101,35 @@ fun CartridgeArt(
                 val edges = listOf(pTop to pL, pTop to pR, pTop to pMid, pBot to pL, pBot to pR, pBot to pMid, pL to pMid, pR to pMid)
                 edges.forEach { (a, b) -> drawLine(Color.White, a, b, 1.8f) }
             }
+            "BREW00005" -> {
+                // ZERO-VECTOR arcade starfighter + invader formation + laser bolt
+                val bw = w * 0.08f
+                val bh = h * 0.085f
+                for (row in 0..1) {
+                    for (col in 0..4) {
+                        val ix = w * 0.16f + col * (w * 0.155f)
+                        val iy = h * 0.16f + row * (h * 0.16f)
+                        drawRect(
+                            color = Color.White.copy(alpha = if (row == 0) 0.95f else 0.62f),
+                            topLeft = Offset(ix, iy),
+                            size = Size(bw, bh)
+                        )
+                    }
+                }
+                // Vertical plasma bolt
+                drawRect(Color.White, topLeft = Offset(cx - 2f, h * 0.44f), size = Size(4f, h * 0.18f))
+                // Player starfighter silhouette
+                val ship = Path().apply {
+                    moveTo(cx, h * 0.64f)
+                    lineTo(cx + r * 0.56f, h * 0.85f)
+                    lineTo(cx + r * 0.16f, h * 0.80f)
+                    lineTo(cx, h * 0.87f)
+                    lineTo(cx - r * 0.16f, h * 0.80f)
+                    lineTo(cx - r * 0.56f, h * 0.85f)
+                    close()
+                }
+                drawPath(ship, Color.White)
+            }
             else -> {
                 // User-imported ELF hex reticle emblem
                 val hex = Path().apply {

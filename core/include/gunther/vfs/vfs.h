@@ -26,6 +26,12 @@ struct VfsOpenFile {
     void* hostHandle = nullptr; // FILE*
 };
 
+struct VfsDirEntry {
+    std::string name;
+    bool isDir = false;
+    u64 size = 0;
+};
+
 // Sandboxed Orbis Virtual File System (/app0, /data, /savedata0, /tmp, /dev/null)
 class VirtualFileSystem {
 public:
@@ -44,6 +50,10 @@ public:
     i64 lseek(i32 fd, i64 offset, i32 whence);
     bool stat(const std::string& guestPath, u64& outSize, bool& outIsDir) const;
     bool exists(const std::string& guestPath) const;
+    std::vector<VfsDirEntry> listDirectory(const std::string& guestPath) const;
+    i32 mkdir(const std::string& guestPath);
+    i32 unlink(const std::string& guestPath);
+    i32 rename(const std::string& oldGuestPath, const std::string& newGuestPath);
     std::string resolveHostPath(const std::string& guestPath, bool* outReadOnly = nullptr) const;
 
 private:

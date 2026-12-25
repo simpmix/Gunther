@@ -38,6 +38,9 @@ struct PkgInfo {
 
 Result<PkgInfo> parsePkgHeader(const u8* data, std::size_t size, u64 fullFileSize = 0);
 Result<PkgInfo> parsePkgFile(const std::string& path);
+// Extracts plain/unencrypted entries from a fake/homebrew PKG (\x7FCNT) into outDir.
+// Cleanly refuses encrypted retail PKGs (Gunther never embeds Sony decryption keys).
+Result<u32> extractFakePkgToDir(const std::string& pkgPath, const std::string& outDir);
 std::string pkgEntryNameById(u32 id);
 
 } // namespace gunther

@@ -399,6 +399,9 @@ Result<void> Emulator::loadElfMemory(const u8* data, std::size_t size, const std
     audio_.reset();
     pad_.reset();
     vfs_.reset();
+    if (!loadedApp0Dir_.empty()) {
+        vfs_.mount("/app0", loadedApp0Dir_, true);
+    }
     gpu_.reset();
     gpu_.resizeFramebuffer(config_.renderWidth, config_.renderHeight);
     registry_.registerAllOrbisModules();
@@ -442,6 +445,7 @@ Result<void> Emulator::loadElfMemory(const u8* data, std::size_t size, const std
 }
 
 Result<void> Emulator::loadElfFile(const std::string& path) {
+    loadedApp0Dir_.clear();
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) return Result<void>::failure("Could not open file: " + path);
     auto sz = ifs.tellg();
@@ -455,6 +459,67 @@ Result<void> Emulator::loadElfFile(const std::string& path) {
     auto slash = fname.find_last_of("/\\");
     if (slash != std::string::npos) fname = fname.substr(slash + 1);
     return loadElfMemory(buf.data(), buf.size(), fname, "USER00001");
+}
+
+Result<void> Emulator::loadGameDirectory(const std::string& dirPath) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(dirPath, ec)) {
+        return Result<void>::failure("Game directory does not exist: " + dirPath);
+    }
+    std::string displayName = fs::path(dirPath).filename().string();
+    std::string titleId = "GAME00001";
+
+    // Parse sce_sys/param.sfo (if present) for authentic Title & Title ID
+    fs::path sfoPath = fs::path(dirPath) / "sce_sys" / "param.sfo";
+    if (!fs::exists(sfoPath, ec)) sfoPath = fs::path(dirPath) / "param.sfo";
+    if (fs::exists(sfoPath, ec)) {
+        auto sfoRes = parseSfoFile(sfoPath.string());
+        if (sfoRes) {
+            std::string t = sfoRes.value.getString("TITLE");
+            std::string id = sfoRes.value.getString("TITLE_ID");
+            if (!t.empty()) displayName = t;
+            if (!id.empty()) titleId = id;
+        }
+    }
+
+    // Locate boot executable (eboot.bin / eboot.elf / eboot.self)
+    fs::path bootPath;
+    for (const char* cand : {"eboot.bin", "eboot.elf", "eboot.self", "EBOOT.BIN"}) {
+        fs::path p = fs::path(dirPath) / cand;
+        if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
+            bootPath = p;
+            break;
+        }
+    }
+    if (bootPath.empty()) {
+        return Result<void>::failure("No eboot.bin / eboot.elf / eboot.self found in " + dirPath);
+    }
+
+    std::ifstream ifs(bootPath, std::ios::binary | std::ios::ate);
+    if (!ifs) return Result<void>::failure("Could not open boot executable: " + bootPath.string());
+    auto sz = ifs.tellg();
+    if (sz < 64 || sz > 256LL * 1024 * 1024) {
+        return Result<void>::failure("Boot executable size invalid or exceeds 256 MiB limit");
+    }
+    std::vector<u8> buf(static_cast<std::size_t>(sz));
+    ifs.seekg(0);
+    ifs.read(reinterpret_cast<char*>(buf.data()), sz);
+
+    // Mount /app0 BEFORE loading so reset() & boot constructors see assets immediately
+    loadedApp0Dir_ = dirPath;
+    auto res = loadElfMemory(buf.data(), buf.size(), displayName, titleId);
+    if (!res) {
+        loadedApp0Dir_.clear();
+        return res;
+    }
+    // Run DT_INIT constructor if present (bounded safely so faulty constructors never hang)
+    if (mainModule_.initAddr != 0) {
+        LOG_INFO("emu", "Executing DT_INIT at %s", toHex(mainModule_.initAddr).c_str());
+        cpu_.callGuest(mainModule_.initAddr, 0, 0, 0, 0, 200000);
+    }
+    LOG_INFO("emu", "Mounted /app0 -> %s [%s / %s]", dirPath.c_str(), displayName.c_str(), titleId.c_str());
+    return Result<void>::success();
 }
 
 void Emulator::start() {
@@ -528,6 +593,90 @@ StepOutcome Emulator::stepOnce() {
     return out;
 }
 
+bool Emulator::stepScheduler(u64& outMinSleepUs) {
+    outMinSleepUs = 0;
+    if (!ctx_.hasMultipleThreads()) return !ctx_.exitCalled.load() && !cpu_.state().halted;
+
+    // 1. Save active thread CPU snapshot & handle voluntary thread exit
+    if (GuestThread* cur = ctx_.findThread(ctx_.activeTid)) {
+        cur->cpu = cpu_.state();
+        if (cur->cpu.halted && cur->status == GuestThreadStatus::Runnable) {
+            ctx_.finishThread(cur->tid, cur->cpu.gpr[RAX]);
+            cur->cpu.halted = false;
+        }
+    }
+    if (ctx_.exitCalled.load()) return false;
+
+    // 2. Wake sleeping / timedwait threads whose deadline passed
+    const u64 nowUs = ctx_.elapsedUs();
+    u64 earliestWake = ~0ULL;
+    bool anyAlive = false;
+    for (auto& t : ctx_.threads) {
+        if (t.status == GuestThreadStatus::Finished) continue;
+        anyAlive = true;
+        if (t.status == GuestThreadStatus::Sleeping) {
+            if (nowUs >= t.sleepUntilUs) {
+                t.status = GuestThreadStatus::Runnable;
+                t.sleepUntilUs = 0;
+                t.cpu.gpr[RAX] = SCE_OK;
+            } else {
+                earliestWake = std::min(earliestWake, t.sleepUntilUs - nowUs);
+            }
+        } else if (t.status == GuestThreadStatus::WaitingCond && t.sleepUntilUs > 0) {
+            if (nowUs >= t.sleepUntilUs) {
+                t.sleepUntilUs = 0;
+                if (t.waitAddr != 0) {
+                    auto& q = ctx_.condWaiters[t.waitAddr];
+                    q.erase(std::remove(q.begin(), q.end(), t.tid), q.end());
+                }
+                VAddr mtxAddr = t.waitAuxAddr;
+                t.waitAddr = 0;
+                t.waitAuxAddr = 0;
+                if (mtxAddr != 0) {
+                    auto& mtx = ctx_.mutexes[mtxAddr];
+                    if (mtx.ownerTid == 0 || mtx.ownerTid == t.tid) {
+                        mtx.ownerTid = t.tid;
+                        mtx.lockCount++;
+                        ctx_.mutexStates[mtxAddr] = 1;
+                        t.status = GuestThreadStatus::Runnable;
+                        t.cpu.gpr[RAX] = SCE_OK;
+                    } else {
+                        t.status = GuestThreadStatus::WaitingMutex;
+                        t.waitAddr = mtxAddr;
+                        mtx.waiters.push_back(t.tid);
+                    }
+                } else {
+                    t.status = GuestThreadStatus::Runnable;
+                    t.cpu.gpr[RAX] = SCE_OK;
+                }
+            } else {
+                earliestWake = std::min(earliestWake, t.sleepUntilUs - nowUs);
+            }
+        }
+    }
+    if (!anyAlive) return false;
+
+    // 3. Pick next Runnable thread round-robin after activeTid
+    std::size_t n = ctx_.threads.size();
+    std::size_t startIdx = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (ctx_.threads[i].tid == ctx_.activeTid) { startIdx = i; break; }
+    }
+    for (std::size_t off = 1; off <= n; ++off) {
+        auto& cand = ctx_.threads[(startIdx + off) % n];
+        if (cand.status == GuestThreadStatus::Runnable) {
+            ctx_.activeTid = cand.tid;
+            cpu_.state() = cand.cpu;
+            cpu_.state().halted = false;
+            return true;
+        }
+    }
+
+    // All living threads are currently waiting/sleeping
+    outMinSleepUs = (earliestWake != ~0ULL) ? std::min<u64>(earliestWake, 4000ULL) : 2000ULL;
+    return true;
+}
+
 StepOutcome Emulator::runSync(u64 maxInstructions) {
     std::lock_guard<std::recursive_mutex> opLock(opMutex_);
     bool settled = true;
@@ -539,9 +688,26 @@ StepOutcome Emulator::runSync(u64 maxInstructions) {
     std::array<u64, 16> spinGprSnap{};
     u64 spinRflagsSnap = 0;
     bool wdFired = false;
-    cpu_.runBatch(maxInstructions, &reason, nullptr, nullptr, nullptr, 0,
-                  watchdogEnabled_.load(std::memory_order_relaxed), config_.watchdogMaxSpinSteps,
-                  spinSteps, prevRip, spinGprSnap, spinRflagsSnap, wdFired);
+    u64 remaining = maxInstructions;
+    while (remaining > 0) {
+        ctx_.yieldRequested.store(false, std::memory_order_relaxed);
+        u64 slice = ctx_.hasMultipleThreads() ? std::min<u64>(remaining, 8192ULL) : remaining;
+        u64 ran = cpu_.runBatch(slice, &reason, nullptr, nullptr, nullptr, 0,
+                                watchdogEnabled_.load(std::memory_order_relaxed), config_.watchdogMaxSpinSteps,
+                                spinSteps, prevRip, spinGprSnap, spinRflagsSnap, wdFired,
+                                &ctx_.yieldRequested);
+        remaining = ran <= remaining ? (remaining - ran) : 0;
+        if (reason == StepOutcome::Fault) break;
+        if (ctx_.hasMultipleThreads()) {
+            u64 sleepUs = 0;
+            bool alive = stepScheduler(sleepUs);
+            if (!alive) { reason = StepOutcome::Halted; break; }
+            if (sleepUs > 0) std::this_thread::sleep_for(std::chrono::microseconds(std::min<u64>(sleepUs, 2000ULL)));
+            reason = StepOutcome::Ok;
+            continue;
+        }
+        if (reason == StepOutcome::Halted || ran == 0) break;
+    }
     if (wdFired) {
         std::lock_guard<std::mutex> lock(teleMutex_);
         watchdogTriggers_++;
@@ -671,13 +837,21 @@ void Emulator::workerLoop() {
         u64 flipsBefore = ctx_.pendingVblankFlips.load(std::memory_order_relaxed);
         StepOutcome stopReason = StepOutcome::Ok;
         bool wdFired = false;
-        cpu_.runBatch(config_.instructionsPerSlice, &stopReason, &quitWorker_, &paused_,
+        ctx_.yieldRequested.store(false, std::memory_order_relaxed);
+        u64 sliceBudget = ctx_.hasMultipleThreads() ? std::min<u64>(config_.instructionsPerSlice, 16384ULL) : config_.instructionsPerSlice;
+        cpu_.runBatch(sliceBudget, &stopReason, &quitWorker_, &paused_,
                       &ctx_.pendingVblankFlips, flipsBefore,
                       watchdogEnabled_.load(std::memory_order_relaxed), config_.watchdogMaxSpinSteps,
-                      spinSteps, prevRip, spinGprSnap, spinRflagsSnap, wdFired);
+                      spinSteps, prevRip, spinGprSnap, spinRflagsSnap, wdFired,
+                      &ctx_.yieldRequested);
         if (wdFired) {
             std::lock_guard<std::mutex> lock(teleMutex_);
             watchdogTriggers_++;
+        }
+        u64 threadSleepUs = 0;
+        if (ctx_.hasMultipleThreads() && stopReason != StepOutcome::Fault && stopReason != StepOutcome::Breakpoint) {
+            bool alive = stepScheduler(threadSleepUs);
+            stopReason = alive ? StepOutcome::Ok : StepOutcome::Halted;
         }
 
         // Publish thread-safe snapshot for UI polling
@@ -745,13 +919,14 @@ void Emulator::workerLoop() {
                 paused_.store(true);
                 state_.store(EmulatorRunState::Paused);
             }
-        } else if (sleepUs > 0 && !quitWorker_.load() && !paused_.load()) {
+        } else if ((sleepUs > 0 || threadSleepUs > 0) && !quitWorker_.load() && !paused_.load()) {
+            const u64 waitUs = sleepUs > 0 ? sleepUs : threadSleepUs;
             // Hybrid precision frame pacing: OS sleep down to 1.5ms margin, then tight yield tail
             // eliminates 2-8ms Android timer overshoot for butter-smooth 30/60 FPS!
-            const u64 targetUs = steadyNowUs() + sleepUs;
-            if (sleepUs > 1500ULL) {
+            const u64 targetUs = steadyNowUs() + waitUs;
+            if (waitUs > 1500ULL) {
                 std::unique_lock<std::mutex> lock(stateMutex_);
-                cv_.wait_for(lock, std::chrono::microseconds(sleepUs - 1500ULL), [this] {
+                cv_.wait_for(lock, std::chrono::microseconds(waitUs - 1500ULL), [this] {
                     return quitWorker_.load() || paused_.load();
                 });
             }
@@ -840,6 +1015,7 @@ TelemetrySnapshot Emulator::telemetry() const {
     t.stabilityScore = prof.stabilityScore;
     t.watchdogEnabled = watchdogEnabled_.load(std::memory_order_relaxed);
     t.decodeCacheEnabled = cpu_.decodeCacheEnabled();
+    t.activeThreads = ctx_.activeThreadCount.load(std::memory_order_relaxed);
     {
         u64 hits = cpu_.decodeCacheHits();
         u64 misses = cpu_.decodeCacheMisses();

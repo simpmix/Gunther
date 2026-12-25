@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -927,9 +928,11 @@ static void testReviewRegressionsAndEdgeCases(const std::string& assetsDir) {
         CHECK(v2.ok, ".gstate v2 saved cleanly");
         emu.cpu().state().faulted = true;
         emu.cpu().state().faultReason = "stale fault";
-        auto filePath = "build-host/test_atomic.gstate";
+        auto filePath = "test_atomic.gstate";
         CHECK(emu.saveStateToFile(filePath).ok && emu.saveStateToFile(filePath).ok,
               "Atomic saveStateToFile overwrites existing file cleanly");
+        std::error_code rmEc;
+        std::filesystem::remove(filePath, rmEc);
         emu.memory().write<u64>(0x404000, 0);
         auto ld = emu.loadStateFromMemory(v2.value.data(), v2.value.size());
         u64 val = 0; emu.memory().read(0x404000, val);
@@ -1090,6 +1093,183 @@ static void testReviewRegressionsAndEdgeCases(const std::string& assetsDir) {
     }
 }
 
+static void testV6MultiThreadGpuFolderAndGame(const std::string& assetsDir) {
+    // 1. GPU blending, DB_DEPTH_CONTROL, IT_DRAW_SOLID_RECT, IT_DRAW_TEX_QUAD
+    {
+        MemoryManager mem;
+        mem.mapRegion(0x400000, 0x10000, MemProt::RW, "v6_gpu");
+        LiverpoolGpu gpu(mem);
+        gpu.resizeFramebuffer(320, 180);
+
+        // 2x2 RGBA sprite texture (opaque red, green, blue, transparent)
+        u32 tex[4] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u, 0x00000000u };
+        mem.writeBytes(0x401000, tex, sizeof(tex));
+
+        auto fbits = [](f32 v) -> u32 { u32 u; std::memcpy(&u, &v, 4); return u; };
+        u32 dcb[] = {
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::CB_COLOR0_CLEAR_WORD0, 0xFF202020u,
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::CB_BLEND0_CONTROL, 2u, // additive
+            pm4Type3Header(Pm4Opcode::IT_DRAW_SOLID_RECT, 6),
+            fbits(100.0f), fbits(60.0f), fbits(80.0f), fbits(60.0f), 0xFF403020u, 1u,
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::CB_BLEND0_CONTROL, 1u, // alpha
+            pm4Type3Header(Pm4Opcode::IT_DRAW_TEX_QUAD, 12),
+            fbits(320.0f), fbits(100.0f), fbits(64.0f), fbits(64.0f),
+            0x00401000u, 0u, 2u, 2u, 0u, (2u << 16) | 2u, 0xFFFFFFFFu, 3u,
+        };
+        mem.writeBytes(0x402000, dcb, sizeof(dcb));
+        gpu.submitCommandBuffer(0x402000, sizeof(dcb));
+        gpu.presentDirect();
+        std::vector<u8> fb;
+        u32 w = 0, h = 0; u64 fid = 0;
+        gpu.copyFrontBuffer(fb, w, h, fid);
+        // Check additive rect at virtual (120, 80) -> pixel (60, 40)
+        std::size_t pAdd = (40u * 320u + 60u) * 4u;
+        bool addOk = fb[pAdd] == 0x40 && fb[pAdd + 1] == 0x50 && fb[pAdd + 2] == 0x60;
+        // Check textured sprite top-left red texel at virtual (328, 108) -> pixel (164, 54)
+        std::size_t pTex = (54u * 320u + 164u) * 4u;
+        bool texOk = fb[pTex] == 0xFF && fb[pTex + 1] == 0 && fb[pTex + 2] == 0;
+        // Check bottom-right transparent texel stayed background (0x20, 0x20, 0x20)
+        std::size_t pTr = (80u * 320u + 188u) * 4u;
+        bool trOk = fb[pTr] == 0x20 && fb[pTr + 1] == 0x20 && fb[pTr + 2] == 0x20;
+        CHECK(addOk && texOk && trOk && gpu.stats().drawCalls == 2,
+              "GPU additive IT_DRAW_SOLID_RECT and alpha-keyed IT_DRAW_TEX_QUAD render accurately");
+    }
+
+    // 2. Cooperative guest multi-threading: scePthreadCreate + Mutex + Semaphore + Join
+    {
+        Emulator emu;
+        auto& mem = emu.memory();
+        emu.hle().reset();
+        emu.hle().registerAllOrbisModules();
+        mem.mapRegion(0x400000, 0x4000, MemProt::RWX, "mt_code");
+        mem.mapRegion(0x500000, 0x4000, MemProt::RW, "mt_data");
+        mem.mapRegion(kDefaultStackTop - kDefaultStackSize, kDefaultStackSize, MemProt::RW, "mt_stack");
+
+        VAddr thCreate = emu.hle().resolve("scePthreadCreate");
+        VAddr thJoin = emu.hle().resolve("scePthreadJoin");
+        VAddr mtxLock = emu.hle().resolve("scePthreadMutexLock");
+        VAddr mtxUnlock = emu.hle().resolve("scePthreadMutexUnlock");
+        VAddr semaCreate = emu.hle().resolve("sceKernelCreateSema");
+        VAddr semaWait = emu.hle().resolve("sceKernelWaitSema");
+        VAddr semaSig = emu.hle().resolve("sceKernelSignalSema");
+
+        // Write helper pointers at 0x500000..0x500040
+        mem.write<u64>(0x500000, thCreate);
+        mem.write<u64>(0x500008, thJoin);
+        mem.write<u64>(0x500010, mtxLock);
+        mem.write<u64>(0x500018, mtxUnlock);
+        mem.write<u64>(0x500020, semaCreate);
+        mem.write<u64>(0x500028, semaWait);
+        mem.write<u64>(0x500030, semaSig);
+        mem.write<u32>(0x500100, 0); // shared counter
+        mem.write<u64>(0x500108, 0); // out tid
+        mem.write<u64>(0x500110, 0); // out retval
+        mem.write<u64>(0x500118, 0); // out sema id
+
+        // Worker at 0x400200: lock mutex, add 77 to [0x500100], unlock, signal sema, return 0x42CAFE
+        std::vector<u8> worker = {
+            0x53,                                           // push rbx
+            0x48, 0xBB, 0x00, 0x00, 0x50, 0x00, 0,0,0,0,    // mov rbx, 0x500000
+            0x48, 0xBF, 0x80, 0x01, 0x50, 0x00, 0,0,0,0,    // mov rdi, 0x500180 (mutex)
+            0xFF, 0x53, 0x10,                               // call [rbx+0x10] mtxLock
+            0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 77,0,0,0,   // add dword [rbx+0x100], 77
+            0x48, 0xBF, 0x80, 0x01, 0x50, 0x00, 0,0,0,0,    // mov rdi, 0x500180
+            0xFF, 0x53, 0x18,                               // call [rbx+0x18] mtxUnlock
+            0x48, 0x8B, 0xBB, 0x18, 0x01, 0x00, 0x00,       // mov rdi, [rbx+0x118] sema
+            0xBE, 1, 0, 0, 0,                               // mov esi, 1
+            0xFF, 0x53, 0x30,                               // call [rbx+0x30] semaSignal
+            0xB8, 0xFE, 0xCA, 0x42, 0x00,                   // mov eax, 0x42CAFE
+            0x5B,                                           // pop rbx
+            0xC3                                            // ret -> __gunther_thread_exit!
+        };
+        // Main at 0x400000: create sema(0,1), spawn worker, wait sema, join worker, hlt
+        std::vector<u8> mainCode = {
+            0x48, 0xBB, 0x00, 0x00, 0x50, 0x00, 0,0,0,0,    // mov rbx, 0x500000
+            // semaCreate(&sema, 0, 0, 0, 1, 0)
+            0x48, 0x8D, 0xBB, 0x18, 0x01, 0x00, 0x00,       // lea rdi, [rbx+0x118]
+            0x31, 0xF6, 0x31, 0xD2, 0x31, 0xC9,             // xor esi/edx/ecx
+            0x41, 0xB8, 1, 0, 0, 0,                         // mov r8d, 1
+            0xFF, 0x53, 0x20,                               // call [rbx+0x20] semaCreate
+            // pthreadCreate(&tid, 0, 0x400200, 0, 0)
+            0x48, 0x8D, 0xBB, 0x08, 0x01, 0x00, 0x00,       // lea rdi, [rbx+0x108]
+            0x31, 0xF6,                                     // xor esi, esi
+            0x48, 0xBA, 0x00, 0x02, 0x40, 0x00, 0,0,0,0,    // mov rdx, 0x400200
+            0x31, 0xC9, 0x45, 0x31, 0xC0,                   // xor ecx, r8d
+            0xFF, 0x13,                                     // call [rbx] pthreadCreate
+            // waitSema(sema, 1, 0)
+            0x48, 0x8B, 0xBB, 0x18, 0x01, 0x00, 0x00,       // mov rdi, [rbx+0x118]
+            0xBE, 1, 0, 0, 0, 0x31, 0xD2,                   // esi=1, edx=0
+            0xFF, 0x53, 0x28,                               // call [rbx+0x28] semaWait
+            // pthreadJoin(tid, &retval)
+            0x48, 0x8B, 0xBB, 0x08, 0x01, 0x00, 0x00,       // mov rdi, [rbx+0x108]
+            0x48, 0x8D, 0xB3, 0x10, 0x01, 0x00, 0x00,       // lea rsi, [rbx+0x110]
+            0xFF, 0x53, 0x08,                               // call [rbx+0x08] pthreadJoin
+            0xF4                                            // hlt
+        };
+        mem.writeBytes(0x400000, mainCode.data(), mainCode.size());
+        mem.writeBytes(0x400200, worker.data(), worker.size());
+        emu.cpu().reset();
+        emu.cpu().state().rip = 0x400000;
+        emu.cpu().state().gpr[RSP] = kDefaultStackTop - 0x20;
+        emu.runSync(200000);
+        u32 cnt = mem.readOrZero<u32>(0x500100);
+        u64 retVal = mem.readOrZero<u64>(0x500110);
+        CHECK(cnt == 77 && retVal == 0x42CAFEULL,
+              "Guest multi-threading: pthreadCreate + Mutex + Sema + Join returned exact 77 & 0x42CAFE");
+    }
+
+    // 3. Fake-PKG extraction (unencrypted sample_homebrew.pkg)
+    {
+        std::string tmpOut = "gunther_fpkg_test_out";
+        auto ext = extractFakePkgToDir(assetsDir + "/sample_homebrew.pkg", tmpOut);
+        std::ifstream sfoCheck(tmpOut + "/sce_sys/param.sfo", std::ios::binary);
+        CHECK(ext.ok && ext.value >= 1 && sfoCheck.good(),
+              "Fake-PKG extractor unpacked sce_sys/param.sfo cleanly (" + std::to_string(ext.value) + " files)");
+        sfoCheck.close();
+        std::error_code ec;
+        std::filesystem::remove_all(tmpOut, ec);
+    }
+
+    // 4. Real /app0 game folder launch: BREW00005 ZERO-VECTOR!
+    {
+        std::string gameDir = assetsDir + "/games/BREW00005";
+        Emulator emu;
+        EmulatorConfig cfg;
+        cfg.renderWidth = 640;
+        cfg.renderHeight = 360;
+        cfg.speedMultiplier = 0.0f;
+        cfg.watchdogEnabled = false;
+        emu.configure(cfg);
+        auto res = emu.loadGameDirectory(gameDir);
+        CHECK(res.ok && emu.telemetry().titleId == "BREW00005",
+              "loadGameDirectory mounted /app0 & parsed param.sfo for ZERO-VECTOR [BREW00005]");
+        if (res.ok) {
+            // Simulate player holding RIGHT + CROSS firing plasma bolts!
+            emu.pad().setButton(PadButton::Right | PadButton::Cross, true);
+            emu.runSync(120000);
+            auto t = emu.telemetry();
+            std::string so = emu.stdoutOutput();
+            std::vector<u8> fb;
+            u32 w = 0, h = 0; u64 fid = 0;
+            emu.copyFrameRGBA(fb, w, h, fid);
+            std::size_t nonBg = 0;
+            for (std::size_t i = 0; i + 3 < fb.size(); i += 4) {
+                if (fb[i] != 0x0B || fb[i + 1] != 0x0B || fb[i + 2] != 0x10) ++nonBg;
+            }
+            CHECK(t.faultReason.empty() && t.framesPresented >= 2 && t.drawCalls >= 40 && nonBg > 1000 &&
+                  so.find("/app0/assets/level.dat") != std::string::npos,
+                  "ZERO-VECTOR executed /app0 read + PM4 sprites/blend/audio cleanly (frames=" +
+                  std::to_string(t.framesPresented) + ", draws=" + std::to_string(t.drawCalls) +
+                  ", nonBg=" + std::to_string(nonBg) + ")");
+            // Export raw frame for visual verification
+            if (!fb.empty()) {
+                std::ofstream rawOut("zerovector_raw.rgba", std::ios::binary | std::ios::trunc);
+                rawOut.write(reinterpret_cast<const char*>(fb.data()), static_cast<std::streamsize>(fb.size()));
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::string assetsDir = (argc > 1) ? argv[1] : "../app/src/main/assets/homebrew";
     testNidComputation();
@@ -1103,6 +1283,7 @@ int main(int argc, char** argv) {
     testV3AudioGpuElfHleAndFlightRecorder();
     testConcurrentSaveLoadRewind(assetsDir);
     testReviewRegressionsAndEdgeCases(assetsDir);
+    testV6MultiThreadGpuFolderAndGame(assetsDir);
     benchmarkBundledHomebrew(assetsDir);
 
     std::cout << "\n=== Summary: " << g_failures << " failure(s) ===\n";

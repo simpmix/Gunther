@@ -107,6 +107,7 @@ void X86_64Cpu::invalidateDecodeCache() {
         for (auto& e : *decodeCache_) {
             e.rip = ~0ULL;
             e.kind = FastOp::None;
+            e.nextHint = nullptr;
         }
     }
 }
@@ -2782,6 +2783,15 @@ StepOutcome X86_64Cpu::stepSlow(VAddr ripStart) {
                 fault("Unregistered HLE thunk at " + toHex(ripStart));
                 return StepOutcome::Fault;
             }
+            if (state_.halted) {
+                state_.instructionsExecuted++;
+                mix_.hleCalls++;
+                return StepOutcome::Halted;
+            }
+            if (state_.faulted) {
+                mix_.hleCalls++;
+                return StepOutcome::Fault;
+            }
             // Simulate RET from the HLE thunk
             u64 retAddr = 0;
             if (!pop64(retAddr)) {
@@ -3723,7 +3733,8 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                         const std::atomic<u64>* flipCounter, u64 flipBaseline,
                         bool watchdogEnabled, u64 watchdogMaxSpinSteps,
                         u64& spinSteps, VAddr& prevRip, std::array<u64, 16>& spinGprSnap,
-                        u64& spinRflagsSnap, bool& watchdogFired) {
+                        u64& spinRflagsSnap, bool& watchdogFired,
+                        std::atomic<bool>* yieldFlag) {
     u64 executed = 0;
     StepOutcome last = StepOutcome::Ok;
     watchdogFired = false;
@@ -3733,13 +3744,15 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
     DecodedInst* cachePtr = (decodeCacheEnabled_ && decodeCache_) ? decodeCache_->data() : nullptr;
     u64 lastBackEdgeExec = 0;
     u64 hleCallsSnap = mix_.hleCalls;
+    DecodedInst* prevSlot = nullptr;
 
     while (executed < maxInstructions) {
         if (decodeCacheEnabled_ && cachePtr && !hasBreakpoints_ && !watchdogEnabled) {
-            // Ultra-tight burst loop: execute up to 64 cached ops without re-polling atomics or flags
+            // Ultra-tight burst loop: execute up to 64 cached ops with direct-slot chaining (zero hash on hot edges!)
             u64 burst = std::min<u64>(64, maxInstructions - executed);
             if ((stopFlag && stopFlag->load(std::memory_order_relaxed)) ||
-                (pauseFlag && pauseFlag->load(std::memory_order_relaxed))) {
+                (pauseFlag && pauseFlag->load(std::memory_order_relaxed)) ||
+                (yieldFlag && yieldFlag->load(std::memory_order_relaxed))) {
                 break;
             }
             if (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline) {
@@ -3749,10 +3762,12 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
             for (u64 b = 0; b < burst; ++b) {
                 const VAddr curRip = state_.rip;
                 if (curRip >= kHleTrampolineBase) {
+                    prevSlot = nullptr;
                     last = stepSlow(curRip);
                     ++executed;
                     if (last == StepOutcome::Halted || last == StepOutcome::Fault || last == StepOutcome::Breakpoint) goto done_batch;
-                    if (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline) {
+                    if ((yieldFlag && yieldFlag->load(std::memory_order_relaxed)) ||
+                        (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline)) {
                         spinSteps = 0;
                         goto done_batch;
                     }
@@ -3760,7 +3775,16 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                     codeGen = mem_.codeGeneration();
                     continue;
                 }
-                DecodedInst& slot = cachePtr[cacheIndex(curRip)];
+                DecodedInst* slotPtr = (prevSlot && prevSlot->nextHint &&
+                                        prevSlot->nextHint->rip == curRip &&
+                                        prevSlot->nextHint->codeGen == codeGen)
+                                           ? prevSlot->nextHint
+                                           : &cachePtr[cacheIndex(curRip)];
+                DecodedInst& slot = *slotPtr;
+                if (prevSlot && prevSlot->nextHint != slotPtr && prevSlot->rip != curRip &&
+                    slot.rip == curRip && slot.codeGen == codeGen) {
+                    prevSlot->nextHint = slotPtr;
+                }
                 u8 retired = 1;
                 if (slot.rip == curRip && slot.codeGen == codeGen) {
                     cacheHits_++;
@@ -3768,22 +3792,29 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                         last = stepSlow(curRip);
                         tlbGen = mem_.tlbGeneration();
                         codeGen = mem_.codeGeneration();
+                        prevSlot = nullptr;
                     } else if (slot.kind != FastOp::None) {
                         retired = execDecoded(slot, tlbGen, codeGen, last);
+                        prevSlot = slotPtr;
                     } else {
                         last = stepSlow(curRip);
                         tlbGen = mem_.tlbGeneration();
                         codeGen = mem_.codeGeneration();
+                        prevSlot = nullptr;
                     }
                 } else {
                     cacheMisses_++;
                     const bool allowFuse = (b + 1 < burst);
+                    slot.nextHint = nullptr;
                     if (tryPopulateCache(curRip, codeGen, tlbGen, slot, allowFuse)) {
+                        if (prevSlot && prevSlot->rip != curRip) prevSlot->nextHint = slotPtr;
                         retired = execDecoded(slot, tlbGen, codeGen, last);
+                        prevSlot = slotPtr;
                     } else {
                         last = stepSlow(curRip);
                         tlbGen = mem_.tlbGeneration();
                         codeGen = mem_.codeGeneration();
+                        prevSlot = nullptr;
                     }
                 }
                 executed += retired;
@@ -3795,7 +3826,8 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
 
         if ((executed & 63u) == 0 && executed > 0) {
             if ((stopFlag && stopFlag->load(std::memory_order_relaxed)) ||
-                (pauseFlag && pauseFlag->load(std::memory_order_relaxed))) {
+                (pauseFlag && pauseFlag->load(std::memory_order_relaxed)) ||
+                (yieldFlag && yieldFlag->load(std::memory_order_relaxed))) {
                 break;
             }
             if (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline) {
@@ -3837,10 +3869,12 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
         }
 
         if (curRip >= kHleTrampolineBase) {
+            prevSlot = nullptr;
             last = stepSlow(curRip);
             ++executed;
             if (last == StepOutcome::Halted || last == StepOutcome::Fault || last == StepOutcome::Breakpoint) break;
-            if (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline) {
+            if ((yieldFlag && yieldFlag->load(std::memory_order_relaxed)) ||
+                (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline)) {
                 spinSteps = 0;
                 break;
             }

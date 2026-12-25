@@ -222,10 +222,15 @@ i64 VirtualFileSystem::lseek(i32 fd, i64 offset, i32 whence) {
     }
     if (!f.hostHandle) return 0;
     FILE* fp = static_cast<FILE*>(f.hostHandle);
-    if (std::fseek(fp, static_cast<long>(offset), whence) != 0) return SCE_KERNEL_ERROR_EINVAL;
-    long pos = std::ftell(fp);
+#if defined(_WIN32)
+    if (_fseeki64(fp, offset, whence) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    i64 pos = _ftelli64(fp);
+#else
+    if (fseeko(fp, static_cast<off_t>(offset), whence) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    i64 pos = static_cast<i64>(ftello(fp));
+#endif
     if (pos >= 0) f.offset = static_cast<u64>(pos);
-    return static_cast<i64>(pos);
+    return pos;
 }
 
 bool VirtualFileSystem::stat(const std::string& guestPath, u64& outSize, bool& outIsDir) const {
@@ -250,6 +255,82 @@ bool VirtualFileSystem::exists(const std::string& guestPath) const {
     u64 sz = 0;
     bool isDir = false;
     return stat(guestPath, sz, isDir);
+}
+
+std::vector<VfsDirEntry> VirtualFileSystem::listDirectory(const std::string& guestPath) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<VfsDirEntry> out;
+    std::string norm = normalizeGuestPath(guestPath);
+    if (norm.back() != '/' && norm != "/") {
+        // prefix match helper
+    }
+    std::string prefix = (norm == "/") ? "/" : (norm + "/");
+    std::unordered_map<std::string, VfsDirEntry> seen;
+    for (const auto& [path, bytes] : memFiles_) {
+        if (path.rfind(prefix, 0) == 0 && path.size() > prefix.size()) {
+            std::string rest = path.substr(prefix.size());
+            auto slash = rest.find('/');
+            if (slash == std::string::npos) {
+                seen[rest] = VfsDirEntry{rest, false, bytes.size()};
+            } else {
+                std::string dirName = rest.substr(0, slash);
+                if (!seen.count(dirName)) seen[dirName] = VfsDirEntry{dirName, true, 0};
+            }
+        }
+    }
+    std::string hostPath = resolveHostPath(norm, nullptr);
+    if (!hostPath.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(hostPath, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(hostPath, ec)) {
+                if (ec) break;
+                std::string name = entry.path().filename().string();
+                bool isDir = entry.is_directory(ec);
+                u64 sz = isDir ? 0 : static_cast<u64>(entry.file_size(ec));
+                seen[name] = VfsDirEntry{name, isDir, sz};
+            }
+        }
+    }
+    out.reserve(seen.size());
+    for (auto& [_, e] : seen) out.push_back(std::move(e));
+    std::sort(out.begin(), out.end(), [](const VfsDirEntry& a, const VfsDirEntry& b) {
+        return a.name < b.name;
+    });
+    return out;
+}
+
+i32 VirtualFileSystem::mkdir(const std::string& guestPath) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool ro = true;
+    std::string hostPath = resolveHostPath(guestPath, &ro);
+    if (hostPath.empty()) return SCE_KERNEL_ERROR_ENOENT;
+    if (ro) return SCE_KERNEL_ERROR_EACCES;
+    std::error_code ec;
+    std::filesystem::create_directories(hostPath, ec);
+    return ec ? SCE_KERNEL_ERROR_EINVAL : SCE_OK;
+}
+
+i32 VirtualFileSystem::unlink(const std::string& guestPath) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool ro = true;
+    std::string hostPath = resolveHostPath(guestPath, &ro);
+    if (hostPath.empty()) return SCE_KERNEL_ERROR_ENOENT;
+    if (ro) return SCE_KERNEL_ERROR_EACCES;
+    std::error_code ec;
+    bool removed = std::filesystem::remove(hostPath, ec);
+    return (removed && !ec) ? SCE_OK : SCE_KERNEL_ERROR_ENOENT;
+}
+
+i32 VirtualFileSystem::rename(const std::string& oldGuestPath, const std::string& newGuestPath) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool roOld = true, roNew = true;
+    std::string hostOld = resolveHostPath(oldGuestPath, &roOld);
+    std::string hostNew = resolveHostPath(newGuestPath, &roNew);
+    if (hostOld.empty() || hostNew.empty()) return SCE_KERNEL_ERROR_ENOENT;
+    if (roOld || roNew) return SCE_KERNEL_ERROR_EACCES;
+    std::error_code ec;
+    std::filesystem::rename(hostOld, hostNew, ec);
+    return ec ? SCE_KERNEL_ERROR_EINVAL : SCE_OK;
 }
 
 } // namespace gunther

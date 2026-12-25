@@ -2,7 +2,9 @@
 #include "gunther/common/endian.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
+#include <sstream>
 
 namespace gunther {
 
@@ -136,6 +138,80 @@ Result<PkgInfo> parsePkgFile(const std::string& path) {
     ifs.seekg(0);
     ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(readLen));
     return parsePkgHeader(buf.data(), buf.size(), static_cast<u64>(sz));
+}
+
+namespace {
+std::string sanitizePkgRelPath(const std::string& raw) {
+    std::string s = raw;
+    std::replace(s.begin(), s.end(), '\\', '/');
+    std::vector<std::string> parts;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, '/')) {
+        if (tok.empty() || tok == "." || tok == "..") continue;
+        parts.push_back(tok);
+    }
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out.push_back('/');
+        out += parts[i];
+    }
+    return out;
+}
+} // namespace
+
+Result<u32> extractFakePkgToDir(const std::string& pkgPath, const std::string& outDir) {
+    auto infoRes = parsePkgFile(pkgPath);
+    if (!infoRes) return Result<u32>::failure(infoRes.error);
+    const auto& info = infoRes.value;
+    if (!info.isFakePkg) {
+        return Result<u32>::failure(
+            "Retail encrypted PKG detected. Gunther extracts unencrypted homebrew/fake PKGs only.");
+    }
+    std::ifstream ifs(pkgPath, std::ios::binary);
+    if (!ifs) return Result<u32>::failure("Could not reopen PKG file: " + pkgPath);
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);
+    if (ec) return Result<u32>::failure("Could not create extraction directory: " + ec.message());
+
+    u32 extracted = 0;
+    std::vector<u8> chunk(65536);
+    for (const auto& e : info.entries) {
+        if (e.encrypted || e.size == 0) continue;
+        // Skip internal metadata tables
+        if (e.id == 0x0001 || e.id == 0x0010 || e.id == 0x0020 || e.id == 0x0080 || e.id == 0x0100 || e.id == 0x0200) {
+            continue;
+        }
+        if (static_cast<u64>(e.offset) + e.size > info.totalFileSize || e.size > 256u * 1024u * 1024u) {
+            continue;
+        }
+        std::string rel = sanitizePkgRelPath(e.name);
+        if (rel.empty()) continue;
+        if (e.id == 0x1000) rel = "sce_sys/param.sfo";
+        else if (e.id == 0x1200 && rel.find('/') == std::string::npos) rel = "sce_sys/" + rel;
+        else if (e.id == 0x1006 && rel.find('/') == std::string::npos) rel = "sce_sys/" + rel;
+
+        std::filesystem::path dstPath = std::filesystem::path(outDir) / rel;
+        std::filesystem::create_directories(dstPath.parent_path(), ec);
+        std::ofstream ofs(dstPath, std::ios::binary | std::ios::trunc);
+        if (!ofs) continue;
+        ifs.seekg(static_cast<std::streamoff>(e.offset));
+        u32 rem = e.size;
+        while (rem > 0) {
+            std::size_t n = std::min<std::size_t>(rem, chunk.size());
+            ifs.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(n));
+            std::streamsize got = ifs.gcount();
+            if (got <= 0) break;
+            ofs.write(reinterpret_cast<const char*>(chunk.data()), got);
+            rem -= static_cast<u32>(got);
+        }
+        ofs.close();
+        extracted++;
+    }
+    if (extracted == 0) {
+        return Result<u32>::failure("No unencrypted extractable entries found in PKG");
+    }
+    return Result<u32>::success(extracted);
 }
 
 } // namespace gunther

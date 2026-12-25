@@ -1,5 +1,26 @@
 # Changelog
 
+## [6.0.0] - 2026-12-25 — Playable Gaming Engine, Multi-Threading, `/app0` Folders & `ZERO-VECTOR`
+
+### Added — Real Gaming Support (Unencrypted / Extracted Games & Homebrew)
+- **Cooperative Deterministic Guest Multi-Threading (`GuestThread` / `Emulator::stepScheduler`):**
+  - Real `scePthreadCreate`, `scePthreadJoin`, `scePthreadDetach`, `scePthreadExit`, `scePthreadOnce`, `scePthreadRename`, `scePthreadMutexLock`/`Trylock`/`Unlock`, `scePthreadCondWait`/`Timedwait`/`Signal`/`Broadcast`, `sceKernelCreateSema`/`WaitSema`/`PollSema`/`SignalSema`/`DeleteSema`, and `sceKernelCreateEventFlag`/`WaitEventFlag`/`PollEventFlag`/`SetEventFlag`/`ClearEventFlag`/`DeleteEventFlag`.
+  - Runs deterministically on the emulator worker with per-thread stacks (`512 KiB`), per-thread TLS (`64 KiB`, `fs:[0]`), zero overhead on single-threaded titles, and automatic `__gunther_thread_exit` return trampolines.
+- **Extracted Game Folder Loader (`/app0`) & Fake-PKG Extractor:**
+  - `Emulator::loadGameDirectory(dirPath)` parses `sce_sys/param.sfo`, mounts `<dirPath>` read-only at `/app0`, boots `eboot.bin`/`eboot.elf`/`eboot.self` directly from disk, invokes `DT_INIT` constructors safely (bounded), and preserves `/app0` across resets.
+  - `extractFakePkgToDir()` unpacks unencrypted fake/homebrew `\x7FCNT` PKG containers with path-traversal sanitization (cleanly refusing encrypted retail PKGs — Gunther never embeds Sony DRM keys).
+  - Android UI adds **`+ /APP0 DIR`** (`OpenDocumentTree`), direct disk loading via `nativeLoadElfFile` (avoids Java heap OOM on large binaries), automatic fake-PKG extraction + boot, and persistent folder entries in `LibraryStore`.
+- **16 Orbis HLE Modules & Full Guest `FILE*` stdio:**
+  - Added 4 new modules: **`libSceCommonDialog`**, **`libSceMsgDialog`**, **`libScePlayGo`**, and **`libSceNpManager`**.
+  - Added VFS-backed guest `FILE*` stdio (`fopen`, `fclose`, `fread`, `fwrite`, `fseek`, `ftell`, `feof`, `ferror`, `clearerr`, `fgetc`, `ungetc`, `fgets`, `fflush`, `fprintf`), `VfsDirEntry` / `listDirectory` / `mkdir` / `unlink` / `rename` (with 64-bit `fseeko`/`ftello` / `_fseeki64`/`_ftelli64`), plus `strdup`, `strrchr`, `strcasecmp`, `strncasecmp`, `strtod`, `strtof`, `ctype`, `time`, `clock`, `posix_memalign`, `aligned_alloc`, `abort`, `__stack_chk_fail`, and `__cxa_guard_*`.
+- **Liverpool GPU Blending, Depth Control & Textured Sprite Pipeline:**
+  - Implemented `CB_BLEND0_CONTROL` (`0` = opaque fast path, `1` = straight alpha blend, `2` = additive glow blend), explicit `DB_DEPTH_CONTROL` override (`bit15`: test/write bits), `IT_DRAW_INDEX_OFFSET_2`, **`IT_DRAW_SOLID_RECT`** (resolution-independent `640×360` virtual rect fills), and **`IT_DRAW_TEX_QUAD`** (RGBA8888 tinted textured sprites/fonts/particles).
+- **Direct-Slot-Chained CPU Dispatch (`DecodedInst::nextHint`):**
+  - Chains hot sequential/branch edges directly to the next `DecodedInst*` slot (eliminating per-instruction cache hashing on tight loops) with zero redundant L1 dirty-cache writes (`prevSlot->nextHint != slotPtr`), lifting `orbis_cube.elf` from `1361 → 2385 FPS` (`+75%`) and `orbis_starfield.elf` from `3755 → 4545 FPS` (`+21%`) vs unguarded chaining.
+- **Playable Bundled `/app0` Arcade Game (`BREW00005` — `ZERO-VECTOR`):**
+  - Full playable 60 FPS vertical vector shooter packaged as a real `/app0` game folder (`eboot.bin` + `sce_sys/param.sfo` + `assets/level.dat`), featuring textured 8×8 ship/enemy sprites, additive thruster & explosion particles, plasma bolts, DualShock 4 stick/D-Pad/trigger/lightbar/vibration, synthesized laser/boom SFX, wave progression, lives, score HUD, and instant restart.
+- **Verified:** **`105/105`** passing host C++20 tests (`0 failure(s)`).
+
 ## [5.1.0] - 2026-12-24 — Preservation, Smart Orientation, HD & ARM64 Compat Layer
 
 ### Added & Optimized

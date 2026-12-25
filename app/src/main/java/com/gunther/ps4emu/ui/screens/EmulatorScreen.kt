@@ -819,7 +819,7 @@ fun EmulatorScreen(
                     text = "CACHE ${if (telemetry.decodeCacheOn) "ON" else "OFF"} (${"%.1f".format(telemetry.cacheHitPct)}% HIT | FUSED ${telemetry.fusedOps})\n" +
                         "GPU   ${telemetry.vkDevice} (${telemetry.vkApi}${if (telemetry.vkFallback) " SW" else ""})\n" +
                         "PM4   ${telemetry.pm4Packets} | DRW ${telemetry.drawCalls} | PRM ${telemetry.primitives}\n" +
-                        "HLE   ${telemetry.hleCalls} | STUB ${telemetry.stubHits} | RWND ${telemetry.rewindCount}",
+                        "HLE   ${telemetry.hleCalls} | STUB ${telemetry.stubHits} | THR ${telemetry.threads} | RWND ${telemetry.rewindCount}",
                     style = MonoTabularStyle,
                     color = OffWhite,
                     fontSize = 8.4.sp,

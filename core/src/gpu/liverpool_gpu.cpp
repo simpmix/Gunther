@@ -31,6 +31,34 @@ inline void fastClearDepth1(f32* dst, std::size_t count) {
     simd::clearDepthOne(dst, count);
 }
 
+// Fast integer pixel blend helper: mode 0=opaque, 1=alpha blend, 2=additive
+inline u32 blendPixel(u32 dst, u32 src, u32 mode) {
+    if (mode == 0) return src | 0xFF000000u;
+    const u32 sa = (src >> 24) & 0xFFu;
+    if (mode == 2) {
+        u32 r = std::min(255u, (dst & 0xFFu) + (((src & 0xFFu) * sa + 127u) >> 8));
+        u32 g = std::min(255u, ((dst >> 8) & 0xFFu) + ((((src >> 8) & 0xFFu) * sa + 127u) >> 8));
+        u32 b = std::min(255u, ((dst >> 16) & 0xFFu) + ((((src >> 16) & 0xFFu) * sa + 127u) >> 8));
+        return r | (g << 8) | (b << 16) | 0xFF000000u;
+    }
+    if (sa == 255u) return src | 0xFF000000u;
+    if (sa == 0u) return dst;
+    const u32 inv = 255u - sa;
+    u32 r = ((src & 0xFFu) * sa + (dst & 0xFFu) * inv + 127u) >> 8;
+    u32 g = (((src >> 8) & 0xFFu) * sa + ((dst >> 8) & 0xFFu) * inv + 127u) >> 8;
+    u32 b = (((src >> 16) & 0xFFu) * sa + ((dst >> 16) & 0xFFu) * inv + 127u) >> 8;
+    return r | (g << 8) | (b << 16) | 0xFF000000u;
+}
+
+inline u32 modulateColor(u32 tex, u32 tint) {
+    if (tint == 0xFFFFFFFFu) return tex;
+    u32 r = ((tex & 0xFFu) * (tint & 0xFFu) + 127u) >> 8;
+    u32 g = (((tex >> 8) & 0xFFu) * ((tint >> 8) & 0xFFu) + 127u) >> 8;
+    u32 b = (((tex >> 16) & 0xFFu) * ((tint >> 16) & 0xFFu) + 127u) >> 8;
+    u32 a = (((tex >> 24) & 0xFFu) * ((tint >> 24) & 0xFFu) + 127u) >> 8;
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
 } // namespace
 
 LiverpoolGpu::LiverpoolGpu(MemoryManager& mem) : mem_(mem) {
@@ -200,6 +228,7 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
             }
             break;
 
+        case Pm4Opcode::IT_DRAW_INDEX_OFFSET_2:
         case Pm4Opcode::IT_DRAW_INDEX_2:
             if (count >= 4) {
                 u32 indexCount = payload[1];
@@ -327,6 +356,106 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                 VAddr addr = static_cast<VAddr>(payload[2]) | (static_cast<VAddr>(payload[3]) << 32);
                 u64 val = static_cast<u64>(payload[4]) | (static_cast<u64>(payload[5]) << 32);
                 if (addr != 0) mem_.write(addr, val);
+            }
+            break;
+
+        case Pm4Opcode::IT_DRAW_SOLID_RECT:
+            if (count >= 5) {
+                f32 fx = 0, fy = 0, fw = 0, fh = 0;
+                std::memcpy(&fx, &payload[0], 4);
+                std::memcpy(&fy, &payload[1], 4);
+                std::memcpy(&fw, &payload[2], 4);
+                std::memcpy(&fh, &payload[3], 4);
+                u32 col = payload[4];
+                if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fw) || !std::isfinite(fh)) break;
+                i32 x0, y0, x1, y1;
+                if (count >= 6 && (payload[5] & 1u)) {
+                    // Normalized 0..640x360 virtual space scaled to actual framebuffer (resolution-independent!)
+                    f32 sx = static_cast<f32>(fbWidth_) / 640.0f;
+                    f32 sy = static_cast<f32>(fbHeight_) / 360.0f;
+                    x0 = static_cast<i32>(std::floor(fx * sx));
+                    y0 = static_cast<i32>(std::floor(fy * sy));
+                    x1 = static_cast<i32>(std::ceil((fx + fw) * sx));
+                    y1 = static_cast<i32>(std::ceil((fy + fh) * sy));
+                } else {
+                    f32 hw = static_cast<f32>(fbWidth_) * 0.5f;
+                    f32 hh = static_cast<f32>(fbHeight_) * 0.5f;
+                    x0 = static_cast<i32>(std::floor((fx + 1.0f) * hw));
+                    y0 = static_cast<i32>(std::floor((1.0f - (fy + fh)) * hh));
+                    x1 = static_cast<i32>(std::ceil((fx + fw + 1.0f) * hw));
+                    y1 = static_cast<i32>(std::ceil((1.0f - fy) * hh));
+                }
+                i32 scMinX = 0, scMinY = 0, scMaxX = static_cast<i32>(fbWidth_) - 1, scMaxY = static_cast<i32>(fbHeight_) - 1;
+                computeScissorLocked(scMinX, scMinY, scMaxX, scMaxY);
+                x0 = std::max(x0, scMinX); y0 = std::max(y0, scMinY);
+                x1 = std::min(x1 - 1, scMaxX); y1 = std::min(y1 - 1, scMaxY);
+                if (x0 <= x1 && y0 <= y1) {
+                    const u32 blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;
+                    const u32 span = static_cast<u32>(x1 - x0 + 1);
+                    if (blendMode == 0) {
+                        u32 opaque = col | 0xFF000000u;
+                        for (i32 y = y0; y <= y1; ++y) {
+                            fastFillU32(backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_ + static_cast<std::size_t>(x0), span, opaque);
+                        }
+                    } else {
+                        for (i32 y = y0; y <= y1; ++y) {
+                            u32* dst = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_ + static_cast<std::size_t>(x0);
+                            for (u32 x = 0; x < span; ++x) dst[x] = blendPixel(dst[x], col, blendMode);
+                        }
+                    }
+                    stats_.primitivesDrawn += 2;
+                    stats_.drawCalls++;
+                }
+            }
+            break;
+
+        case Pm4Opcode::IT_DRAW_TEX_QUAD:
+            if (count >= 12) {
+                f32 fx = 0, fy = 0, fw = 0, fh = 0;
+                std::memcpy(&fx, &payload[0], 4);
+                std::memcpy(&fy, &payload[1], 4);
+                std::memcpy(&fw, &payload[2], 4);
+                std::memcpy(&fh, &payload[3], 4);
+                VAddr texAddr = static_cast<VAddr>(payload[4]) | (static_cast<VAddr>(payload[5]) << 32);
+                u32 texW = payload[6], texH = payload[7];
+                u32 u0 = payload[8] & 0xFFFFu, v0 = (payload[8] >> 16) & 0xFFFFu;
+                u32 u1 = payload[9] & 0xFFFFu, v1 = (payload[9] >> 16) & 0xFFFFu;
+                u32 tint = payload[10];
+                u32 flags = payload[11];
+                if (texAddr == 0 || texW == 0 || texH == 0 || texW > 1024 || texH > 1024 || fw <= 0.0f || fh <= 0.0f) break;
+                if (u1 == 0) u1 = texW;
+                if (v1 == 0) v1 = texH;
+                std::size_t texBytes = static_cast<std::size_t>(texW) * texH * 4u;
+                rowScratch_.resize(static_cast<std::size_t>(texW) * texH);
+                if (!mem_.readBytes(texAddr, rowScratch_.data(), texBytes)) break;
+
+                f32 sx = (flags & 1u) ? (static_cast<f32>(fbWidth_) / 640.0f) : 1.0f;
+                f32 sy = (flags & 1u) ? (static_cast<f32>(fbHeight_) / 360.0f) : 1.0f;
+                i32 x0 = static_cast<i32>(std::floor(fx * sx));
+                i32 y0 = static_cast<i32>(std::floor(fy * sy));
+                i32 x1 = static_cast<i32>(std::ceil((fx + fw) * sx));
+                i32 y1 = static_cast<i32>(std::ceil((fy + fh) * sy));
+                i32 dx = std::max(1, x1 - x0), dy = std::max(1, y1 - y0);
+                i32 scMinX = 0, scMinY = 0, scMaxX = static_cast<i32>(fbWidth_) - 1, scMaxY = static_cast<i32>(fbHeight_) - 1;
+                computeScissorLocked(scMinX, scMinY, scMaxX, scMaxY);
+                const u32 blendMode = (flags & 4u) ? 2u : ((flags & 2u) ? 1u : (contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u));
+                const u32 srcW = u1 > u0 ? (u1 - u0) : 1u;
+                const u32 srcH = v1 > v0 ? (v1 - v0) : 1u;
+                const u32* tex = rowScratch_.data();
+
+                for (i32 y = std::max(y0, scMinY); y <= std::min(y1 - 1, scMaxY); ++y) {
+                    u32 ty = std::min(texH - 1, v0 + static_cast<u32>(((y - y0) * static_cast<i32>(srcH)) / dy));
+                    const u32* trow = tex + static_cast<std::size_t>(ty) * texW;
+                    u32* fbRow = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
+                    for (i32 x = std::max(x0, scMinX); x <= std::min(x1 - 1, scMaxX); ++x) {
+                        u32 tx = std::min(texW - 1, u0 + static_cast<u32>(((x - x0) * static_cast<i32>(srcW)) / dx));
+                        u32 sample = modulateColor(trow[tx], tint);
+                        if (((sample >> 24) & 0xFFu) == 0) continue;
+                        fbRow[x] = blendPixel(fbRow[x], sample, blendMode);
+                    }
+                }
+                stats_.primitivesDrawn += 2;
+                stats_.drawCalls++;
             }
             break;
 
@@ -468,8 +597,13 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     if (minX > maxX || minY > maxY) return;
 
     // Fast path for flat-shaded triangles (identical vertex colors — avoids 3x per-pixel color interpolation)
+    const u32 blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;
+    const u32 depthCtl = contextRegs_[LiverpoolReg::DB_DEPTH_CONTROL];
+    const bool depthOverride = (depthCtl & 0x8000u) != 0;
+    const bool effDepthTest = depthOverride ? ((depthCtl & 1u) != 0) : depthTest;
+    const bool effDepthWrite = depthOverride ? ((depthCtl & 2u) != 0) : effDepthTest;
     const bool flatColor = (v0.colorRGBA == v1.colorRGBA) && (v1.colorRGBA == v2.colorRGBA);
-    const u32 flatRGBA = v0.colorRGBA | 0xFF000000u;
+    const u32 flatRGBA = (blendMode == 0) ? (v0.colorRGBA | 0xFF000000u) : v0.colorRGBA;
 
     // Incremental barycentric edge stepping + incremental depth/color stepping
     const f32 dw0dx = (y2 - y1) * invArea, dw0dy = (x1 - x2) * invArea;
@@ -510,7 +644,7 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     };
 
     if (flatColor) {
-        if (depthTest && zAlwaysInRange) {
+        if (effDepthTest && effDepthWrite && blendMode == 0 && zAlwaysInRange) {
             for (i32 y = minY; y <= maxY; ++y) {
                 i32 xL = minX, xR = maxX;
                 if (clipEdgeSpan(w0Row, dw0dx, xL, xR) &&
@@ -543,9 +677,9 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
                 f32 z = zRow + static_cast<f32>(xL - minX) * dzdx;
                 for (i32 x = xL; x <= xR; ++x) {
                     std::size_t idx = row + static_cast<std::size_t>(x);
-                    if ((!depthTest || z < db[idx]) && z >= 0.0f && z <= 1.0f) {
-                        db[idx] = z;
-                        fb[idx] = flatRGBA;
+                    if ((!effDepthTest || z < db[idx]) && z >= 0.0f && z <= 1.0f) {
+                        if (effDepthWrite) db[idx] = z;
+                        fb[idx] = blendPixel(fb[idx], flatRGBA, blendMode);
                     }
                     z += dzdx;
                 }
@@ -568,9 +702,12 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     const f32 dgdy = dw0dy * g0 + dw1dy * g1 + dw2dy * g2;
     const f32 dbdx = dw0dx * b0 + dw1dx * b1 + dw2dx * b2;
     const f32 dbdy = dw0dy * b0 + dw1dy * b1 + dw2dy * b2;
+    const f32 dadx = dw0dx * a0 + dw1dx * a1 + dw2dx * a2;
+    const f32 dady = dw0dy * a0 + dw1dy * a1 + dw2dy * a2;
     f32 rRow = w0Row * r0 + w1Row * r1 + w2Row * r2;
     f32 gRow = w0Row * g0 + w1Row * g1 + w2Row * g2;
     f32 bRow = w0Row * b0 + w1Row * b1 + w2Row * b2;
+    f32 aRow = w0Row * a0 + w1Row * a1 + w2Row * a2;
 
     for (i32 y = minY; y <= maxY; ++y) {
         i32 xL = minX, xR = maxX;
@@ -583,19 +720,23 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
             f32 r = rRow + dx * drdx;
             f32 g = gRow + dx * dgdx;
             f32 b = bRow + dx * dbdx;
+            f32 a = aRow + dx * dadx;
             for (i32 x = xL; x <= xR; ++x) {
                 std::size_t idx = row + static_cast<std::size_t>(x);
-                if ((!depthTest || z < db[idx]) && z >= 0.0f && z <= 1.0f) {
-                    db[idx] = z;
+                if ((!effDepthTest || z < db[idx]) && z >= 0.0f && z <= 1.0f) {
+                    if (effDepthWrite) db[idx] = z;
                     u32 ri = r <= 0.0f ? 0u : (r >= 255.0f ? 255u : static_cast<u32>(r));
                     u32 gi = g <= 0.0f ? 0u : (g >= 255.0f ? 255u : static_cast<u32>(g));
                     u32 bi = b <= 0.0f ? 0u : (b >= 255.0f ? 255u : static_cast<u32>(b));
-                    fb[idx] = ri | (gi << 8) | (bi << 16) | 0xFF000000u;
+                    u32 ai = (blendMode == 0) ? 255u : (a <= 0.0f ? 0u : (a >= 255.0f ? 255u : static_cast<u32>(a)));
+                    u32 srcCol = ri | (gi << 8) | (bi << 16) | (ai << 24);
+                    fb[idx] = blendPixel(fb[idx], srcCol, blendMode);
                 }
                 z += dzdx;
                 r += drdx;
                 g += dgdx;
                 b += dbdx;
+                a += dadx;
             }
         }
         w0Row += dw0dy;
@@ -605,6 +746,7 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
         rRow += drdy;
         gRow += dgdy;
         bRow += dbdy;
+        aRow += dady;
     }
 }
 

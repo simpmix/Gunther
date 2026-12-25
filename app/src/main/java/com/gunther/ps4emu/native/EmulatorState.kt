@@ -23,6 +23,7 @@ data class Telemetry(
     val decodeCacheOn: Boolean = true,
     val cacheHitPct: Float = 0f,
     val fusedOps: Long = 0L,
+    val threads: Int = 1,
     val p95Ms: Float = 0f,
     val maxMs: Float = 0f,
     val onePctLowFps: Float = 0f,
@@ -85,6 +86,7 @@ data class Telemetry(
                     decodeCacheOn = o.optBoolean("decodeCacheOn", true),
                     cacheHitPct = o.optDouble("cacheHitPct", 0.0).toFloat(),
                     fusedOps = o.optLong("fusedOps", 0L),
+                    threads = o.optInt("threads", 1),
                     p95Ms = o.optDouble("p95Ms", 0.0).toFloat(),
                     maxMs = o.optDouble("maxMs", 0.0).toFloat(),
                     onePctLowFps = o.optDouble("onePctLowFps", 0.0).toFloat(),
@@ -164,7 +166,9 @@ data class HomebrewTitle(
     val tag: String,
     val category: String = "ALL",
     val storedPath: String? = null,
-    val isUserImported: Boolean = false
+    val isUserImported: Boolean = false,
+    val assetGameDir: String? = null,
+    val isGameDir: Boolean = false
 )
 
 data class TitleMeta(
@@ -190,18 +194,21 @@ object LibraryStore {
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val path = o.optString("storedPath", "")
-                    if (path.isNotEmpty() && java.io.File(path).exists()) {
+                    val isDir = o.optBoolean("isGameDir", false)
+                    val f = java.io.File(path)
+                    if (path.isNotEmpty() && f.exists()) {
                         add(
                             HomebrewTitle(
                                 id = o.optString("id", "USER00001"),
-                                title = o.optString("title", "Imported ELF"),
-                                subtitle = o.optString("subtitle", "User-imported unencrypted Orbis binary."),
+                                title = o.optString("title", "Imported Title"),
+                                subtitle = o.optString("subtitle", if (isDir) "Mounted /app0 game folder." else "User-imported unencrypted Orbis binary."),
                                 assetFile = null,
                                 sfoFile = null,
-                                tag = o.optString("tag", "USER ELF"),
-                                category = "USER",
+                                tag = o.optString("tag", if (isDir) "/APP0 GAME" else "USER ELF"),
+                                category = if (isDir) "GAME" else "USER",
                                 storedPath = path,
-                                isUserImported = true
+                                isUserImported = true,
+                                isGameDir = isDir
                             )
                         )
                     }
@@ -239,9 +246,33 @@ object LibraryStore {
         return item
     }
 
+    fun importGameDirTitle(context: Context, displayName: String, titleId: String, dirPath: String): HomebrewTitle {
+        val existing = loadUserTitles(context).toMutableList()
+        val idx = existing.indexOfFirst { it.storedPath == dirPath }
+        val item = HomebrewTitle(
+            id = titleId.ifEmpty { "GAME%05d".format(existing.size + 1) },
+            title = displayName.ifEmpty { java.io.File(dirPath).name },
+            subtitle = "Extracted /app0 game folder mounted locally.",
+            assetFile = null,
+            sfoFile = null,
+            tag = "/APP0 GAME",
+            category = "GAME",
+            storedPath = dirPath,
+            isUserImported = true,
+            isGameDir = true
+        )
+        if (idx >= 0) existing[idx] = item else existing.add(0, item)
+        saveUserTitles(context, existing)
+        return item
+    }
+
     fun deleteUserTitle(context: Context, item: HomebrewTitle): List<HomebrewTitle> {
         item.storedPath?.let { path ->
-            try { java.io.File(path).delete() } catch (_: Exception) {}
+            try {
+                val f = java.io.File(path)
+                if (f.isDirectory && path.startsWith(context.filesDir.absolutePath)) f.deleteRecursively()
+                else if (f.isFile) f.delete()
+            } catch (_: Exception) {}
         }
         try { java.io.File(SettingsStore.autoSavePath(context, item.title)).delete() } catch (_: Exception) {}
         try { java.io.File(SettingsStore.quickSavePath(context, item.title)).delete() } catch (_: Exception) {}
@@ -260,6 +291,7 @@ object LibraryStore {
                 put("subtitle", it.subtitle)
                 put("tag", it.tag)
                 put("storedPath", it.storedPath ?: "")
+                put("isGameDir", it.isGameDir)
             })
         }
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()

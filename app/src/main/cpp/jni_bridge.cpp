@@ -156,6 +156,28 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeLoadElfBytes(
     return env->NewStringUTF("");
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeLoadElfFile(
+    JNIEnv* env, jobject, jstring filePath) {
+    auto res = engine().emulator.loadElfFile(jstrToStd(env, filePath));
+    return env->NewStringUTF(res ? "" : res.error.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeLoadGameDir(
+    JNIEnv* env, jobject, jstring dirPath) {
+    auto res = engine().emulator.loadGameDirectory(jstrToStd(env, dirPath));
+    return env->NewStringUTF(res ? "" : res.error.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeExtractFakePkg(
+    JNIEnv* env, jobject, jstring pkgPath, jstring outDir) {
+    auto res = gunther::extractFakePkgToDir(jstrToStd(env, pkgPath), jstrToStd(env, outDir));
+    if (!res) return env->NewStringUTF(("ERR:" + res.error).c_str());
+    return env->NewStringUTF(std::to_string(res.value).c_str());
+}
+
 JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeAttachSurface(
     JNIEnv* env, jobject, jobject surface) {
@@ -297,6 +319,7 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env
        << "\"decodeCacheOn\":" << (t.decodeCacheEnabled ? "true" : "false") << ","
        << "\"cacheHitPct\":" << finiteF(t.cacheHitPct) << ","
        << "\"fusedOps\":" << engine().emulator.cpu().fusedInstructionHits() << ","
+       << "\"threads\":" << t.activeThreads << ","
        << "\"p95Ms\":" << finiteF(t.p95FrameMs) << ","
        << "\"maxMs\":" << finiteF(t.maxFrameMs) << ","
        << "\"onePctLowFps\":" << finiteF(t.onePctLowFps) << ","
