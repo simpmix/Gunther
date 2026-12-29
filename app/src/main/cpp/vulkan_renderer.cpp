@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <cstring>
 #include <cstdio>
+#include <fstream>
 
 #define VK_TAG "GuntherVulkan"
 #define VLOGI(...) __android_log_print(ANDROID_LOG_INFO, VK_TAG, __VA_ARGS__)
@@ -212,8 +213,46 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     if (vkCreateFence(device_, &fci, nullptr, &inFlightFence_) != VK_SUCCESS) return false;
 
+    // Initialize live Vulkan 3D pipeline cache + render pass + layout for LiverpoolVkBackend
+    VkPipelineCacheCreateInfo pcci{};
+    pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    vkCreatePipelineCache(device_, &pcci, nullptr, &pipelineCache_);
+
+    VkAttachmentDescription colorAtt{};
+    colorAtt.format = VK_FORMAT_R8G8B8A8_UNORM;
+    colorAtt.samples = VK_SAMPLE_COUNT_1_BIT;
+    colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    colorAtt.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    colorAtt.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    colorAtt.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    colorAtt.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference colorRef{};
+    colorRef.attachment = 0;
+    colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &colorRef;
+
+    VkRenderPassCreateInfo rpci{};
+    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpci.attachmentCount = 1;
+    rpci.pAttachments = &colorAtt;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &subpass;
+    vkCreateRenderPass(device_, &rpci, nullptr, &offscreenRenderPass_);
+
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    vkCreatePipelineLayout(device_, &plci, nullptr, &defaultPipelineLayout_);
+
     if (!createSwapchain()) return false;
-    VLOGI("Vulkan initialized on %s (API %s)", info_.deviceName.c_str(), info_.apiVersion.c_str());
+    VLOGI("Vulkan initialized on %s (API %s BCn=%s)",
+          info_.deviceName.c_str(), info_.apiVersion.c_str(),
+          info_.supportsBcCompression ? "HW" : "SPIRV+CPU");
     return true;
 }
 
@@ -365,6 +404,22 @@ void VulkanRenderer::destroyVulkan() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
         destroySourceImage();
+        for (VkPipeline p : compiledPipelines_) {
+            if (p != VK_NULL_HANDLE) vkDestroyPipeline(device_, p, nullptr);
+        }
+        compiledPipelines_.clear();
+        if (defaultPipelineLayout_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device_, defaultPipelineLayout_, nullptr);
+            defaultPipelineLayout_ = VK_NULL_HANDLE;
+        }
+        if (offscreenRenderPass_ != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(device_, offscreenRenderPass_, nullptr);
+            offscreenRenderPass_ = VK_NULL_HANDLE;
+        }
+        if (pipelineCache_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
+            pipelineCache_ = VK_NULL_HANDLE;
+        }
         destroySwapchain();
         if (inFlightFence_) { vkDestroyFence(device_, inFlightFence_, nullptr); inFlightFence_ = VK_NULL_HANDLE; }
         if (renderFinishedSem_) { vkDestroySemaphore(device_, renderFinishedSem_, nullptr); renderFinishedSem_ = VK_NULL_HANDLE; }
@@ -587,6 +642,203 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
         destroyVulkan();
         info_.usingFallback = true;
     }
+}
+
+bool VulkanRenderer::loadPipelineCache(const std::string& path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (device_ == VK_NULL_HANDLE || path.empty()) return false;
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    std::streamsize sz = ifs.tellg();
+    if (sz <= 0 || sz > 64LL * 1024LL * 1024LL) return false;
+    ifs.seekg(0, std::ios::beg);
+    std::vector<u8> bytes(static_cast<std::size_t>(sz));
+    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) return false;
+
+    VkPipelineCacheCreateInfo pcci{};
+    pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    pcci.initialDataSize = bytes.size();
+    pcci.pInitialData = bytes.data();
+    VkPipelineCache nextCache = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(device_, &pcci, nullptr, &nextCache) != VK_SUCCESS) {
+        VLOGW("vkCreatePipelineCache with initial data failed for %s", path.c_str());
+        return false;
+    }
+    if (pipelineCache_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
+    }
+    pipelineCache_ = nextCache;
+    info_.pipelineCacheBytes = static_cast<u64>(bytes.size());
+    VLOGI("Loaded VkPipelineCache (%zu bytes) from %s", bytes.size(), path.c_str());
+    return true;
+}
+
+bool VulkanRenderer::savePipelineCache(const std::string& path) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (device_ == VK_NULL_HANDLE || pipelineCache_ == VK_NULL_HANDLE || path.empty()) return false;
+    std::size_t sz = 0;
+    if (vkGetPipelineCacheData(device_, pipelineCache_, &sz, nullptr) != VK_SUCCESS || sz == 0) {
+        return false;
+    }
+    std::vector<u8> bytes(sz);
+    if (vkGetPipelineCacheData(device_, pipelineCache_, &sz, bytes.data()) != VK_SUCCESS) {
+        return false;
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(sz));
+    return ofs.good();
+}
+
+bool VulkanRenderer::compileGraphicsPipeline(u32 blendMode, u32 cullMode, u32 primitiveType,
+                                             const std::vector<u32>& vsSpirv,
+                                             const std::vector<u32>& psSpirv) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (device_ == VK_NULL_HANDLE || offscreenRenderPass_ == VK_NULL_HANDLE ||
+        defaultPipelineLayout_ == VK_NULL_HANDLE || vsSpirv.empty() || psSpirv.empty()) {
+        return false;
+    }
+
+    auto makeModule = [&](const std::vector<u32>& words) -> VkShaderModule {
+        VkShaderModuleCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci.codeSize = words.size() * sizeof(u32);
+        smci.pCode = words.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(device_, &smci, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return mod;
+    };
+
+    VkShaderModule vsMod = makeModule(vsSpirv);
+    VkShaderModule psMod = makeModule(psSpirv);
+    if (vsMod == VK_NULL_HANDLE || psMod == VK_NULL_HANDLE) {
+        if (vsMod != VK_NULL_HANDLE) vkDestroyShaderModule(device_, vsMod, nullptr);
+        if (psMod != VK_NULL_HANDLE) vkDestroyShaderModule(device_, psMod, nullptr);
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vsMod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = psMod;
+    stages[1].pName = "main";
+
+    // Matches Gunther's clean-room VS inputs: location 0 = vec4 pos, location 1 = vec4 color
+    VkVertexInputBindingDescription vBinding{};
+    vBinding.binding = 0;
+    vBinding.stride = sizeof(f32) * 8;
+    vBinding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+    VkVertexInputAttributeDescription vAttrs[2]{};
+    vAttrs[0].location = 0;
+    vAttrs[0].binding = 0;
+    vAttrs[0].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    vAttrs[0].offset = 0;
+    vAttrs[1].location = 1;
+    vAttrs[1].binding = 0;
+    vAttrs[1].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    vAttrs[1].offset = sizeof(f32) * 4;
+
+    VkPipelineVertexInputStateCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vi.vertexBindingDescriptionCount = 1;
+    vi.pVertexBindingDescriptions = &vBinding;
+    vi.vertexAttributeDescriptionCount = 2;
+    vi.pVertexAttributeDescriptions = vAttrs;
+
+    VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    if (primitiveType == 1u) topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    else if (primitiveType == 2u) topo = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    else if (primitiveType == 3u) topo = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+    else if (primitiveType == 5u) topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+    else if (primitiveType == 6u) topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = topo;
+
+    VkPipelineViewportStateCreateInfo vp{};
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = ((cullMode & 3u) == 1u) ? VK_CULL_MODE_FRONT_BIT :
+                  ((cullMode & 3u) == 2u) ? VK_CULL_MODE_BACK_BIT :
+                  ((cullMode & 3u) == 3u) ? VK_CULL_MODE_FRONT_AND_BACK : VK_CULL_MODE_NONE;
+    rs.frontFace = (cullMode & 4u) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState cbAtt{};
+    cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    if ((blendMode & 3u) == 1u) {
+        cbAtt.blendEnable = VK_TRUE;
+        cbAtt.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cbAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cbAtt.colorBlendOp = VK_BLEND_OP_ADD;
+        cbAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cbAtt.alphaBlendOp = VK_BLEND_OP_ADD;
+    } else if ((blendMode & 3u) == 2u) {
+        cbAtt.blendEnable = VK_TRUE;
+        cbAtt.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cbAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbAtt.colorBlendOp = VK_BLEND_OP_ADD;
+        cbAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cbAtt.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+
+    VkPipelineColorBlendStateCreateInfo cb{};
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cbAtt;
+
+    VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    ds.dynamicStateCount = 2;
+    ds.pDynamicStates = dynStates;
+
+    VkGraphicsPipelineCreateInfo gpci{};
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vp;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &ds;
+    gpci.layout = defaultPipelineLayout_;
+    gpci.renderPass = offscreenRenderPass_;
+    gpci.subpass = 0;
+
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkResult res = vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &gpci, nullptr, &pipeline);
+    vkDestroyShaderModule(device_, vsMod, nullptr);
+    vkDestroyShaderModule(device_, psMod, nullptr);
+    if (res != VK_SUCCESS || pipeline == VK_NULL_HANDLE) {
+        VLOGW("vkCreateGraphicsPipelines failed (res=%d)", static_cast<int>(res));
+        return false;
+    }
+    compiledPipelines_.push_back(pipeline);
+    info_.compiledPipelines = static_cast<u32>(compiledPipelines_.size());
+    VLOGI("Compiled native VkPipeline #%u (blend=%u cull=%u prim=%u)",
+          info_.compiledPipelines, blendMode, cullMode, primitiveType);
+    return true;
 }
 
 } // namespace gunther::android

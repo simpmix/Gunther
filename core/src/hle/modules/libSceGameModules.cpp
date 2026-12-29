@@ -42,8 +42,48 @@ void registerLibSceAjm(HleRegistry& reg) {
     });
     reg.registerFunc(kMod, "sceAjmBatchStartBuffer", [](HleContext& ctx, CpuState& cpu) {
         // (context, batchPtr, batchSize, priority, errorOut*, batchIdOut*)
+        // Compact clean-room batch packet walker: reads 32-byte job descriptors
+        // { u32 instanceId, u32 flags, u64 inputPtr, u64 inputSize, u64 outputPtr }
+        // and drives active Atrac9Decoder instances (or steps silent frames).
+        VAddr batchPtr = cpu.gpr[RSI];
+        u64 batchSize = std::min<u64>(cpu.gpr[RDX], 16384u);
+        VAddr errOut = cpu.gpr[R8];
         VAddr batchIdOut = cpu.gpr[R9];
-        if (batchIdOut != 0) ctx.mem.write(batchIdOut, static_cast<u32>(1));
+        u32 jobsRun = 0;
+        if (batchPtr != 0 && batchSize >= 32u) {
+            for (u64 off = 0; off + 32u <= batchSize && jobsRun < 64u; off += 32u) {
+                u32 instId = 0, flags = 0;
+                VAddr inPtr = 0, outPtr = 0;
+                u64 inSize = 0;
+                if (!ctx.mem.read(batchPtr + off + 0, instId) ||
+                    !ctx.mem.read(batchPtr + off + 4, flags) ||
+                    !ctx.mem.read(batchPtr + off + 8, inPtr) ||
+                    !ctx.mem.read(batchPtr + off + 16, inSize) ||
+                    !ctx.mem.read(batchPtr + off + 24, outPtr)) {
+                    break;
+                }
+                (void)flags;
+                auto it = ctx.ajmInstances.find(instId);
+                if (it != ctx.ajmInstances.end() && it->second.initialized()) {
+                    std::size_t clampedIn = static_cast<std::size_t>(std::min<u64>(inSize, 8192u));
+                    std::vector<u8> inBuf(clampedIn);
+                    if (inPtr != 0 && clampedIn > 0) {
+                        ctx.mem.readBytes(inPtr, inBuf.data(), clampedIn);
+                    }
+                    std::vector<f32> stereo;
+                    std::size_t frames = it->second.decodeSuperframeToStereo(
+                        inBuf.empty() ? nullptr : inBuf.data(), inBuf.size(), stereo);
+                    if (outPtr != 0 && !stereo.empty()) {
+                        ctx.mem.writeBytes(outPtr, stereo.data(), stereo.size() * sizeof(f32));
+                    } else if (!stereo.empty() && frames > 0) {
+                        ctx.audio.pushFloatStereo(stereo.data(), frames);
+                    }
+                }
+                jobsRun++;
+            }
+        }
+        if (errOut != 0) ctx.mem.write(errOut, static_cast<i32>(0));
+        if (batchIdOut != 0) ctx.mem.write(batchIdOut, static_cast<u32>(jobsRun > 0 ? jobsRun : 1u));
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "sceAjmBatchWait", [](HleContext&, CpuState& cpu) {

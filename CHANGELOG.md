@@ -1,5 +1,24 @@
 # Changelog
 
+## [7.2.0] - 2026-12-29 — Project Valkyrie Live (Tier-1 Hot-Loop JIT, Native `VkPipeline`, `LDS`/`MUBUF` SPIR-V & IMDCT ATRAC9)
+
+### Added & Upgraded
+- **Live Tier-1 AArch64 Hot-Block JIT in `X86_64Cpu::runBatch()` (`x86_64_cpu.h/cpp`, `x86_lifter.cpp`, `aarch64_jit.cpp`):**
+  - Lazily initializes `AArch64JitBackend` on `__aarch64__` hosts and promotes hot guest blocks (`blockHeat_[curRip] == jitHotThreshold_`) into W^X-safe ARMv8-A + NEON machine code directly inside the interpreter burst loop with exact `codeGen` invalidation, fuel-underflow guards, non-fastmem `touchesMemory` safety gating, and `JP`/`JNP` parity fallback.
+  - Expanded `x86_lifter.cpp` (+ `IrInterpreter`) with `MOV r, imm32` (`0xC7 /0`), `MOVZX r, r8/r16` (`0x0F B6/B7`), and `BSWAP r32/r64` (`0x0F C8..CF`).
+- **Native Vulkan 1.1 `VkPipeline` Compiler & Cache (`vulkan_renderer.h/cpp`, `jni_bridge.cpp`, `EmulatorBridge.kt`):**
+  - Wired `LiverpoolVkBackend` live into `EngineHolder`, creating persistent `VkPipelineCache`, `offscreenRenderPass_`, `defaultPipelineLayout_`, and real `VkGraphicsPipeline` objects with matching vertex input (`pos`/`color`), blend mode, cull/front-face mode, primitive topology, and dynamic viewport/scissor.
+  - Added `loadPipelineCache()` / `savePipelineCache()`, `nativeSetJitEnabled()`, `nativeSetResolutionScale()`, and live `vkPipelines`, `bcnNative`, `jitBlocks`, `jitHits`, and `jitNative` telemetry fields.
+  - Fixed duplicate pipeline teardown inside `VulkanRenderer::resizeSurface()` so compiled pipelines survive swapchain recreation.
+- **Full `DrawCallState` Forwarding & `DS` LDS + `MUBUF` SSBO SPIR-V (`liverpool_gpu.cpp`, `spirv_emitter.*`, `gcn_spirv_compiler.cpp`):**
+  - `LiverpoolGpu` now populates full `DrawCallState` (`vsPgmAddr`, `psPgmAddr`, `colorTargetBase`, `blendMode`, `cullMode`, `depthControl`, `primitiveType`) and routes shader-backed `IT_DRAW_INDEX_AUTO` / `IT_DRAW_INDEX_2` draws to `IGpuBackend::executeDraw()`.
+  - Added `SpirvEmitter::typeArray()` (`OpTypeArray = 28`), emitting real `Workgroup` LDS `float[256]` arrays for `DS` instructions and secondary `StorageBuffer` (`set=0, binding=1`) descriptors for `MUBUF`/`MTBUF` shaders (validated as 5 modules by `spirv-val --target-env vulkan1.1`).
+- **ATRAC9 IMDCT Overlap-Add Kernel & `sceAjmBatchStartBuffer` (`atrac9_decoder.*`, `libSceGameModules.cpp`):**
+  - Upgraded `Atrac9Decoder` with a clean-room cosine-windowed overlap-add IMDCT synthesis kernel (no FFmpeg bloat), soft-clamped NaN-safe output, and batch job descriptor walking inside `sceAjmBatchStartBuffer`.
+- **+40 Commercial Game HLE Compatibility Symbols (`libkernel.cpp`, `libScePeripheralsAndLibc.cpp`, `libSceVideoAndGnm.cpp`):**
+  - Added `libkernel` equeue timer/read/user + sema/eventflag cancel/open/close + process-name helpers, internal `libSceSysmodule` loaders, `libSceUserService`, `libSceSystemService` params, `libSceRtc` UTC/tick math, `libSceNpManager` offline ID/country/premium APIs, `libScePad` motion/deadband controls, and `libSceGnmDriver` shader/marker/CU/hw-init helpers.
+- **CI Verification:** Added live `X86_64Cpu::runBatch()` hot-loop JIT test under `qemu-aarch64`, ATRAC9 synthesis test, `DS+MUBUF+s_barrier` 5-module `spirv-val` check, `DrawCallState` forwarding spy, `MOV/BSWAP/MOVZX` differential oracle, and HLE compatibility pack checks.
+
 ## [7.1.0] - 2026-12-29 — Live AArch64 JIT Execution, `LiverpoolVkBackend`, `spirv-val` & `qemu-aarch64` CI
 
 ### Added & Upgraded

@@ -34,6 +34,8 @@ public:
 
 private:
     Atrac9Config cfg_{};
+    std::array<f32, 512> prevOverlapL_{};
+    std::array<f32, 512> prevOverlapR_{};
     u64 framesDecoded_ = 0;
 };
 

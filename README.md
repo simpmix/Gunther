@@ -5,8 +5,8 @@
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v7.1.0-000000)
-![APK Size](https://img.shields.io/badge/APK%20size-3.65%20MiB-18181B)
+![Version](https://img.shields.io/badge/release-v7.2.0-000000)
+![APK Size](https://img.shields.io/badge/APK%20size-3.77%20MiB-18181B)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
@@ -53,7 +53,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layout, `.gstate` v2
 
 ---
 
-## Features & Highlights (`v7.0.0`)
+## Features & Highlights (`v7.2.0`)
+
+### Project Valkyrie Live (`v7.1.0` → `v7.2.0`)
+- **Live Tier-1 AArch64 Hot-Loop JIT (`x86_64_cpu.cpp`, `aarch64_jit.cpp`, `x86_lifter.cpp`):** Lazily initializes and executes compiled ARMv8-A + NEON blocks directly inside `X86_64Cpu::runBatch()` on `__aarch64__` hosts with exact `codeGen` SMC invalidation, fuel-underflow and `touchesMemory`/parity guards, plus `MOV r,imm32`, `MOVZX`, and `BSWAP` lifting — verified live under `qemu-aarch64` in CI.
+- **Native Vulkan 1.1 `VkPipeline` Compiler & `DrawCallState` Routing (`vulkan_renderer.cpp`, `liverpool_gpu.cpp`, `jni_bridge.cpp`):** Wires `LiverpoolVkBackend` into `VulkanRenderer` with persistent `VkPipelineCache`, real `VkGraphicsPipeline` compilation, full `VS`/`PS`/blend/cull/color-target draw forwarding, and `nativeSetJitEnabled` / `nativeSetResolutionScale` + live telemetry.
+- **`DS` LDS + `MUBUF` SSBO SPIR-V 1.3 & ATRAC9 IMDCT (`gcn_spirv_compiler.cpp`, `atrac9_decoder.cpp`, `libSceGameModules.cpp`):** Emits `Workgroup` `float[256]` LDS arrays and dual `StorageBuffer` bindings (5 modules validated by `spirv-val --target-env vulkan1.1`), adds a clean-room cosine-windowed overlap-add IMDCT kernel for ATRAC9 + `sceAjmBatchStartBuffer` packet walking, and adds **+40 commercial game HLE symbols** across `libkernel`, `libSceSysmodule`, `libSceUserService`, `libSceSystemService`, `libSceRtc`, `libSceNpManager`, `libScePad`, and `libSceGnmDriver`.
 
 ### Project Valkyrie Foundation (`v6.1.0` → `v7.0.0`)
 - **Multi-Module PRX `DynamicLinker` & `OrbisArena`:** Auto-loads `/app0/sce_module/*.prx` / `*.sprx`, adds module-scoped NIDs, weak/strong symbol precedence, `PT_SCE_RELRO`, TLS `DTV`, 64-bit `IFileStream`, dynamic RAM-scaled direct memory pool (up to `5.375 GiB` with `memfd` aliasing on Android/Linux), and epoch-based `DirtyPageTracker`.

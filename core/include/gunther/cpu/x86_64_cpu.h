@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gunther/common/types.h"
+#include "gunther/cpu/jit/jit_backend.h"
 #include "gunther/cpu/x86_64_state.h"
 #include "gunther/diagnostics/flight_recorder.h"
 
@@ -10,6 +11,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace gunther {
@@ -67,6 +69,13 @@ public:
     u64 decodeCacheHits() const { return cacheHits_; }
     u64 decodeCacheMisses() const { return cacheMisses_; }
     u64 fusedInstructionHits() const { return fusedHits_; }
+
+    // Live Gunther-DynIR AArch64 JIT controls & telemetry (active on __aarch64__ hosts)
+    void setJitEnabled(bool enabled);
+    bool jitEnabled() const { return jitEnabled_; }
+    void setJitHotThreshold(u32 hits) { jitHotThreshold_ = hits > 0 ? hits : 1u; }
+    jit::JitStats jitStats() const { return jitBackend_ ? jitBackend_->stats() : jit::JitStats{}; }
+    u64 jitBlockHits() const { return jitBlockHits_; }
 
     // Invoke a guest function synchronously from host (saves/restores return sentinel)
     bool callGuest(VAddr entry, u64 arg0 = 0, u64 arg1 = 0, u64 arg2 = 0, u64 arg3 = 0, u64 maxInstructions = 1000000);
@@ -216,6 +225,7 @@ private:
     u8 execDecoded(const DecodedInst& d, u64 tlbGen, u64& codeGen, StepOutcome& outOutcome);
     u64 calcDecodedEa(const DecodedInst& d) const;
     void ensureDecodeCache();
+    void ensureJitInitialized();
 
     MemoryManager& mem_;
     CpuState state_{};
@@ -229,6 +239,11 @@ private:
     u64 cacheHits_ = 0;
     u64 cacheMisses_ = 0;
     u64 fusedHits_ = 0;
+    bool jitEnabled_ = true;
+    u32 jitHotThreshold_ = 16;
+    u64 jitBlockHits_ = 0;
+    std::unique_ptr<jit::AArch64JitBackend> jitBackend_;
+    std::unordered_map<VAddr, u32> blockHeat_;
     std::unique_ptr<std::array<DecodedInst, kDecodeCacheSize>> decodeCache_;
 };
 

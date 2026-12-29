@@ -171,6 +171,20 @@ IrExecResult executeIrBlock(const IrBlock& block, CpuState& state, MemoryManager
                 else vals[ins.dst] = static_cast<u32>(static_cast<i32>(getVal(ins.a)) >> sh);
                 break;
             }
+            case IrOp::Bswap: {
+                if (ins.byteSize == 8) {
+                    u64 v = getVal(ins.a);
+                    vals[ins.dst] =
+                        ((v & 0x00000000000000FFULL) << 56) | ((v & 0x000000000000FF00ULL) << 40) |
+                        ((v & 0x0000000000FF0000ULL) << 24) | ((v & 0x00000000FF000000ULL) << 8)  |
+                        ((v & 0x000000FF00000000ULL) >> 8)  | ((v & 0x0000FF0000000000ULL) >> 24) |
+                        ((v & 0x00FF000000000000ULL) >> 40) | ((v & 0xFF00000000000000ULL) >> 56);
+                } else {
+                    u32 v = static_cast<u32>(getVal(ins.a));
+                    vals[ins.dst] = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v & 0xFF0000u) >> 8) | ((v >> 24) & 0xFFu);
+                }
+                break;
+            }
             case IrOp::ComputeFlagsAdd:
                 updateAddFlags(state, getVal(ins.a), getVal(ins.b), getVal(ins.c), ins.byteSize);
                 break;

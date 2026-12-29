@@ -76,6 +76,7 @@ public:
     SpvId typeImage2D(SpvId sampledType, bool storage = false);
     SpvId typeSampledImage(SpvId imageType);
     SpvId typeStruct(const std::vector<SpvId>& members);
+    SpvId typeArray(SpvId elemType, SpvId lengthConstId);
     SpvId typeRuntimeArray(SpvId elemType);
 
     SpvId constU32(u32 val);

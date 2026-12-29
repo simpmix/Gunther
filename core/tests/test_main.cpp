@@ -1859,7 +1859,143 @@ void testProjectValkyrie() {
               st.flag(RFlags::ZF) && st.rip == blk.fallthroughTarget && vecOk,
               "LIVE AArch64/NEON JIT executed bit-exact GPRs, RFLAGS(ZF), B.cond, XMM(FADD.4S), RIP & fuel!");
     }
+
+    // 17. LIVE X86_64Cpu::runBatch() Tier-1 AArch64 JIT hot-loop execution test!
+    {
+        MemoryManager mm;
+        mm.mapRegion(0x405000, 0x1000, MemProt::RWX, "jit_hotloop");
+        const u8 loopProg[] = {
+            0xB8, 0x00, 0x00, 0x00, 0x00, // 0x00: mov eax, 0
+            0xB9, 0x0A, 0x00, 0x00, 0x00, // 0x05: mov ecx, 10
+            0x01, 0xC8,                   // 0x0A: add eax, ecx
+            0xFF, 0xC9,                   // 0x0C: dec ecx
+            0x75, 0xFA,                   // 0x0E: jne 0x0A
+            0xF4,                         // 0x10: hlt
+        };
+        mm.writeBytes(0x405000, loopProg, sizeof(loopProg));
+        X86_64Cpu cpu(mm);
+        cpu.reset();
+        cpu.setJitHotThreshold(2);
+        cpu.state().rip = 0x405000;
+        StepOutcome out = StepOutcome::Ok;
+        cpu.run(1000, &out);
+        auto js = cpu.jitStats();
+        CHECK(out == StepOutcome::Halted && cpu.state().gpr[RAX] == 55 && cpu.state().gpr[RCX] == 0 &&
+              cpu.state().flag(RFlags::ZF) && js.compiledBlocks >= 1 && cpu.jitBlockHits() >= 1,
+              "LIVE X86_64Cpu::runBatch() promoted & executed hot loop via AArch64 JIT (sum=55)!");
+    }
 #endif
+
+    // 18. v7.2.0: ATRAC9 IMDCT overlap-add synthesis + DS/MUBUF SPIR-V + LiverpoolGpu shader draw forward + HLE pack
+    {
+        u32 w = (0xFEu << 24) | (7u << 18) | (1u << 15) | (63u << 3) | (1u << 1); // 48kHz 2ch 64B/frame 2f/sf
+        u8 cfgBytes[4] = { static_cast<u8>(w >> 24), static_cast<u8>(w >> 16), static_cast<u8>(w >> 8), static_cast<u8>(w) };
+        audio::Atrac9Decoder dec;
+        CHECK(dec.init(cfgBytes), "ATRAC9 decoder initialized with 2-frame superframe config");
+        std::vector<u8> payload(128, 0);
+        for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<u8>((i * 37u + 91u) & 0xFFu);
+        std::vector<f32> pcm;
+        std::size_t frames = dec.decodeSuperframeToStereo(payload.data(), payload.size(), pcm);
+        bool allFiniteClamped = !pcm.empty();
+        f32 energy = 0.0f;
+        for (f32 s : pcm) {
+            if (!std::isfinite(s) || s < -1.0f || s > 1.0f) allFiniteClamped = false;
+            energy += std::fabs(s);
+        }
+        CHECK(frames == 512 && pcm.size() == 1024 && allFiniteClamped && energy > 0.01f,
+              "ATRAC9 IMDCT overlap-add synthesized finite, clamped, non-silent stereo PCM");
+
+        const u32 csLdsMubuf[] = {
+            0xD8000000u, 0x00000000u, // DS
+            0xE0000000u, 0x00000100u, // MUBUF
+            0xBF8A0000u,              // s_barrier
+            0xBF810000u,              // s_endpgm
+        };
+        auto cs2 = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csLdsMubuf), sizeof(csLdsMubuf),
+                                             shader::SpvStage::GLCompute);
+        bool hasTypeArray = false;
+        for (std::size_t p = 5; p < cs2.spirv.size();) {
+            u32 wc = cs2.spirv[p] >> 16;
+            if ((cs2.spirv[p] & 0xFFFFu) == 28u /*OpTypeArray*/) hasTypeArray = true;
+            if (wc == 0) break;
+            p += wc;
+        }
+        CHECK(cs2.valid && hasTypeArray && cs2.bindings.size() == 2,
+              "GCN DS+MUBUF+s_barrier emitted valid SPIR-V with Workgroup array & dual SSBO bindings");
+
+        struct DrawSpy final : gpu::IGpuBackend {
+            gpu::DrawCallState last{};
+            u32 draws = 0;
+            gpu::BackendKind kind() const override { return gpu::BackendKind::VulkanHw; }
+            void reset() override {}
+            void setResolutionScale(f32) override {}
+            bool executeDraw(const gpu::DrawCallState& d) override { last = d; draws++; return true; }
+            bool executeCompute(const gpu::ComputeDispatchState&) override { return true; }
+            void flushAndSync() override {}
+            gpu::GpuBackendStats backendStats() const override { return {}; }
+        } dspy;
+        MemoryManager mm;
+        mm.mapRegion(0x520000, 0x2000, MemProt::RW, "pm4_draw_fwd");
+        GpuVertex tri[3] = {
+            {0.0f, 0.5f, 0.5f, 0xFF0000FFu},
+            {-0.5f, -0.5f, 0.5f, 0xFF00FF00u},
+            {0.5f, -0.5f, 0.5f, 0xFFFF0000u},
+        };
+        mm.writeBytes(0x521000, tri, sizeof(tri));
+        std::vector<u32> pm4 = {
+            pm4Type3Header(Pm4Opcode::IT_SET_SH_REG, 3), LiverpoolReg::SPI_SHADER_PGM_LO_PS, 0x00600400u, 0u,
+            pm4Type3Header(Pm4Opcode::IT_SET_SH_REG, 3), LiverpoolReg::SPI_SHADER_PGM_LO_VS, 0x00600000u, 0u,
+            pm4Type3Header(Pm4Opcode::IT_SET_SH_REG, 3), LiverpoolReg::SPI_SHADER_USER_DATA_VS0, 0x00521000u, 0u,
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::CB_BLEND0_CONTROL, 1u,
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::PA_SU_SC_MODE_CNTL, 6u,
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::CB_COLOR0_BASE, 0x1234u,
+            pm4Type3Header(Pm4Opcode::IT_DRAW_INDEX_AUTO, 1), 3u,
+        };
+        mm.writeBytes(0x520000, pm4.data(), pm4.size() * 4u);
+        LiverpoolGpu gpu(mm);
+        gpu.setBackend(&dspy);
+        gpu.submitCommandBuffer(0x520000, static_cast<u32>(pm4.size() * 4u));
+        CHECK(dspy.draws == 1 && dspy.last.vsPgmAddr == 0x600000u && dspy.last.psPgmAddr == 0x600400u &&
+              dspy.last.blendMode == 1u && dspy.last.cullMode == 6u && dspy.last.colorTargetBase == (0x1234ULL << 8),
+              "LiverpoolGpu forwarded full DrawCallState (VS/PS/blend/cull/colorTargetBase) to IGpuBackend");
+
+        // Differential check for new MOVZX r,r + BSWAP r + MOV r,imm32 lifter ops
+        mm.mapRegion(0x406000, 0x1000, MemProt::RWX, "lift_v72");
+        const u8 v72Code[] = {
+            0xC7, 0xC0, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+            0x0F, 0xC8,                         // bswap eax -> 0x78563412
+            0x0F, 0xB7, 0xD8,                   // movzx ebx, ax -> 0x00003412
+            0xF4,                               // hlt
+        };
+        mm.writeBytes(0x406000, v72Code, sizeof(v72Code));
+        X86_64Cpu ref(mm);
+        ref.reset();
+        ref.state().rip = 0x406000;
+        ref.run(10);
+        auto blk = jit::liftX86BlockToIr(mm, 0x406000, 16);
+        CpuState irSt{};
+        irSt.reset();
+        auto irRes = jit::executeIrBlock(blk, irSt, mm);
+        CHECK(irRes.ok && !blk.endsWithFallback && irSt.gpr[RAX] == ref.state().gpr[RAX] &&
+              irSt.gpr[RBX] == ref.state().gpr[RBX] && irSt.gpr[RBX] == 0x3412u,
+              "v7.2.0 lifter MOV r,imm32 + BSWAP + MOVZX match X86_64Cpu bit-exact");
+
+        // Verify v7.2.0 HLE compatibility expansion symbols
+        HleRegistry hle(mm);
+        hle.registerAllOrbisModules();
+        CHECK(hle.resolve("sceKernelAddTimerEvent", "libkernel") != 0 &&
+              hle.resolve("sceKernelCancelSema", "libkernel") != 0 &&
+              hle.resolve("sceKernelGetProcessName", "libkernel") != 0 &&
+              hle.resolve("sceSysmoduleLoadModuleByNameInternal", "libSceSysmodule") != 0 &&
+              hle.resolve("sceUserServiceGetUserColor", "libSceUserService") != 0 &&
+              hle.resolve("sceSystemServiceParamGetInt", "libSceSystemService") != 0 &&
+              hle.resolve("sceRtcTickAddMicroseconds", "libSceRtc") != 0 &&
+              hle.resolve("sceNpGetOnlineId", "libSceNpManager") != 0 &&
+              hle.resolve("scePadSetMotionSensorState", "libScePad") != 0 &&
+              hle.resolve("sceGnmInitializeDefaultHardwareState", "libSceGnmDriver") != 0 &&
+              hle.resolve("sceGnmGetNumCUs", "libSceGnmDriver") != 0,
+              "v7.2.0 compatibility pack (+40 Orbis symbols) registered cleanly");
+    }
 }
 
 void dumpSpirvForValidation(const std::string& outDir) {
@@ -1878,11 +2014,13 @@ void dumpSpirvForValidation(const std::string& outDir) {
         0xBF810000u,
     };
     const u32 csCode[] = { 0xBF8A0000u, 0xBF810000u };
+    const u32 csLdsMubuf[] = { 0xD8000000u, 0x00000000u, 0xE0000000u, 0x00000100u, 0xBF8A0000u, 0xBF810000u };
     writeSpv("valkyrie_vs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(vsCode), sizeof(vsCode), shader::SpvStage::Vertex).spirv);
     writeSpv("valkyrie_ps.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psCode), sizeof(psCode), shader::SpvStage::Fragment).spirv);
     writeSpv("valkyrie_cs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csCode), sizeof(csCode), shader::SpvStage::GLCompute).spirv);
+    writeSpv("valkyrie_cs_lds_mubuf.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csLdsMubuf), sizeof(csLdsMubuf), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_bcn_compute.spv", gcn::buildBcnDecompressComputeSpirv());
-    std::cout << "[spv] Dumped 4 SPIR-V 1.3 modules to " << outDir << "\n";
+    std::cout << "[spv] Dumped 5 SPIR-V 1.3 modules to " << outDir << "\n";
 }
 
 int main(int argc, char** argv) {

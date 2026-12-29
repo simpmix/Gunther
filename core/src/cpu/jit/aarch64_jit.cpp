@@ -475,6 +475,7 @@ const CompiledBlock* AArch64JitBackend::compileIrBlock(IrBlock& block, u64 codeG
     cb.arenaOffset = writeCursor_;
     cb.codeSize = bytes;
     cb.guestInstCount = block.guestInstCount;
+    cb.touchesMemory = block.touchesMemory;
     cb.pages = block.pagesTouched;
     cb.hostWords = em.code();
 

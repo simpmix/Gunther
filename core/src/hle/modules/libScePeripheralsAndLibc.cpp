@@ -101,6 +101,10 @@ void registerLibScePad(HleRegistry& reg) {
         }
         cpu.gpr[RAX] = SCE_OK;
     });
+    reg.registerFunc(kMod, "scePadSetAngularVelocityDeadbandState", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePadSetTiltCorrectionState", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePadResetOrientation", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePadSetMotionSensorState", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 }
 
 void registerLibSceAudioOut(HleRegistry& reg) {
@@ -213,6 +217,19 @@ void registerLibSceSysmodule(HleRegistry& reg) {
         u16 id = static_cast<u16>(cpu.gpr[RDI]);
         cpu.gpr[RAX] = ctx.loadedSysmodules.count(id) ? SCE_OK : static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ENOENT));
     });
+    reg.registerFunc(kMod, "sceSysmoduleLoadModuleByNameInternal", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceSysmoduleLoadModuleInternal", [](HleContext& ctx, CpuState& cpu) {
+        ctx.loadedSysmodules[static_cast<u16>(cpu.gpr[RDI])] = true;
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceSysmoduleUnloadModuleInternal", [](HleContext& ctx, CpuState& cpu) {
+        ctx.loadedSysmodules.erase(static_cast<u16>(cpu.gpr[RDI]));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceSysmoduleIsLoadedInternal", [](HleContext& ctx, CpuState& cpu) {
+        u16 id = static_cast<u16>(cpu.gpr[RDI]);
+        cpu.gpr[RAX] = ctx.loadedSysmodules.count(id) ? SCE_OK : static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ENOENT));
+    });
 }
 
 void registerLibSceUserService(HleRegistry& reg) {
@@ -243,6 +260,14 @@ void registerLibSceUserService(HleRegistry& reg) {
         }
         cpu.gpr[RAX] = SCE_OK;
     });
+    reg.registerFunc(kMod, "sceUserServiceTerminate", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceUserServiceGetEvent", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EAGAIN));
+    });
+    reg.registerFunc(kMod, "sceUserServiceGetUserColor", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<i32>(0)); // Blue
+        cpu.gpr[RAX] = SCE_OK;
+    });
 }
 
 void registerLibSceSystemService(HleRegistry& reg) {
@@ -257,6 +282,18 @@ void registerLibSceSystemService(HleRegistry& reg) {
     reg.registerFunc(kMod, "sceSystemServiceReceiveEvent", [](HleContext&, CpuState& cpu) {
         cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EAGAIN));
     });
+    reg.registerFunc(kMod, "sceSystemServiceParamGetInt", [](HleContext& ctx, CpuState& cpu) {
+        i32 paramId = static_cast<i32>(cpu.gpr[RDI]);
+        i32 val = (paramId == 1 /*LANG*/) ? 1 /*ENGLISH_US*/ : 0;
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], val);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceSystemServiceParamGetString", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0 && cpu.gpr[RDX] > 0) ctx.mem.writeCString(cpu.gpr[RSI], "Gunther");
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceSystemServiceLaunchWebBrowser", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceSystemServiceLoadExec", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 }
 
 void registerLibSceRtc(HleRegistry& reg) {
@@ -289,6 +326,44 @@ void registerLibSceRtc(HleRegistry& reg) {
             ctx.mem.write(ptr + 12, static_cast<u32>(0));
         }
         cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceRtcGetCurrentClock", [](HleContext& ctx, CpuState& cpu) {
+        VAddr ptr = cpu.gpr[RDI];
+        if (ptr != 0) {
+            std::time_t t = std::time(nullptr);
+            std::tm utcTm{};
+#if defined(_WIN32)
+            gmtime_s(&utcTm, &t);
+#else
+            gmtime_r(&t, &utcTm);
+#endif
+            ctx.mem.write(ptr + 0, static_cast<u16>(utcTm.tm_year + 1900));
+            ctx.mem.write(ptr + 2, static_cast<u16>(utcTm.tm_mon + 1));
+            ctx.mem.write(ptr + 4, static_cast<u16>(utcTm.tm_mday));
+            ctx.mem.write(ptr + 6, static_cast<u16>(utcTm.tm_hour));
+            ctx.mem.write(ptr + 8, static_cast<u16>(utcTm.tm_min));
+            ctx.mem.write(ptr + 10, static_cast<u16>(utcTm.tm_sec));
+            ctx.mem.write(ptr + 12, static_cast<u32>(0));
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceRtcConvertUtcToLocalTime", [](HleContext& ctx, CpuState& cpu) {
+        u64 utc = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI], utc);
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], utc);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceRtcTickAddMicroseconds", [](HleContext& ctx, CpuState& cpu) {
+        u64 tick = 0;
+        if (cpu.gpr[RSI] != 0) ctx.mem.read(cpu.gpr[RSI], tick);
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], tick + cpu.gpr[RDX]);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceRtcCompareTick", [](HleContext& ctx, CpuState& cpu) {
+        u64 a = 0, b = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI], a);
+        if (cpu.gpr[RSI] != 0) ctx.mem.read(cpu.gpr[RSI], b);
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(a < b ? -1 : (a > b ? 1 : 0)));
     });
 }
 
@@ -1141,6 +1216,29 @@ void registerLibSceNpManager(HleRegistry& reg) {
     });
     reg.registerFunc(kMod, "sceNpRegisterStateCallback", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
     reg.registerFunc(kMod, "sceNpUnregisterStateCallback", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceNpGetOnlineId", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) {
+            ctx.mem.zeroRange(cpu.gpr[RSI], 20);
+            ctx.mem.writeCString(cpu.gpr[RSI], ctx.userName.substr(0, 16));
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceNpGetNpId", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) {
+            ctx.mem.zeroRange(cpu.gpr[RSI], 36);
+            ctx.mem.writeCString(cpu.gpr[RSI], ctx.userName.substr(0, 16));
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceNpGetAccountCountry", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.writeCString(cpu.gpr[RSI], "us");
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceNpCheckPremium", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u32>(0));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceNpRegisterNpReachabilityStateCallback", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
 }
 
 } // namespace gunther::modules

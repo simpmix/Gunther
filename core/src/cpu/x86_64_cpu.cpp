@@ -1,6 +1,7 @@
 #include "gunther/cpu/x86_64_cpu.h"
 #include "gunther/common/endian.h"
 #include "gunther/common/logger.h"
+#include "gunther/cpu/jit/x86_lifter.h"
 #include "gunther/memory/memory_manager.h"
 
 #include <algorithm>
@@ -86,6 +87,27 @@ GUNTHER_NOINLINE bool writeMemSlow(MemoryManager& mem, u64 ea, int size, u64 val
 
 X86_64Cpu::X86_64Cpu(MemoryManager& mem) : mem_(mem) {}
 
+void X86_64Cpu::setJitEnabled(bool enabled) {
+    jitEnabled_ = enabled;
+    if (enabled && !jitBackend_) {
+        ensureJitInitialized();
+    }
+    if (!enabled && jitBackend_) {
+        jitBackend_->flushAll();
+        blockHeat_.clear();
+    }
+}
+
+void X86_64Cpu::ensureJitInitialized() {
+    if (!jitEnabled_ || jitBackend_) return;
+    jitBackend_ = std::make_unique<jit::AArch64JitBackend>(mem_);
+#if defined(__aarch64__)
+    jitBackend_->init(jit::AArch64JitBackend::kDefaultArenaBytes, mem_.arenaActive());
+#else
+    jitBackend_->init(1024 * 1024, false);
+#endif
+}
+
 void X86_64Cpu::reset() {
     state_.reset();
     mix_ = CpuMixStats{};
@@ -103,6 +125,9 @@ void X86_64Cpu::invalidateDecodeCache() {
     cacheHits_ = 0;
     cacheMisses_ = 0;
     fusedHits_ = 0;
+    jitBlockHits_ = 0;
+    blockHeat_.clear();
+    if (jitBackend_) jitBackend_->flushAll();
     if (decodeCache_) {
         for (auto& e : *decodeCache_) {
             e.rip = ~0ULL;
@@ -3974,6 +3999,51 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                     codeGen = mem_.codeGeneration();
                     continue;
                 }
+#if defined(__aarch64__)
+                // Live Tier-1 Gunther-DynIR AArch64 JIT hot-block execution!
+                if (jitEnabled_) {
+                    if (!jitBackend_) ensureJitInitialized();
+                    if (jitBackend_ && jitBackend_->isNativeHost()) {
+                        const bool fastmem = jitBackend_->stats().fastmemActive;
+                        const u64 fuel = burst - b;
+                        if (const auto* blk = jitBackend_->lookup(curRip, codeGen)) {
+                            if (blk->guestInstCount > 0 && blk->guestInstCount <= fuel &&
+                                (!blk->touchesMemory || fastmem)) {
+                                u64 rem = jitBackend_->execute(blk, state_, fuel);
+                                u64 ran = (rem <= fuel) ? (fuel - rem) : 0;
+                                if (ran > 0) {
+                                    jitBlockHits_++;
+                                    executed += ran;
+                                    state_.instructionsExecuted += ran;
+                                    state_.cycles += ran;
+                                    b += (ran - 1);
+                                    prevSlot = nullptr;
+                                    continue;
+                                }
+                            }
+                        } else if (++blockHeat_[curRip] == jitHotThreshold_) {
+                            auto irBlk = jit::liftX86BlockToIr(mem_, curRip, 64);
+                            if (!irBlk.endsWithFallback && !irBlk.endsWithRet && irBlk.guestInstCount >= 2 &&
+                                (!irBlk.touchesMemory || fastmem)) {
+                                const auto* cb = jitBackend_->compileIrBlock(irBlk, codeGen);
+                                if (cb && cb->guestInstCount > 0 && cb->guestInstCount <= fuel) {
+                                    u64 rem = jitBackend_->execute(cb, state_, fuel);
+                                    u64 ran = (rem <= fuel) ? (fuel - rem) : 0;
+                                    if (ran > 0) {
+                                        jitBlockHits_++;
+                                        executed += ran;
+                                        state_.instructionsExecuted += ran;
+                                        state_.cycles += ran;
+                                        b += (ran - 1);
+                                        prevSlot = nullptr;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
                 DecodedInst* slotPtr = (prevSlot && prevSlot->nextHint &&
                                         prevSlot->nextHint->rip == curRip &&
                                         prevSlot->nextHint->codeGen == codeGen)

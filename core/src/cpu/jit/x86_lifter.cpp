@@ -136,7 +136,16 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
         bool handled = false;
         bool stop = false;
 
-        if (op == 0x90) { // NOP
+        if (op == 0xC7 && pos + 5 <= avail) { // MOV r, imm32 (sign-extended to 64-bit if REX.W)
+            u8 modrm = buf[pos];
+            if (((modrm >> 6) & 3u) == 3u && ((modrm >> 3) & 7u) == 0u) {
+                pos++;
+                u8 dst = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                i64 simm = readI32(buf, pos);
+                emitWriteGpr(blk, dst, emitConst(blk, static_cast<u64>(simm), sz), sz);
+                handled = true;
+            }
+        } else if (op == 0x90) { // NOP
             handled = true;
         } else if (op == 0xC3) { // RET
             blk.endsWithRet = true;
@@ -163,6 +172,7 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             IrInst st{};
             st.op = IrOp::Store; st.type = IrType::Void; st.a = newRsp; st.b = emitReadGpr(blk, reg, 8); st.byteSize = 8;
             blk.emit(st);
+            blk.touchesMemory = true;
             handled = true;
         } else if (op >= 0x58 && op <= 0x5F) { // POP r64
             u8 reg = static_cast<u8>((op - 0x58) | (rexB ? 8 : 0));
@@ -173,6 +183,7 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             ValueId newRsp = blk.emit({IrOp::Add, IrType::U64, kInvalidValue, rsp, emitConst(blk, 8, 8), kInvalidValue, 0, 0, 8});
             emitWriteGpr(blk, RSP, newRsp, 8);
             emitWriteGpr(blk, reg, val, 8);
+            blk.touchesMemory = true;
             handled = true;
         } else if (op == 0xC1 && pos + 2 <= avail) { // SHL/SHR/SAR r, imm8
             u8 modrm = buf[pos];
@@ -241,10 +252,12 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                         IrInst ld{};
                         ld.op = IrOp::Load; ld.type = sz == 8 ? IrType::U64 : IrType::U32; ld.a = ea; ld.byteSize = sz;
                         emitWriteGpr(blk, r, blk.emit(ld), sz);
+                        blk.touchesMemory = true;
                     } else {
                         IrInst st{};
                         st.op = IrOp::Store; st.type = IrType::Void; st.a = ea; st.b = emitReadGpr(blk, r, sz); st.byteSize = sz;
                         blk.emit(st);
+                        blk.touchesMemory = true;
                     }
                     handled = true;
                 }
@@ -319,20 +332,42 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                     handled = true;
                 }
             }
-            if (!handled && op2 >= 0x80 && op2 <= 0x8F && pos + 4 <= avail) { // Jcc rel32
-                i32 disp = readI32(buf, pos);
-                VAddr next = curRip + pos;
-                blk.hasCondBranch = true;
-                blk.takenTarget = static_cast<VAddr>(static_cast<i64>(next) + disp);
-                blk.fallthroughTarget = next;
-                IrInst br{};
-                br.op = IrOp::BranchIf;
-                br.reg = static_cast<u8>(op2 & 0xFu);
-                br.imm = blk.takenTarget;
-                br.flagsRead = IrFlag::All;
-                blk.emit(br);
+            if (!handled && (op2 == 0xB6 || op2 == 0xB7) && ((modrm >> 6) & 3u) == 3u) { // MOVZX r, r8/r16
+                pos++;
+                u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+                u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                u64 mask = (op2 == 0xB6) ? 0xFFULL : 0xFFFFULL;
+                if (rex || op2 == 0xB7 || src < 4 || src >= 8) {
+                    ValueId v = emitReadGpr(blk, src, sz);
+                    ValueId masked = blk.emit({IrOp::And, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, emitConst(blk, mask, sz), kInvalidValue, 0, 0, sz});
+                    emitWriteGpr(blk, dst, masked, sz);
+                    handled = true;
+                }
+            }
+            if (!handled && op2 >= 0xC8 && op2 <= 0xCF) { // BSWAP r32/r64
+                u8 reg = static_cast<u8>((op2 - 0xC8u) | (rexB ? 8 : 0));
+                ValueId v = emitReadGpr(blk, reg, sz);
+                ValueId swapped = blk.emit({IrOp::Bswap, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, 0, 0, sz});
+                emitWriteGpr(blk, reg, swapped, sz);
                 handled = true;
-                stop = true;
+            }
+            if (!handled && op2 >= 0x80 && op2 <= 0x8F && pos + 4 <= avail) { // Jcc rel32
+                u8 cc = static_cast<u8>(op2 & 0xFu);
+                if (cc != 0xAu && cc != 0xBu) { // PF-dependent JP/JNP handled by interpreter
+                    i32 disp = readI32(buf, pos);
+                    VAddr next = curRip + pos;
+                    blk.hasCondBranch = true;
+                    blk.takenTarget = static_cast<VAddr>(static_cast<i64>(next) + disp);
+                    blk.fallthroughTarget = next;
+                    IrInst br{};
+                    br.op = IrOp::BranchIf;
+                    br.reg = cc;
+                    br.imm = blk.takenTarget;
+                    br.flagsRead = IrFlag::All;
+                    blk.emit(br);
+                    handled = true;
+                    stop = true;
+                }
             }
         } else if (op == 0xEB && pos + 1 <= avail) { // JMP rel8
             i8 disp = static_cast<i8>(buf[pos++]);
@@ -347,19 +382,22 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             handled = true;
             stop = true;
         } else if (op >= 0x70 && op <= 0x7F && pos + 1 <= avail) { // Jcc rel8
-            i8 disp = static_cast<i8>(buf[pos++]);
-            VAddr next = curRip + pos;
-            blk.hasCondBranch = true;
-            blk.takenTarget = static_cast<VAddr>(static_cast<i64>(next) + disp);
-            blk.fallthroughTarget = next;
-            IrInst br{};
-            br.op = IrOp::BranchIf;
-            br.reg = static_cast<u8>(op & 0xFu);
-            br.imm = blk.takenTarget;
-            br.flagsRead = IrFlag::All;
-            blk.emit(br);
-            handled = true;
-            stop = true;
+            u8 cc = static_cast<u8>(op & 0xFu);
+            if (cc != 0xAu && cc != 0xBu) { // PF-dependent JP/JNP handled by interpreter
+                i8 disp = static_cast<i8>(buf[pos++]);
+                VAddr next = curRip + pos;
+                blk.hasCondBranch = true;
+                blk.takenTarget = static_cast<VAddr>(static_cast<i64>(next) + disp);
+                blk.fallthroughTarget = next;
+                IrInst br{};
+                br.op = IrOp::BranchIf;
+                br.reg = cc;
+                br.imm = blk.takenTarget;
+                br.flagsRead = IrFlag::All;
+                blk.emit(br);
+                handled = true;
+                stop = true;
+            }
         }
         (void)rex;
 

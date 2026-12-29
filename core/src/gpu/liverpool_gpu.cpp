@@ -278,6 +278,28 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                     }
                     u32 prim = uconfigRegs_[LiverpoolReg::VGT_PRIMITIVE_TYPE_UC];
                     if (prim == 0) prim = contextRegs_[LiverpoolReg::VGT_PRIMITIVE_TYPE];
+                    if (backend_) {
+                        VAddr vsAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_VS]) |
+                                       (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_VS]) << 32);
+                        VAddr psAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_PS]) |
+                                       (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_PS]) << 32);
+                        if (vsAddr != 0 && psAddr != 0) {
+                            gpu::DrawCallState d{};
+                            d.vertexOrIndexCount = indexCount;
+                            d.instanceCount = numInstances_;
+                            d.primitiveType = prim != 0 ? prim : 4u;
+                            d.indexed = true;
+                            d.index32 = is32;
+                            d.indexAddr = indexAddr;
+                            d.vsPgmAddr = vsAddr;
+                            d.psPgmAddr = psAddr;
+                            d.colorTargetBase = static_cast<VAddr>(contextRegs_[LiverpoolReg::CB_COLOR0_BASE]) << 8;
+                            d.blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;
+                            d.depthControl = contextRegs_[LiverpoolReg::DB_DEPTH_CONTROL];
+                            d.cullMode = contextRegs_[LiverpoolReg::PA_SU_SC_MODE_CNTL] & 7u;
+                            backend_->executeDraw(d);
+                        }
+                    }
                     if (prim == 2) {
                         for (std::size_t k = 0; k + 1 < vertexScratch_.size(); k += 2) {
                             rasterizeLine(vertexScratch_[k], vertexScratch_[k + 1]);
@@ -511,6 +533,26 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
 
 void LiverpoolGpu::executeDrawAuto(u32 vertexCount, u32 primitiveType) {
     if (vertexCount == 0 || vertexCount > 60000) return;
+    if (backend_) {
+        VAddr vsAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_VS]) |
+                       (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_VS]) << 32);
+        VAddr psAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_PS]) |
+                       (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_PS]) << 32);
+        if (vsAddr != 0 && psAddr != 0) {
+            gpu::DrawCallState d{};
+            d.vertexOrIndexCount = vertexCount;
+            d.instanceCount = numInstances_;
+            d.primitiveType = primitiveType;
+            d.indexed = false;
+            d.vsPgmAddr = vsAddr;
+            d.psPgmAddr = psAddr;
+            d.colorTargetBase = static_cast<VAddr>(contextRegs_[LiverpoolReg::CB_COLOR0_BASE]) << 8;
+            d.blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;
+            d.depthControl = contextRegs_[LiverpoolReg::DB_DEPTH_CONTROL];
+            d.cullMode = contextRegs_[LiverpoolReg::PA_SU_SC_MODE_CNTL] & 7u;
+            backend_->executeDraw(d);
+        }
+    }
     // Fetch vertex stream pointer placed in SPI_SHADER_USER_DATA_VS0/1 (LO/HI)
     VAddr vbAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_VS0]) |
                    (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_VS0 + 1]) << 32);

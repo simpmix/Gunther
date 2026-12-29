@@ -273,6 +273,31 @@ void registerLibSceGnmDriver(HleRegistry& reg) {
     reg.registerFunc(kMod, "sceGnmDispatchDirect", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "sceGnmGetLastWaitedAddress", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
     reg.registerFunc(kMod, "sceGnmResetVgtControl", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    // v7.2.0 commercial game GnmDriver compatibility pack (+12 symbols)
+    reg.registerFunc(kMod, "sceGnmSetEmbeddedVsShader", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmSetEmbeddedPsShader", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmUpdateVsShader", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmUpdatePsShader", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmInsertPopMarker", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmInsertPushMarker", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmInsertWaitFlipDone", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmGetNumCUs", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 18; }); // Base PS4 Liverpool
+    reg.registerFunc(kMod, "sceGnmSetWaveLimitMultipliers", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmSubmitCommandBuffersForGpuDebugger", [](HleContext& ctx, CpuState& cpu) {
+        u32 count = static_cast<u32>(cpu.gpr[RDI]);
+        VAddr dcbAddrsPtr = cpu.gpr[RSI];
+        VAddr dcbSizesPtr = cpu.gpr[RDX];
+        if (count > 32) count = 32;
+        for (u32 i = 0; i < count; ++i) {
+            VAddr dcbAddr = 0; u32 dcbSize = 0;
+            if (ctx.mem.read(dcbAddrsPtr + i * 8u, dcbAddr) && ctx.mem.read(dcbSizesPtr + i * 4u, dcbSize)) {
+                ctx.gpu.submitCommandBuffer(dcbAddr, dcbSize);
+            }
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceGnmFlushCommandBuffer", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmInitializeDefaultHardwareState", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 }
 
 } // namespace gunther::modules

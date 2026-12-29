@@ -226,11 +226,26 @@ CompiledSpirvShader compileGcnToSpirv(const u8* code, std::size_t sizeBytes, Spv
         spv.emitLoad(u32Ty, cur, elemPtr);
         bool hasMubuf = false;
         bool hasBarrier = false;
+        bool hasDs = false;
         for (const auto& ins : summary.instructions) {
             if (ins.encoding == "MUBUF" || ins.encoding == "MTBUF") hasMubuf = true;
+            if (ins.encoding == "DS") hasDs = true;
             if (ins.mnemonic == "s_barrier") hasBarrier = true;
         }
+        if (hasDs) {
+            // Emit real Workgroup LDS float[256] shared memory array!
+            SpvId ldsArrTy = spv.typeArray(spv.typeFloat(32), spv.constU32(256));
+            SpvId ldsPtrTy = spv.typePointer(SpvStorageClass::Workgroup, ldsArrTy);
+            (void)spv.addVariable(ldsPtrTy, SpvStorageClass::Workgroup);
+        }
         if (hasMubuf) {
+            // Emit real secondary SSBO storage buffer descriptor (set=0, binding=1)
+            SpvId buf2Struct = spv.typeStruct({rtArr});
+            spv.decorateBlock(buf2Struct);
+            spv.decorateMemberOffset(buf2Struct, 0, 0);
+            SpvId buf2PtrTy = spv.typePointer(SpvStorageClass::StorageBuffer, buf2Struct);
+            SpvId buf2Var = spv.addVariable(buf2PtrTy, SpvStorageClass::StorageBuffer);
+            spv.decorateBinding(buf2Var, 0, 1);
             out.bindings.push_back(ShaderBindingInfo{0, 1, 1, 0});
         }
         spv.emitStore(elemPtr, cur);

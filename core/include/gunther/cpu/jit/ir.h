@@ -129,6 +129,7 @@ struct IrBlock {
     bool endsWithRet = false;
     bool endsWithCall = false;
     bool endsWithFallback = false;
+    bool touchesMemory = false;
     u8 liveFlagsOut = IrFlag::All; // Flags potentially live past block exit
     std::vector<IrInst> insts;
     std::vector<u64> constPool;

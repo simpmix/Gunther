@@ -966,6 +966,44 @@ void registerLibKernel(HleRegistry& reg) {
         if (ctx.hasMultipleThreads()) ctx.yieldRequested.store(true, std::memory_order_release);
         cpu.gpr[RAX] = SCE_OK;
     });
+    // v7.2.0 commercial game compatibility pack (+12 libkernel symbols)
+    reg.registerFunc(kMod, "sceKernelAddTimerEvent", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelDeleteTimerEvent", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelAddReadEvent", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelDeleteReadEvent", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelDeleteUserEvent", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelCancelSema", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.semaphores.find(static_cast<i32>(cpu.gpr[RDI]));
+        if (it == ctx.semaphores.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        it->second.count = std::clamp(static_cast<i32>(cpu.gpr[RSI]), 0, it->second.maxCount);
+        ctx.wakeSemaWaiters(it->first);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelCancelEventFlag", [](HleContext& ctx, CpuState& cpu) {
+        auto it = ctx.eventFlags.find(static_cast<i32>(cpu.gpr[RDI]));
+        if (it == ctx.eventFlags.end()) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL)); return; }
+        it->second.pattern = cpu.gpr[RSI];
+        ctx.wakeEventFlagWaiters(it->first);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelOpenEventFlag", [](HleContext& ctx, CpuState& cpu) {
+        std::string nm = ctx.mem.readCString(cpu.gpr[RSI], 32);
+        for (const auto& [id, ef] : ctx.eventFlags) {
+            if (ef.name == nm) {
+                if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<u64>(id));
+                cpu.gpr[RAX] = SCE_OK;
+                return;
+            }
+        }
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ENOENT));
+    });
+    reg.registerFunc(kMod, "sceKernelCloseEventFlag", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelIsStack", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    reg.registerFunc(kMod, "sceKernelGetProcessName", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.writeCString(cpu.gpr[RDI], "eboot.bin");
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelBacktrace", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
 }
 
 } // namespace gunther::modules

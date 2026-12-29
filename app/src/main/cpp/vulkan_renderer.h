@@ -22,6 +22,8 @@ struct VulkanDeviceInfo {
     u32 vendorId = 0;
     u32 maxImageDimension2D = 0;
     bool supportsBcCompression = false;
+    u32 compiledPipelines = 0;
+    u64 pipelineCacheBytes = 0;
 };
 
 // Real Vulkan 1.1+ Android swapchain presenter.
@@ -39,6 +41,13 @@ public:
     void presentFrame(const u8* rgba, u32 width, u32 height);
     void setFilterLinear(bool linear);
     VulkanDeviceInfo deviceInfo() const;
+
+    // Live Vulkan 3D pipeline compilation & persistent VkPipelineCache (wired to LiverpoolVkBackend)
+    bool loadPipelineCache(const std::string& path);
+    bool savePipelineCache(const std::string& path) const;
+    bool compileGraphicsPipeline(u32 blendMode, u32 cullMode, u32 primitiveType,
+                                 const std::vector<u32>& vsSpirv,
+                                 const std::vector<u32>& psSpirv);
 
 private:
     bool initVulkan(ANativeWindow* window);
@@ -82,6 +91,12 @@ private:
     VkDeviceSize stagingSize_ = 0;
     bool surfaceDirty_ = false;
     bool filterLinear_ = true;
+
+    // Live hardware 3D pipeline state (VkPipelineCache + VkRenderPass + VkPipelineLayout + compiled VkPipelines)
+    VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
+    VkRenderPass offscreenRenderPass_ = VK_NULL_HANDLE;
+    VkPipelineLayout defaultPipelineLayout_ = VK_NULL_HANDLE;
+    std::vector<VkPipeline> compiledPipelines_;
 };
 
 } // namespace gunther::android

@@ -39,6 +39,7 @@ struct CompiledBlock {
     std::size_t codeSize = 0;
     u32 guestInstCount = 0;
     bool linkedTaken = false;
+    bool touchesMemory = false;
     std::vector<u64> pages;
     std::vector<u32> hostWords; // Retained for cross-host verification & profile dumps
 };

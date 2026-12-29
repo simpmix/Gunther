@@ -4,6 +4,7 @@
 #include "gunther/cpu/arm64_compat.h"
 #include "gunther/emulator.h"
 #include "gunther/gpu/gcn_decoder.h"
+#include "gunther/gpu/vulkan_gpu_backend.h"
 #include "gunther/loader/elf_loader.h"
 #include "gunther/loader/nid.h"
 #include "gunther/loader/pkg_parser.h"
@@ -30,6 +31,7 @@ namespace {
 
 struct EngineHolder {
     gunther::Emulator emulator;
+    gunther::gpu::LiverpoolVkBackend vkBackend;
     gunther::android::VulkanRenderer renderer;
     gunther::android::AAudioSink audioSink;
     std::atomic<bool> presentThreadRunning{false};
@@ -39,7 +41,15 @@ struct EngineHolder {
     std::condition_variable frameCv_;
     std::atomic<bool> frameReadyFlag_{false};
 
-    EngineHolder() : audioSink(emulator.audio()) {
+    EngineHolder() : vkBackend(emulator.memory()), audioSink(emulator.audio()) {
+        vkBackend.setPipelineHook([](const gunther::gpu::PipelineKey& key,
+                                     const gunther::shader::CompiledSpirvShader& vs,
+                                     const gunther::shader::CompiledSpirvShader& ps,
+                                     void* ud) -> bool {
+            return static_cast<gunther::android::VulkanRenderer*>(ud)->compileGraphicsPipeline(
+                key.blendMode, key.cullMode, key.primitiveType, vs.spirv, ps.spirv);
+        }, &renderer);
+        emulator.gpu().setBackend(&vkBackend);
         emulator.setFrameReadyCallback([this]() {
             frameReadyFlag_.store(true, std::memory_order_release);
             frameCv_.notify_one();
@@ -325,7 +335,12 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env
        << "\"onePctLowFps\":" << finiteF(t.onePctLowFps) << ","
        << "\"vkDevice\":\"" << escapeJson(vi.deviceName) << "\","
        << "\"vkApi\":\"" << escapeJson(vi.apiVersion) << "\","
-       << "\"vkFallback\":" << (vi.usingFallback ? "true" : "false")
+       << "\"vkFallback\":" << (vi.usingFallback ? "true" : "false") << ","
+       << "\"vkPipelines\":" << vi.compiledPipelines << ","
+       << "\"bcnNative\":\"" << (vi.supportsBcCompression ? "HW" : "SPIRV+CPU") << "\","
+       << "\"jitBlocks\":" << engine().emulator.cpu().jitStats().compiledBlocks << ","
+       << "\"jitHits\":" << engine().emulator.cpu().jitBlockHits() << ","
+       << "\"jitNative\":" << (engine().emulator.cpu().jitStats().nativeExecEnabled ? "true" : "false")
        << "}";
     return env->NewStringUTF(ss.str().c_str());
 }
@@ -735,17 +750,32 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetMotion(
     engine().emulator.pad().setMotion(ax, ay, az, gx, gy, gz);
 }
 
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetJitEnabled(JNIEnv*, jobject, jboolean enabled) {
+    engine().emulator.cpu().setJitEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetResolutionScale(JNIEnv*, jobject, jfloat scale) {
+    engine().vkBackend.setResolutionScale(scale);
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetCapsJson(JNIEnv* env, jobject) {
     auto vk = engine().renderer.deviceInfo();
     auto& emu = engine().emulator;
+    auto js = emu.cpu().jitStats();
     std::ostringstream ss;
     ss << "{"
        << "\"hleSymbols\":" << emu.hle().registeredCount() << ","
        << "\"prxLoaded\":" << emu.loadedPrxModules().size() << ","
        << "\"arenaActive\":" << (emu.memory().arenaActive() ? "true" : "false") << ","
        << "\"directBudgetBytes\":" << emu.memory().directMemoryBudget() << ","
-       << "\"bcnNative\":\"" << (vk.supportsBcCompression ? "HW" : "SPIRV+CPU") << "\""
+       << "\"bcnNative\":\"" << (vk.supportsBcCompression ? "HW" : "SPIRV+CPU") << "\","
+       << "\"vkPipelines\":" << vk.compiledPipelines << ","
+       << "\"jitBlocks\":" << js.compiledBlocks << ","
+       << "\"jitHits\":" << emu.cpu().jitBlockHits() << ","
+       << "\"jitNative\":" << (js.nativeExecEnabled ? "true" : "false")
        << "}";
     return env->NewStringUTF(ss.str().c_str());
 }

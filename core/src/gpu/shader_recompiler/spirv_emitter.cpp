@@ -19,6 +19,7 @@ constexpr u16 OpTypeFloat               = 22;
 constexpr u16 OpTypeVector              = 23;
 constexpr u16 OpTypeImage               = 25;
 constexpr u16 OpTypeSampledImage        = 27;
+constexpr u16 OpTypeArray               = 28;
 constexpr u16 OpTypeRuntimeArray        = 29;
 constexpr u16 OpTypeStruct              = 30;
 constexpr u16 OpTypePointer             = 32;
@@ -178,6 +179,12 @@ SpvId SpirvEmitter::typeStruct(const std::vector<SpvId>& members) {
     std::vector<u32> ops = {id};
     ops.insert(ops.end(), members.begin(), members.end());
     pushOp(secTypesConsts_, OpTypeStruct, ops);
+    return id;
+}
+
+SpvId SpirvEmitter::typeArray(SpvId elemType, SpvId lengthConstId) {
+    SpvId id = allocId();
+    pushOp(secTypesConsts_, OpTypeArray, {id, elemType, lengthConstId});
     return id;
 }
 

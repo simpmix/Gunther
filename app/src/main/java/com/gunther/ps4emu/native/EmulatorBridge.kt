@@ -51,6 +51,8 @@ object EmulatorBridge {
     external fun nativeSetSticks(lx: Int, ly: Int, rx: Int, ry: Int)
     external fun nativeSetTriggers(l2: Int, r2: Int)
     external fun nativeSetMotion(ax: Float, ay: Float, az: Float, gx: Float, gy: Float, gz: Float)
+    external fun nativeSetJitEnabled(enabled: Boolean)
+    external fun nativeSetResolutionScale(scale: Float)
     external fun nativeGetCapsJson(): String
     external fun nativeGetTelemetryJson(): String
     external fun nativeGetLogsText(maxLines: Int): String
