@@ -2,6 +2,7 @@
 #include "gunther/common/logger.h"
 #include "gunther/cpu/x86_64_cpu.h"
 #include "gunther/hle/hle_registry.h"
+#include "gunther/loader/dynamic_linker.h"
 #include "gunther/memory/memory_manager.h"
 
 #include <algorithm>
@@ -164,14 +165,38 @@ void registerLibKernel(HleRegistry& reg) {
 
     reg.registerFunc(kMod, "sceKernelLoadStartModule", [](HleContext& ctx, CpuState& cpu) {
         std::string name = ctx.mem.readCString(cpu.gpr[RDI]);
+        if (ctx.dynLinker) {
+            std::string vfsPath = name.empty() ? "" : (name[0] == '/' ? name : ("/app0/sce_module/" + name));
+            auto loaded = vfsPath.empty() ? Result<i32>::failure("empty") : ctx.dynLinker->loadModuleFromVfs(ctx.vfs, vfsPath);
+            if (loaded) {
+                ctx.dynLinker->linkAllModules();
+                if (auto* m = ctx.dynLinker->getModule(loaded.value)) {
+                    if (m->image.initAddr != 0) {
+                        ctx.cpu.callGuest(m->image.initAddr, 0, 0, 0, 0, 200000);
+                    }
+                    m->started = true;
+                }
+                LOG_INFO("kernel", "LoadStartModule('%s') -> guest handle=%d", name.c_str(), loaded.value);
+                cpu.gpr[RAX] = static_cast<u64>(loaded.value);
+                return;
+            }
+        }
         LOG_INFO("kernel", "LoadStartModule('%s') -> HLE", name.c_str());
         cpu.gpr[RAX] = 1; // positive synthetic module handle
     });
 
     reg.registerFunc(kMod, "sceKernelDlsym", [](HleContext& ctx, CpuState& cpu) {
+        i32 handle = static_cast<i32>(cpu.gpr[RDI]);
         std::string sym = ctx.mem.readCString(cpu.gpr[RSI]);
         VAddr outPtr = cpu.gpr[RDX];
-        VAddr resolved = ctx.registry.resolve(sym);
+        VAddr resolved = 0;
+        if (ctx.dynLinker) {
+            resolved = ctx.dynLinker->findExport(handle, sym);
+            if (resolved == 0) resolved = ctx.dynLinker->findAnyExport(sym);
+        }
+        if (resolved == 0) {
+            resolved = ctx.registry.resolve(sym);
+        }
         if (resolved == 0) {
             cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ESRCH));
             return;
@@ -768,12 +793,166 @@ void registerLibKernel(HleRegistry& reg) {
         cpu.gpr[RAX] = off;
     });
     reg.registerFunc(kMod, "sceKernelGetModuleInfo", [](HleContext& ctx, CpuState& cpu) {
+        i32 handle = static_cast<i32>(cpu.gpr[RDI]);
         VAddr infoPtr = cpu.gpr[RSI];
         if (infoPtr != 0) {
             ctx.mem.zeroRange(infoPtr, 160);
             ctx.mem.write(infoPtr + 0, static_cast<u64>(160));
-            ctx.mem.writeCString(infoPtr + 8, "eboot.bin");
+            std::string modName = "eboot.bin";
+            if (ctx.dynLinker) {
+                if (const auto* m = ctx.dynLinker->getModule(handle)) {
+                    modName = m->name;
+                    ctx.mem.write(infoPtr + 136, m->image.baseAddr);
+                    ctx.mem.write(infoPtr + 144, m->image.imageSize);
+                }
+            }
+            ctx.mem.writeCString(infoPtr + 8, modName);
         }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelGetModuleList", [](HleContext& ctx, CpuState& cpu) {
+        VAddr listPtr = cpu.gpr[RDI];
+        u64 maxCount = cpu.gpr[RSI];
+        VAddr actualOut = cpu.gpr[RDX];
+        std::vector<i32> handles = ctx.dynLinker ? ctx.dynLinker->moduleHandles() : std::vector<i32>{1};
+        if (handles.empty()) handles.push_back(1);
+        u64 n = std::min<u64>(handles.size(), maxCount);
+        for (u64 i = 0; i < n && listPtr != 0; ++i) {
+            ctx.mem.write(listPtr + i * 4u, handles[static_cast<std::size_t>(i)]);
+        }
+        if (actualOut != 0) ctx.mem.write(actualOut, handles.size());
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelGetModuleInfoFromAddr", [](HleContext& ctx, CpuState& cpu) {
+        VAddr addr = cpu.gpr[RDI];
+        VAddr infoPtr = cpu.gpr[RDX];
+        if (infoPtr != 0) {
+            ctx.mem.zeroRange(infoPtr, 160);
+            ctx.mem.write(infoPtr + 0, static_cast<u64>(160));
+            DynModuleRecord rec;
+            if (ctx.dynLinker && ctx.dynLinker->findModuleContaining(addr, rec)) {
+                ctx.mem.writeCString(infoPtr + 8, rec.name);
+                ctx.mem.write(infoPtr + 136, rec.image.baseAddr);
+                ctx.mem.write(infoPtr + 144, rec.image.imageSize);
+            } else {
+                ctx.mem.writeCString(infoPtr + 8, "eboot.bin");
+            }
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelMapNamedDirectMemory", [](HleContext& ctx, CpuState& cpu) {
+        VAddr addrPtr = cpu.gpr[RDI];
+        u64 len = cpu.gpr[RSI];
+        u32 prot = static_cast<u32>(cpu.gpr[RDX]);
+        PAddr phys = cpu.gpr[R8];
+        std::string name = (cpu.gpr[RSP] != 0) ? "direct_named" : "direct_mem";
+        VAddr desired = 0;
+        if (addrPtr != 0) ctx.mem.read(addrPtr, desired);
+        u32 gProt = MemProt::Read | ((prot & 2) ? MemProt::Write : 0) | ((prot & 4) ? MemProt::Exec : 0);
+        auto res = ctx.mem.mapDirectMemory(desired, len, gProt, phys, name);
+        if (!res) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ENOMEM)); return; }
+        if (addrPtr != 0) ctx.mem.write(addrPtr, res.value);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelBatchMap", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelReserveVirtualRange", [](HleContext& ctx, CpuState& cpu) {
+        VAddr addrPtr = cpu.gpr[RDI];
+        u64 len = cpu.gpr[RSI];
+        u32 prot = static_cast<u32>(cpu.gpr[RCX]);
+        u32 gProt = MemProt::Read | ((prot & 2) ? MemProt::Write : 0) | ((prot & 4) ? MemProt::Exec : 0);
+        auto res = ctx.mem.mapFlexible(len, gProt, "reserved_va");
+        if (!res) { cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ENOMEM)); return; }
+        if (addrPtr != 0) ctx.mem.write(addrPtr, res.value);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelQueryMemoryProtection", [](HleContext& ctx, CpuState& cpu) {
+        VAddr addr = cpu.gpr[RDI];
+        VAddr startOut = cpu.gpr[RSI];
+        VAddr endOut = cpu.gpr[RDX];
+        VAddr protOut = cpu.gpr[RCX];
+        MemoryRegion r;
+        if (!ctx.mem.queryRegion(addr, r)) {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EACCES));
+            return;
+        }
+        i32 p = ((r.prot & MemProt::Read) ? 1 : 0) | ((r.prot & MemProt::Write) ? 2 : 0) | ((r.prot & MemProt::Exec) ? 4 : 0);
+        if (startOut != 0) ctx.mem.write(startOut, r.start);
+        if (endOut != 0) ctx.mem.write(endOut, r.start + r.size);
+        if (protOut != 0) ctx.mem.write(protOut, p);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelPread", [](HleContext& ctx, CpuState& cpu) {
+        i32 fd = static_cast<i32>(cpu.gpr[RDI]);
+        VAddr buf = cpu.gpr[RSI];
+        u64 nbytes = std::min<u64>(cpu.gpr[RDX], 16ULL * 1024ULL * 1024ULL);
+        i64 off = static_cast<i64>(cpu.gpr[RCX]);
+        i64 saved = ctx.vfs.lseek(fd, 0, SEEK_CUR);
+        ctx.vfs.lseek(fd, off, SEEK_SET);
+        ctx.ioScratch.resize(static_cast<std::size_t>(std::min<u64>(nbytes, 65536)));
+        i64 total = 0;
+        while (nbytes > 0) {
+            u64 chunk = std::min<u64>(nbytes, 65536);
+            i64 got = ctx.vfs.read(fd, ctx.ioScratch.data(), chunk);
+            if (got <= 0) break;
+            if (!ctx.mem.writeBytes(buf + static_cast<u64>(total), ctx.ioScratch.data(), static_cast<std::size_t>(got))) break;
+            total += got;
+            nbytes -= static_cast<u64>(got);
+            if (static_cast<u64>(got) < chunk) break;
+        }
+        if (saved >= 0) ctx.vfs.lseek(fd, saved, SEEK_SET);
+        cpu.gpr[RAX] = static_cast<u64>(total);
+    });
+    reg.registerFunc(kMod, "sceKernelPwrite", [](HleContext& ctx, CpuState& cpu) {
+        i32 fd = static_cast<i32>(cpu.gpr[RDI]);
+        VAddr buf = cpu.gpr[RSI];
+        u64 nbytes = std::min<u64>(cpu.gpr[RDX], 65536);
+        i64 off = static_cast<i64>(cpu.gpr[RCX]);
+        i64 saved = ctx.vfs.lseek(fd, 0, SEEK_CUR);
+        ctx.vfs.lseek(fd, off, SEEK_SET);
+        ctx.ioScratch.resize(static_cast<std::size_t>(nbytes));
+        i64 wrote = -1;
+        if (ctx.mem.readBytes(buf, ctx.ioScratch.data(), ctx.ioScratch.size())) {
+            wrote = ctx.vfs.write(fd, ctx.ioScratch.data(), nbytes);
+        }
+        if (saved >= 0) ctx.vfs.lseek(fd, saved, SEEK_SET);
+        cpu.gpr[RAX] = static_cast<u64>(wrote);
+    });
+    reg.registerFunc(kMod, "sceKernelGettimeofday", [](HleContext& ctx, CpuState& cpu) {
+        auto now = std::chrono::system_clock::now().time_since_epoch();
+        u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+        if (cpu.gpr[RDI] != 0) {
+            ctx.mem.write(cpu.gpr[RDI] + 0, static_cast<i64>(us / 1000000ULL));
+            ctx.mem.write(cpu.gpr[RDI] + 8, static_cast<i64>(us % 1000000ULL));
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelClockGettime", [](HleContext& ctx, CpuState& cpu) {
+        auto now = std::chrono::steady_clock::now().time_since_epoch();
+        u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+        if (cpu.gpr[RSI] != 0) {
+            ctx.mem.write(cpu.gpr[RSI] + 0, static_cast<i64>(ns / 1000000000ULL));
+            ctx.mem.write(cpu.gpr[RSI] + 8, static_cast<i64>(ns % 1000000000ULL));
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelGetCpuFrequency", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1600000000ULL; });
+    reg.registerFunc(kMod, "scePthreadAttrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrSetstacksize", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrGetstacksize", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u64>(512ULL * 1024ULL));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadAttrSetdetachstate", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadMutexattrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadMutexattrSettype", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadMutexattrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadCondattrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadCondattrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadSelf", [](HleContext& ctx, CpuState& cpu) { cpu.gpr[RAX] = static_cast<u64>(ctx.activeTid); });
+    reg.registerFunc(kMod, "scePthreadSetaffinity", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadGetaffinity", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u64>(0x3FULL)); // 6 Jaguar cores
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "scePthreadRwlockInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });

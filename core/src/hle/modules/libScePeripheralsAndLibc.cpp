@@ -158,6 +158,14 @@ void registerLibSceAudioOut(HleRegistry& reg) {
             if (ctx.mem.readBytes(ptr, ctx.audioFloatScratch.data(), port.samplesNum * 4u)) {
                 ctx.audio.pushFloatMono(ctx.audioFloatScratch.data(), port.samplesNum);
             }
+        } else if (port.param == 4) {
+            // 7.1 float (8 channels) -> clean stereo downmix
+            ctx.audioFloatScratch.resize(port.samplesNum * 8u);
+            if (ctx.mem.readBytes(ptr, ctx.audioFloatScratch.data(), port.samplesNum * 32u)) {
+                std::vector<f32> stereo;
+                audio::downmixToStereo(ctx.audioFloatScratch.data(), 8, port.samplesNum, stereo);
+                ctx.audio.pushFloatStereo(stereo.data(), port.samplesNum);
+            }
         } else {
             // Float stereo (param == 3)
             ctx.audioFloatScratch.resize(port.samplesNum * 2u);

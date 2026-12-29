@@ -490,10 +490,20 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
             }
             break;
 
+        case Pm4Opcode::IT_DISPATCH_DIRECT:
+            if (backend_ && count >= 3) {
+                gpu::ComputeDispatchState disp{};
+                disp.csPgmAddr = static_cast<VAddr>(shRegs_[0x000C]) | (static_cast<VAddr>(shRegs_[0x000D]) << 32);
+                disp.groupsX = std::max(1u, payload[0]);
+                disp.groupsY = std::max(1u, payload[1]);
+                disp.groupsZ = std::max(1u, payload[2]);
+                backend_->executeCompute(disp);
+            }
+            break;
+
         case Pm4Opcode::IT_EVENT_WRITE:
         case Pm4Opcode::IT_WAIT_REG_MEM:
         case Pm4Opcode::IT_SET_BASE:
-        case Pm4Opcode::IT_DISPATCH_DIRECT:
         default:
             break;
     }

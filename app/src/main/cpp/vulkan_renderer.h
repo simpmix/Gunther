@@ -21,6 +21,7 @@ struct VulkanDeviceInfo {
     std::string driverVersion = "N/A";
     u32 vendorId = 0;
     u32 maxImageDimension2D = 0;
+    bool supportsBcCompression = false;
 };
 
 // Real Vulkan 1.1+ Android swapchain presenter.

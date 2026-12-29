@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gunther/audio/atrac9_decoder.h"
 #include "gunther/audio/audio_mixer.h"
 #include "gunther/common/types.h"
 #include "gunther/cpu/x86_64_state.h"
@@ -19,6 +20,7 @@ namespace gunther {
 class MemoryManager;
 class X86_64Cpu;
 class HleRegistry;
+class DynamicLinker;
 
 struct AudioOutPort {
     i32 handle = 0;
@@ -136,6 +138,9 @@ struct HleContext {
     PadState& pad;
     VirtualFileSystem& vfs;
     HleRegistry& registry;
+    DynamicLinker* dynLinker = nullptr;
+    std::unordered_map<u32, audio::Atrac9Decoder> ajmInstances;
+    u32 nextAjmInstanceId = 1;
 
     VideoOutHandle videoOut{};
     std::unordered_map<i32, AudioOutPort> audioPorts;

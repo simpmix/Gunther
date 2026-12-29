@@ -153,6 +153,9 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
 
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(physicalDevice_, &props);
+    VkPhysicalDeviceFeatures feats{};
+    vkGetPhysicalDeviceFeatures(physicalDevice_, &feats);
+    info_.supportsBcCompression = (feats.textureCompressionBC == VK_TRUE);
     char verBuf[64];
     std::snprintf(verBuf, sizeof(verBuf), "%u.%u.%u",
                   VK_VERSION_MAJOR(props.apiVersion),

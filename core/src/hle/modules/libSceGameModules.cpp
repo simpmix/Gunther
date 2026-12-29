@@ -30,12 +30,14 @@ void registerLibSceAjm(HleRegistry& reg) {
     reg.registerFunc(kMod, "sceAjmInstanceCreate", [](HleContext& ctx, CpuState& cpu) {
         // (context, codecType, flags, instanceIdOut*)
         VAddr outId = cpu.gpr[RCX];
-        static u32 nextInst = 1;
-        u32 id = nextInst++;
+        u32 id = ctx.nextAjmInstanceId++;
+        ctx.ajmInstances[id] = audio::Atrac9Decoder{};
         if (outId != 0) ctx.mem.write(outId, id);
         cpu.gpr[RAX] = SCE_OK;
     });
-    reg.registerFunc(kMod, "sceAjmInstanceDestroy", [](HleContext&, CpuState& cpu) {
+    reg.registerFunc(kMod, "sceAjmInstanceDestroy", [](HleContext& ctx, CpuState& cpu) {
+        u32 id = static_cast<u32>(cpu.gpr[RSI]);
+        ctx.ajmInstances.erase(id);
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "sceAjmBatchStartBuffer", [](HleContext& ctx, CpuState& cpu) {

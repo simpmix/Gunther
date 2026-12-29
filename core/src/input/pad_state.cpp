@@ -79,6 +79,17 @@ void PadState::setVibration(u8 largeMotor, u8 smallMotor) {
     state_.vibration = PadVibration{largeMotor, smallMotor};
 }
 
+void PadState::setMotion(f32 ax, f32 ay, f32 az, f32 gx, f32 gy, f32 gz) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    state_.accelX = ax;
+    state_.accelY = ay;
+    state_.accelZ = az;
+    state_.gyroX = gx;
+    state_.gyroY = gy;
+    state_.gyroZ = gz;
+    state_.timestampUs = nowUs();
+}
+
 PadSnapshot PadState::snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     PadSnapshot copy = state_;

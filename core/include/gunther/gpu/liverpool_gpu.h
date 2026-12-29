@@ -2,6 +2,7 @@
 
 #include "gunther/common/types.h"
 #include "gunther/diagnostics/flight_recorder.h"
+#include "gunther/gpu/gpu_backend.h"
 #include "gunther/gpu/pm4_types.h"
 
 #include <array>
@@ -62,6 +63,9 @@ public:
 
     void reset();
     void resizeFramebuffer(u32 width, u32 height);
+    // Attach optional hardware GPU backend (e.g., VulkanGpuBackend) for real GCN draws/dispatches.
+    void setBackend(gpu::IGpuBackend* backend) { backend_ = backend; }
+    gpu::IGpuBackend* backend() const { return backend_; }
 
     u32 width() const { return fbWidth_; }
     u32 height() const { return fbHeight_; }
@@ -104,6 +108,7 @@ private:
     void swapToFrontLocked();
 
     MemoryManager& mem_;
+    gpu::IGpuBackend* backend_ = nullptr;
     u32 fbWidth_ = kDefaultWidth;
     u32 fbHeight_ = kDefaultHeight;
 

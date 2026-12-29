@@ -23,6 +23,7 @@ set(GUNTHER_CORE_SOURCES
     src/cpu/arm64_compat.cpp
     src/cpu/x86_64_cpu.cpp
     src/cpu/jit/ir_optimizer.cpp
+    src/cpu/jit/ir_interpreter.cpp
     src/cpu/jit/x86_lifter.cpp
     src/cpu/jit/aarch64_emitter.cpp
     src/cpu/jit/aarch64_jit.cpp

@@ -1,4 +1,5 @@
 #include "gunther/cpu/jit/x86_lifter.h"
+#include "gunther/cpu/x86_64_state.h"
 #include "gunther/memory/memory_manager.h"
 
 #include <algorithm>
@@ -154,16 +155,99 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 emitWriteGpr(blk, reg, emitConst(blk, readU32(buf, pos), 4), 4);
                 handled = true;
             }
-        } else if ((op == 0x89 || op == 0x8B) && pos < avail) { // MOV r, r
+        } else if (op >= 0x50 && op <= 0x57) { // PUSH r64
+            u8 reg = static_cast<u8>((op - 0x50) | (rexB ? 8 : 0));
+            ValueId rsp = emitReadGpr(blk, RSP, 8);
+            ValueId newRsp = blk.emit({IrOp::Sub, IrType::U64, kInvalidValue, rsp, emitConst(blk, 8, 8), kInvalidValue, 0, 0, 8});
+            emitWriteGpr(blk, RSP, newRsp, 8);
+            IrInst st{};
+            st.op = IrOp::Store; st.type = IrType::Void; st.a = newRsp; st.b = emitReadGpr(blk, reg, 8); st.byteSize = 8;
+            blk.emit(st);
+            handled = true;
+        } else if (op >= 0x58 && op <= 0x5F) { // POP r64
+            u8 reg = static_cast<u8>((op - 0x58) | (rexB ? 8 : 0));
+            ValueId rsp = emitReadGpr(blk, RSP, 8);
+            IrInst ld{};
+            ld.op = IrOp::Load; ld.type = IrType::U64; ld.a = rsp; ld.byteSize = 8;
+            ValueId val = blk.emit(ld);
+            ValueId newRsp = blk.emit({IrOp::Add, IrType::U64, kInvalidValue, rsp, emitConst(blk, 8, 8), kInvalidValue, 0, 0, 8});
+            emitWriteGpr(blk, RSP, newRsp, 8);
+            emitWriteGpr(blk, reg, val, 8);
+            handled = true;
+        } else if (op == 0xC1 && pos + 2 <= avail) { // SHL/SHR/SAR r, imm8
             u8 modrm = buf[pos];
             if (((modrm >> 6) & 3u) == 3u) {
                 pos++;
+                u8 subOp = static_cast<u8>((modrm >> 3) & 7u);
+                u8 dstReg = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                u8 imm = buf[pos++];
+                IrOp sop = (subOp == 4) ? IrOp::Shl : (subOp == 5) ? IrOp::Shr : (subOp == 7) ? IrOp::Sar : IrOp::Nop;
+                if (sop != IrOp::Nop) {
+                    ValueId lhs = emitReadGpr(blk, dstReg, sz);
+                    ValueId res = blk.emit({sop, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, lhs, emitConst(blk, imm, sz), kInvalidValue, 0, 0, sz});
+                    emitWriteGpr(blk, dstReg, res, sz);
+                    handled = true;
+                }
+            }
+        } else if ((op == 0xF7) && pos < avail) { // NOT / NEG r
+            u8 modrm = buf[pos];
+            if (((modrm >> 6) & 3u) == 3u) {
+                u8 subOp = static_cast<u8>((modrm >> 3) & 7u);
+                u8 dstReg = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                if (subOp == 2 || subOp == 3) {
+                    pos++;
+                    ValueId lhs = emitReadGpr(blk, dstReg, sz);
+                    ValueId res = blk.emit({subOp == 2 ? IrOp::Not : IrOp::Neg, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, lhs, kInvalidValue, kInvalidValue, 0, 0, sz});
+                    emitWriteGpr(blk, dstReg, res, sz);
+                    handled = true;
+                }
+            }
+        } else if (op == 0xFF && pos < avail) { // INC / DEC r
+            u8 modrm = buf[pos];
+            if (((modrm >> 6) & 3u) == 3u) {
+                u8 subOp = static_cast<u8>((modrm >> 3) & 7u);
+                u8 dstReg = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                if (subOp == 0 || subOp == 1) {
+                    pos++;
+                    emitAluAndFlags(blk, subOp == 0 ? 0 : 5, dstReg, emitReadGpr(blk, dstReg, sz), emitConst(blk, 1, sz), sz);
+                    handled = true;
+                }
+            }
+        } else if ((op == 0x89 || op == 0x8B || op == 0x8D) && pos < avail) { // MOV/LEA r, [base+disp8] & MOV [base+disp8], r & MOV r, r
+            u8 modrm = buf[pos];
+            u8 mod = (modrm >> 6) & 3u;
+            u8 rmRaw = modrm & 7u;
+            if (mod == 3u && op != 0x8D) {
+                pos++;
                 u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
-                u8 rm = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                u8 rm = static_cast<u8>(rmRaw | (rexB ? 8 : 0));
                 u8 dst = (op == 0x89) ? rm : r;
                 u8 src = (op == 0x89) ? r : rm;
                 emitWriteGpr(blk, dst, emitReadGpr(blk, src, sz), sz);
                 handled = true;
+            } else if ((mod == 0u || mod == 1u) && rmRaw != 4u && rmRaw != 5u) {
+                if (mod == 0u || pos + 1 < avail) {
+                    pos++;
+                    i64 disp = (mod == 1u) ? static_cast<i8>(buf[pos++]) : 0;
+                    u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+                    u8 base = static_cast<u8>(rmRaw | (rexB ? 8 : 0));
+                    ValueId ea = emitReadGpr(blk, base, 8);
+                    if (disp != 0) {
+                        ea = blk.emit({IrOp::Add, IrType::U64, kInvalidValue, ea, emitConst(blk, static_cast<u64>(disp), 8), kInvalidValue, 0, 0, 8});
+                    }
+                    if (op == 0x8D) {
+                        emitWriteGpr(blk, r, ea, sz);
+                    } else if (op == 0x8B) {
+                        IrInst ld{};
+                        ld.op = IrOp::Load; ld.type = sz == 8 ? IrType::U64 : IrType::U32; ld.a = ea; ld.byteSize = sz;
+                        emitWriteGpr(blk, r, blk.emit(ld), sz);
+                    } else {
+                        IrInst st{};
+                        st.op = IrOp::Store; st.type = IrType::Void; st.a = ea; st.b = emitReadGpr(blk, r, sz); st.byteSize = sz;
+                        blk.emit(st);
+                    }
+                    handled = true;
+                }
             }
         } else if ((op == 0x01 || op == 0x09 || op == 0x21 || op == 0x29 || op == 0x31 || op == 0x39) && pos < avail) {
             // ADD/OR/AND/SUB/XOR/CMP r, r (reg-reg fast form)

@@ -101,6 +101,8 @@ void HleContext::reset() {
     msgDialogStatus = 0;
     playGoInitialized = false;
     npState = 1;
+    ajmInstances.clear();
+    nextAjmInstanceId = 1;
     stopRequested.store(false);
     exitCalled.store(false);
     exitCode = 0;

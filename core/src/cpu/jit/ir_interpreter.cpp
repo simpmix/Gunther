@@ -1,0 +1,274 @@
+#include "gunther/cpu/jit/ir_interpreter.h"
+#include "gunther/memory/memory_manager.h"
+
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+namespace gunther::jit {
+
+namespace {
+
+u64 maskSize(u64 v, u8 sz) {
+    switch (sz) {
+        case 1: return v & 0xFFULL;
+        case 2: return v & 0xFFFFULL;
+        case 4: return v & 0xFFFFFFFFULL;
+        default: return v;
+    }
+}
+
+bool evenParity(u8 b) {
+    b ^= b >> 4;
+    b ^= b >> 2;
+    b ^= b >> 1;
+    return (b & 1u) == 0;
+}
+
+bool evalCc(const CpuState& st, u8 cc) {
+    bool cf = st.flag(RFlags::CF);
+    bool pf = st.flag(RFlags::PF);
+    bool zf = st.flag(RFlags::ZF);
+    bool sf = st.flag(RFlags::SF);
+    bool of = st.flag(RFlags::OF);
+    switch (cc & 0xFu) {
+        case 0x0: return of;
+        case 0x1: return !of;
+        case 0x2: return cf;
+        case 0x3: return !cf;
+        case 0x4: return zf;
+        case 0x5: return !zf;
+        case 0x6: return cf || zf;
+        case 0x7: return !cf && !zf;
+        case 0x8: return sf;
+        case 0x9: return !sf;
+        case 0xA: return pf;
+        case 0xB: return !pf;
+        case 0xC: return sf != of;
+        case 0xD: return sf == of;
+        case 0xE: return zf || (sf != of);
+        case 0xF: return !zf && (sf == of);
+    }
+    return false;
+}
+
+void updateLogicFlags(CpuState& st, u64 res, u8 sz) {
+    u64 m = maskSize(res, sz);
+    u64 signBit = 1ULL << (sz * 8 - 1);
+    st.setFlag(RFlags::CF, false);
+    st.setFlag(RFlags::OF, false);
+    st.setFlag(RFlags::AF, false);
+    st.setFlag(RFlags::ZF, m == 0);
+    st.setFlag(RFlags::SF, (m & signBit) != 0);
+    st.setFlag(RFlags::PF, evenParity(static_cast<u8>(m & 0xFFu)));
+}
+
+void updateAddFlags(CpuState& st, u64 a, u64 b, u64 res, u8 sz) {
+    u64 am = maskSize(a, sz), bm = maskSize(b, sz), rm = maskSize(res, sz);
+    u64 signBit = 1ULL << (sz * 8 - 1);
+    st.setFlag(RFlags::CF, rm < am);
+    st.setFlag(RFlags::OF, ((~(am ^ bm) & (am ^ rm)) & signBit) != 0);
+    st.setFlag(RFlags::AF, (((am ^ bm ^ rm) & 0x10u) != 0));
+    st.setFlag(RFlags::ZF, rm == 0);
+    st.setFlag(RFlags::SF, (rm & signBit) != 0);
+    st.setFlag(RFlags::PF, evenParity(static_cast<u8>(rm & 0xFFu)));
+}
+
+void updateSubFlags(CpuState& st, u64 a, u64 b, u64 res, u8 sz) {
+    u64 am = maskSize(a, sz), bm = maskSize(b, sz), rm = maskSize(res, sz);
+    u64 signBit = 1ULL << (sz * 8 - 1);
+    st.setFlag(RFlags::CF, am < bm);
+    st.setFlag(RFlags::OF, (((am ^ bm) & (am ^ rm)) & signBit) != 0);
+    st.setFlag(RFlags::AF, (((am ^ bm ^ rm) & 0x10u) != 0));
+    st.setFlag(RFlags::ZF, rm == 0);
+    st.setFlag(RFlags::SF, (rm & signBit) != 0);
+    st.setFlag(RFlags::PF, evenParity(static_cast<u8>(rm & 0xFFu)));
+}
+
+} // namespace
+
+IrExecResult executeIrBlock(const IrBlock& block, CpuState& state, MemoryManager& mem) {
+    IrExecResult out{};
+    out.ok = true;
+    out.nextRip = block.endRip;
+    std::unordered_map<ValueId, u64> vals;
+    vals.reserve(block.insts.size() + 4);
+
+    auto getVal = [&](ValueId id) -> u64 {
+        auto it = vals.find(id);
+        return it == vals.end() ? 0 : it->second;
+    };
+
+    for (const auto& ins : block.insts) {
+        if (ins.dead || ins.op == IrOp::Nop) continue;
+        out.instsExecuted++;
+        switch (ins.op) {
+            case IrOp::Const64:
+                vals[ins.dst] = maskSize(ins.imm, ins.byteSize);
+                break;
+
+            case IrOp::ReadGpr:
+                vals[ins.dst] = maskSize(state.gpr[ins.reg & 15u], ins.byteSize);
+                break;
+
+            case IrOp::WriteGpr:
+                if (ins.byteSize == 8) {
+                    state.gpr[ins.reg & 15u] = getVal(ins.a);
+                } else if (ins.byteSize == 4) {
+                    state.gpr[ins.reg & 15u] = maskSize(getVal(ins.a), 4);
+                } else {
+                    u64 m = maskSize(~0ULL, ins.byteSize);
+                    state.gpr[ins.reg & 15u] = (state.gpr[ins.reg & 15u] & ~m) | (getVal(ins.a) & m);
+                }
+                break;
+
+            case IrOp::Add:
+                vals[ins.dst] = maskSize(getVal(ins.a) + getVal(ins.b), ins.byteSize);
+                break;
+
+            case IrOp::Sub:
+                vals[ins.dst] = maskSize(getVal(ins.a) - getVal(ins.b), ins.byteSize);
+                break;
+
+            case IrOp::Mul:
+            case IrOp::IMul:
+                vals[ins.dst] = maskSize(getVal(ins.a) * getVal(ins.b), ins.byteSize);
+                break;
+
+            case IrOp::And:
+                vals[ins.dst] = maskSize(getVal(ins.a) & getVal(ins.b), ins.byteSize);
+                break;
+
+            case IrOp::Or:
+                vals[ins.dst] = maskSize(getVal(ins.a) | getVal(ins.b), ins.byteSize);
+                break;
+
+            case IrOp::Xor:
+                vals[ins.dst] = maskSize(getVal(ins.a) ^ getVal(ins.b), ins.byteSize);
+                break;
+
+            case IrOp::Not:
+                vals[ins.dst] = maskSize(~getVal(ins.a), ins.byteSize);
+                break;
+
+            case IrOp::Neg:
+                vals[ins.dst] = maskSize(0ULL - getVal(ins.a), ins.byteSize);
+                break;
+
+            case IrOp::Shl: {
+                u32 sh = static_cast<u32>(getVal(ins.b)) & (ins.byteSize == 8 ? 63u : 31u);
+                vals[ins.dst] = maskSize(getVal(ins.a) << sh, ins.byteSize);
+                break;
+            }
+            case IrOp::Shr: {
+                u32 sh = static_cast<u32>(getVal(ins.b)) & (ins.byteSize == 8 ? 63u : 31u);
+                vals[ins.dst] = maskSize(getVal(ins.a), ins.byteSize) >> sh;
+                break;
+            }
+            case IrOp::Sar: {
+                u32 sh = static_cast<u32>(getVal(ins.b)) & (ins.byteSize == 8 ? 63u : 31u);
+                if (ins.byteSize == 8) vals[ins.dst] = static_cast<u64>(static_cast<i64>(getVal(ins.a)) >> sh);
+                else vals[ins.dst] = static_cast<u32>(static_cast<i32>(getVal(ins.a)) >> sh);
+                break;
+            }
+            case IrOp::ComputeFlagsAdd:
+                updateAddFlags(state, getVal(ins.a), getVal(ins.b), getVal(ins.c), ins.byteSize);
+                break;
+
+            case IrOp::ComputeFlagsSub:
+                updateSubFlags(state, getVal(ins.a), getVal(ins.b), getVal(ins.c), ins.byteSize);
+                break;
+
+            case IrOp::ComputeFlagsLogic:
+                updateLogicFlags(state, getVal(ins.c), ins.byteSize);
+                break;
+
+            case IrOp::Load: {
+                u64 addr = getVal(ins.a);
+                u64 v = 0;
+                if (!mem.readBytes(addr, &v, ins.byteSize)) { out.ok = false; return out; }
+                vals[ins.dst] = maskSize(v, ins.byteSize);
+                break;
+            }
+            case IrOp::Store: {
+                u64 addr = getVal(ins.a);
+                u64 v = maskSize(getVal(ins.b), ins.byteSize);
+                if (!mem.writeBytes(addr, &v, ins.byteSize)) { out.ok = false; return out; }
+                break;
+            }
+
+            case IrOp::VecAddF32:
+            case IrOp::VecSubF32:
+            case IrOp::VecMulF32:
+            case IrOp::VecDivF32:
+            case IrOp::VecMinF32:
+            case IrOp::VecMaxF32:
+            case IrOp::VecAnd:
+            case IrOp::VecOr:
+            case IrOp::VecXor: {
+                u8 dst = ins.reg & 15u;
+                u8 aIdx = static_cast<u8>(ins.imm & 15u);
+                u8 bIdx = static_cast<u8>((ins.imm >> 4) & 15u);
+                const XmmReg a = state.xmm[aIdx];
+                const XmmReg b = state.xmm[bIdx];
+                XmmReg r{};
+                if (ins.op == IrOp::VecAnd) { r.setLo64(a.lo64() & b.lo64()); r.setHi64(a.hi64() & b.hi64()); }
+                else if (ins.op == IrOp::VecOr) { r.setLo64(a.lo64() | b.lo64()); r.setHi64(a.hi64() | b.hi64()); }
+                else if (ins.op == IrOp::VecXor) { r.setLo64(a.lo64() ^ b.lo64()); r.setHi64(a.hi64() ^ b.hi64()); }
+                else {
+                    for (int k = 0; k < 4; ++k) {
+                        f32 x = a.f32At(k), y = b.f32At(k);
+                        f32 z = x;
+                        switch (ins.op) {
+                            case IrOp::VecAddF32: z = x + y; break;
+                            case IrOp::VecSubF32: z = x - y; break;
+                            case IrOp::VecMulF32: z = x * y; break;
+                            case IrOp::VecDivF32: z = x / y; break;
+                            case IrOp::VecMinF32: z = x < y ? x : y; break;
+                            case IrOp::VecMaxF32: z = x > y ? x : y; break;
+                            default: break;
+                        }
+                        r.setF32At(k, z);
+                    }
+                }
+                state.xmm[dst] = r;
+                break;
+            }
+
+            case IrOp::BranchIf:
+                if (evalCc(state, ins.reg)) {
+                    out.nextRip = ins.imm;
+                } else {
+                    out.nextRip = block.fallthroughTarget;
+                }
+                state.rip = out.nextRip;
+                return out;
+
+            case IrOp::ExitHalt:
+                out.halted = true;
+                state.halted = true;
+                state.rip = block.endRip;
+                return out;
+
+            case IrOp::FallbackStep:
+                out.hitFallback = true;
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    if (block.endsWithRet) {
+        VAddr target = 0;
+        if (!mem.read(state.gpr[RSP], target)) { out.ok = false; return out; }
+        state.gpr[RSP] += 8;
+        out.nextRip = target;
+    } else if (!block.hasCondBranch && block.takenTarget != 0) {
+        out.nextRip = block.takenTarget;
+    }
+    state.rip = out.nextRip;
+    return out;
+}
+
+} // namespace gunther::jit

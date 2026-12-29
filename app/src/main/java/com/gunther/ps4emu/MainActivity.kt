@@ -9,18 +9,43 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.PadButton
+import com.gunther.ps4emu.platform.ControllerManager
+import com.gunther.ps4emu.platform.ThermalGovernor
 import com.gunther.ps4emu.ui.theme.GuntherTheme
 
 class MainActivity : ComponentActivity() {
 
+    private var thermalGovernor: ThermalGovernor? = null
+    private var controllerManager: ControllerManager? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        thermalGovernor = ThermalGovernor(this)
+        controllerManager = ControllerManager(this) { ax, ay, az, gx, gy, gz ->
+            EmulatorBridge.nativeSetMotion(ax, ay, az, gx, gy, gz)
+        }
         setContent {
             GuntherTheme {
                 GuntherApp()
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        controllerManager?.startSensors()
+    }
+
+    override fun onPause() {
+        controllerManager?.stopSensors()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        controllerManager?.stopSensors()
+        thermalGovernor?.close()
+        super.onDestroy()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {

@@ -6,12 +6,15 @@
 #include "gunther/cpu/arm64_compat.h"
 #include "gunther/cpu/jit/aarch64_emitter.h"
 #include "gunther/cpu/jit/ir.h"
+#include "gunther/cpu/jit/ir_interpreter.h"
 #include "gunther/cpu/jit/jit_backend.h"
 #include "gunther/cpu/jit/x86_lifter.h"
 #include "gunther/gpu/gcn_decoder.h"
 #include "gunther/gpu/gcn_descriptors.h"
+#include "gunther/gpu/gpu_backend.h"
 #include "gunther/gpu/shader_recompiler/gcn_spirv_compiler.h"
 #include "gunther/gpu/texture_cache/bcn_decoder.h"
+#include "gunther/gpu/texture_cache/bcn_vk_shaders.h"
 #include "gunther/gpu/texture_cache/gcn_tiling.h"
 #include "gunther/loader/dynamic_linker.h"
 #include "gunther/loader/nid.h"
@@ -1667,6 +1670,113 @@ void testProjectValkyrie() {
         Emulator emu;
         CHECK(emu.dynamicLinker().modules().empty() && emu.loadedPrxModules().empty(),
               "Emulator exposes wired DynamicLinker & PRX module tracking");
+    }
+
+    // 12. Differential Oracle: X86_64Cpu vs liftX86BlockToIr + optimizeIrBlock + IrInterpreter
+    {
+        MemoryManager mm1, mm2;
+        mm1.mapRegion(0x403000, 0x1000, MemProt::RWX, "diff_code");
+        mm2.mapRegion(0x403000, 0x1000, MemProt::RWX, "diff_code");
+        mm1.mapRegion(0x700000, 0x4000, MemProt::RW, "diff_stack");
+        mm2.mapRegion(0x700000, 0x4000, MemProt::RW, "diff_stack");
+        const u8 prog[] = {
+            0xB8, 0x0A, 0x00, 0x00, 0x00, // mov eax, 10
+            0x50,                         // push rax
+            0x5B,                         // pop rbx
+            0x83, 0xC0, 0x20,             // add eax, 32   (42)
+            0xC1, 0xE0, 0x01,             // shl eax, 1    (84)
+            0xF7, 0xDB,                   // neg ebx       (-10)
+            0x83, 0xF8, 0x54,             // cmp eax, 84   (ZF=1)
+            0xF4,                         // hlt
+        };
+        mm1.writeBytes(0x403000, prog, sizeof(prog));
+        mm2.writeBytes(0x403000, prog, sizeof(prog));
+
+        X86_64Cpu refCpu(mm1);
+        refCpu.reset();
+        refCpu.state().rip = 0x403000;
+        refCpu.state().gpr[RSP] = 0x703FF0;
+        refCpu.run(7);
+
+        auto irBlk = jit::liftX86BlockToIr(mm2, 0x403000, 32);
+        jit::optimizeIrBlock(irBlk);
+        CpuState irState{};
+        irState.reset();
+        irState.rip = 0x403000;
+        irState.gpr[RSP] = 0x703FF0;
+        auto execRes = jit::executeIrBlock(irBlk, irState, mm2);
+        CHECK(execRes.ok && execRes.halted && !irBlk.endsWithFallback &&
+              irState.gpr[RAX] == refCpu.state().gpr[RAX] &&
+              irState.gpr[RBX] == refCpu.state().gpr[RBX] &&
+              irState.gpr[RSP] == refCpu.state().gpr[RSP] &&
+              irState.flag(RFlags::ZF) == refCpu.state().flag(RFlags::ZF),
+              "Differential Oracle: X86_64Cpu and Gunther-DynIR match bit-exact (RAX/RBX/RSP/ZF)");
+    }
+
+    // 13. Bundled BCn Compute SPIR-V + GCN s_barrier -> OpControlBarrier + IGpuBackend dispatch spy
+    {
+        auto bcnSpv = gcn::buildBcnDecompressComputeSpirv();
+        auto bcnChk = shader::validateSpirvBinary(bcnSpv);
+        CHECK(bcnChk.ok && bcnChk.instructionCount > 10,
+              "Bundled clean-room BCn decompress SPIR-V 1.3 compute shader valid");
+
+        const u32 csBarrier[] = { 0xBF8A0000u /*s_barrier*/, 0xBF810000u /*s_endpgm*/ };
+        auto cs = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csBarrier), sizeof(csBarrier),
+                                            shader::SpvStage::GLCompute);
+        bool hasBarrier = false;
+        for (std::size_t p = 5; p < cs.spirv.size();) {
+            u32 wc = cs.spirv[p] >> 16;
+            if ((cs.spirv[p] & 0xFFFFu) == 224u) hasBarrier = true;
+            if (wc == 0) break;
+            p += wc;
+        }
+        CHECK(cs.valid && hasBarrier, "GCN s_barrier emitted SPIR-V OpControlBarrier (224)");
+
+        struct SpyBackend final : gpu::IGpuBackend {
+            u32 lastGx = 0, lastGy = 0, lastGz = 0;
+            gpu::BackendKind kind() const override { return gpu::BackendKind::VulkanHw; }
+            void reset() override {}
+            void setResolutionScale(f32) override {}
+            bool executeDraw(const gpu::DrawCallState&) override { return true; }
+            bool executeCompute(const gpu::ComputeDispatchState& d) override {
+                lastGx = d.groupsX; lastGy = d.groupsY; lastGz = d.groupsZ; return true;
+            }
+            void flushAndSync() override {}
+            gpu::GpuBackendStats backendStats() const override { return {}; }
+        } spy;
+        MemoryManager mm;
+        mm.mapRegion(0x500000, 0x1000, MemProt::RW, "pm4_cs");
+        LiverpoolGpu gpu(mm);
+        gpu.setBackend(&spy);
+        u32 pkt[4] = { pm4Type3Header(Pm4Opcode::IT_DISPATCH_DIRECT, 3), 4, 2, 1 };
+        mm.writeBytes(0x500000, pkt, sizeof(pkt));
+        gpu.submitCommandBuffer(0x500000, sizeof(pkt));
+        CHECK(spy.lastGx == 4 && spy.lastGy == 2 && spy.lastGz == 1,
+              "LiverpoolGpu routed IT_DISPATCH_DIRECT cleanly to IGpuBackend");
+    }
+
+    // 14. Expanded Game Compatibility HLEs (Gnm/VideoOut/Kernel/Motion)
+    {
+        MemoryManager mm;
+        HleRegistry hle(mm);
+        hle.registerAllOrbisModules();
+        CHECK(hle.resolve("sceGnmMapComputeQueue", "libSceGnmDriver") != 0 &&
+              hle.resolve("sceGnmDingDong", "libSceGnmDriver") != 0 &&
+              hle.resolve("sceVideoOutRegisterBuffers2", "libSceVideoOut") != 0 &&
+              hle.resolve("sceVideoOutAddVblankEvent", "libSceVideoOut") != 0 &&
+              hle.resolve("sceKernelGetModuleList", "libkernel") != 0 &&
+              hle.resolve("sceKernelMapNamedDirectMemory", "libkernel") != 0 &&
+              hle.resolve("sceKernelReserveVirtualRange", "libkernel") != 0 &&
+              hle.resolve("sceKernelPread", "libkernel") != 0 &&
+              hle.resolve("scePthreadAttrInit", "libkernel") != 0 &&
+              hle.resolve("scePthreadSetaffinity", "libkernel") != 0,
+              "Expanded Gnm/VideoOut/Kernel/Pthread compatibility pack registered");
+
+        PadState pad;
+        pad.setMotion(0.5f, -0.25f, 9.8f, 0.1f, 0.2f, 0.3f);
+        auto snap = pad.snapshot();
+        CHECK(std::fabs(snap.accelX - 0.5f) < 1e-5f && std::fabs(snap.gyroZ - 0.3f) < 1e-5f,
+              "PadState stores 6-axis gyro/accelerometer motion samples");
     }
 }
 

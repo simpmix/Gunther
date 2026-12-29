@@ -120,6 +120,43 @@ void registerLibSceVideoOut(HleRegistry& reg) {
         }
         cpu.gpr[RAX] = SCE_OK;
     });
+
+    reg.registerFunc(kMod, "sceVideoOutRegisterBuffers2", [](HleContext& ctx, CpuState& cpu) {
+        i32 startIdx = static_cast<i32>(cpu.gpr[RSI]);
+        i32 num = static_cast<i32>(cpu.gpr[RCX]);
+        VAddr addrsPtr = cpu.gpr[RDX];
+        for (i32 i = 0; i < num && i < 8; ++i) {
+            VAddr bufAddr = 0;
+            if (addrsPtr != 0 && ctx.mem.read(addrsPtr + static_cast<u64>(i) * 8u, bufAddr)) {
+                ctx.gpu.registerBuffer(startIdx + i, bufAddr, ctx.videoOut.width, ctx.videoOut.height,
+                                       ctx.videoOut.pitch, ctx.videoOut.pixelFormat);
+            }
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceVideoOutAddVblankEvent", [](HleContext& ctx, CpuState& cpu) {
+        i32 eqHandle = static_cast<i32>(cpu.gpr[RDI]);
+        if (eqHandle > 0) ctx.flipEventEqueues.push_back(eqHandle);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceVideoOutDeleteFlipEvent", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceVideoOutDeleteVblankEvent", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceVideoOutGetEventId", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 6; /*flip*/ });
+    reg.registerFunc(kMod, "sceVideoOutGetEventData", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], ctx.videoOut.flipCount);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceVideoOutGetEventCount", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
+    reg.registerFunc(kMod, "sceVideoOutIsFlipPending", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    reg.registerFunc(kMod, "sceVideoOutConfigureOutputMode", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceVideoOutAdjustColor", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceVideoOutGetVblankStatus", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) {
+            ctx.mem.write(cpu.gpr[RSI] + 0, ctx.videoOut.vblankCount);
+            ctx.mem.write(cpu.gpr[RSI] + 8, ctx.elapsedUs());
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
 }
 
 void registerLibSceGnmDriver(HleRegistry& reg) {
@@ -190,6 +227,52 @@ void registerLibSceGnmDriver(HleRegistry& reg) {
     reg.registerFunc(kMod, "sceGnmSubmitDone", [](HleContext&, CpuState& cpu) {
         cpu.gpr[RAX] = SCE_OK;
     });
+    reg.registerFunc(kMod, "sceGnmSubmitAndFlipCommandBuffersForGpuDebugger", [](HleContext& ctx, CpuState& cpu) {
+        u32 count = static_cast<u32>(cpu.gpr[RDI]);
+        VAddr dcbAddrsPtr = cpu.gpr[RSI];
+        VAddr dcbSizesPtr = cpu.gpr[RDX];
+        if (count > 32) count = 32;
+        for (u32 i = 0; i < count; ++i) {
+            VAddr dcbAddr = 0; u32 dcbSize = 0;
+            if (ctx.mem.read(dcbAddrsPtr + i * 8u, dcbAddr) && ctx.mem.read(dcbSizesPtr + i * 4u, dcbSize)) {
+                ctx.gpu.submitCommandBuffer(dcbAddr, dcbSize);
+            }
+        }
+        ctx.videoOut.flipCount++;
+        ctx.videoOut.vblankCount++;
+        ctx.gpu.presentDirect();
+        ctx.signalFlipEvents();
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceGnmRegisterOwner", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<u32>(1));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceGnmMapComputeQueue", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<u32>(1));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceGnmUnmapComputeQueue", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmDingDong", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmAddEqEvent", [](HleContext& ctx, CpuState& cpu) {
+        i32 eq = static_cast<i32>(cpu.gpr[RDI]);
+        if (eq > 0) ctx.flipEventEqueues.push_back(eq);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceGnmDeleteEqEvent", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmGetEqEventType", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    reg.registerFunc(kMod, "sceGnmGetEqTimeStamp", [](HleContext& ctx, CpuState& cpu) { cpu.gpr[RAX] = ctx.elapsedUs() * 100ULL; });
+    reg.registerFunc(kMod, "sceGnmValidateCommandBuffers", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmGetNumTcaUnits", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
+    reg.registerFunc(kMod, "sceGnmGetGpuBlockStatus", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    reg.registerFunc(kMod, "sceGnmSetCsShader", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmSetVsShader", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmSetPsShader", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmDrawIndexAuto", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmDrawIndex", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmDispatchDirect", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmGetLastWaitedAddress", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    reg.registerFunc(kMod, "sceGnmResetVgtControl", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 }
 
 } // namespace gunther::modules

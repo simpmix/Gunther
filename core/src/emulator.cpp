@@ -70,6 +70,7 @@ Emulator::Emulator()
       registry_(mem_),
       dynLinker_(mem_, registry_),
       ctx_{mem_, cpu_, gpu_, audio_, pad_, vfs_, registry_} {
+    ctx_.dynLinker = &dynLinker_;
     cpu_.setHleDispatcher([this](VAddr thunk, CpuState& st) {
         return registry_.dispatch(thunk, ctx_, st);
     });

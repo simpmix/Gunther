@@ -729,6 +729,27 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeTranslateSampleGcnToGlsl(JNI
     return env->NewStringUTF(gunther::translateGcnToGlsl(reinterpret_cast<const gunther::u8*>(sample), sizeof(sample)).c_str());
 }
 
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetMotion(
+    JNIEnv*, jobject, jfloat ax, jfloat ay, jfloat az, jfloat gx, jfloat gy, jfloat gz) {
+    engine().emulator.pad().setMotion(ax, ay, az, gx, gy, gz);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetCapsJson(JNIEnv* env, jobject) {
+    auto vk = engine().renderer.deviceInfo();
+    auto& emu = engine().emulator;
+    std::ostringstream ss;
+    ss << "{"
+       << "\"hleSymbols\":" << emu.hle().registeredCount() << ","
+       << "\"prxLoaded\":" << emu.loadedPrxModules().size() << ","
+       << "\"arenaActive\":" << (emu.memory().arenaActive() ? "true" : "false") << ","
+       << "\"directBudgetBytes\":" << emu.memory().directMemoryBudget() << ","
+       << "\"bcnNative\":\"" << (vk.supportsBcCompression ? "HW" : "SPIRV+CPU") << "\""
+       << "}";
+    return env->NewStringUTF(ss.str().c_str());
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetMemoryMapText(JNIEnv* env, jobject) {
     auto regs = engine().emulator.memoryRegions();

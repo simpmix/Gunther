@@ -53,6 +53,12 @@ struct PadSnapshot {
     u64 timestampUs = 0;
     PadLightBar lightBar{};
     PadVibration vibration{};
+    f32 accelX = 0.0f;
+    f32 accelY = 0.0f;
+    f32 accelZ = 9.81f;
+    f32 gyroX = 0.0f;
+    f32 gyroY = 0.0f;
+    f32 gyroZ = 0.0f;
 };
 
 class PadState {
@@ -67,6 +73,7 @@ public:
     void setLightBar(u8 r, u8 g, u8 b);
     void resetLightBar();
     void setVibration(u8 largeMotor, u8 smallMotor);
+    void setMotion(f32 ax, f32 ay, f32 az, f32 gx, f32 gy, f32 gz);
 
     PadSnapshot snapshot() const;
     PadLightBar lightBar() const;

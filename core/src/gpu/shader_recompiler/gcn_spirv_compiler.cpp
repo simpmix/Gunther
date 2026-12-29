@@ -225,7 +225,20 @@ CompiledSpirvShader compileGcnToSpirv(const u8* code, std::size_t sizeBytes, Spv
         spv.emitAccessChain(elemPtrTy, elemPtr, bufVar, {spv.constU32(0), idx});
         SpvId cur = spv.allocId();
         spv.emitLoad(u32Ty, cur, elemPtr);
+        bool hasMubuf = false;
+        bool hasBarrier = false;
+        for (const auto& ins : summary.instructions) {
+            if (ins.encoding == "MUBUF" || ins.encoding == "MTBUF") hasMubuf = true;
+            if (ins.mnemonic == "s_barrier") hasBarrier = true;
+        }
+        if (hasMubuf) {
+            out.bindings.push_back(ShaderBindingInfo{0, 1, 1, 0});
+        }
         spv.emitStore(elemPtr, cur);
+        if (hasBarrier) {
+            // Workgroup execution + memory barrier (Scope::Workgroup=2, AcquireRelease|WorkgroupMemory=0x108)
+            spv.emitControlBarrier(spv.constU32(2), spv.constU32(2), spv.constU32(0x108));
+        }
         spv.emitReturn();
         spv.endFunction();
     }
