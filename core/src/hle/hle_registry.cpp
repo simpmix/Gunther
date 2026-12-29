@@ -316,6 +316,7 @@ void HleRegistry::reset() {
     entries_.clear();
     byName_.clear();
     byNid_.clear();
+    byModuleAndKey_.clear();
     byThunk_.clear();
     stubIndices_.clear();
     callTrace_.clear();
@@ -358,14 +359,31 @@ void HleRegistry::registerNidAlias(const std::string& moduleName, const std::str
     entries_.push_back(std::move(entry));
     byName_[symbolName] = idx;
     byNid_[nid] = idx;
+    byModuleAndKey_[moduleName + "::" + symbolName] = idx;
+    byModuleAndKey_[moduleName + "::" + nid] = idx;
 }
 
-VAddr HleRegistry::resolve(const std::string& nameOrNid, const std::string& /*moduleHint*/) {
+VAddr HleRegistry::resolve(const std::string& nameOrNid, const std::string& moduleHint) {
+    if (!moduleHint.empty()) {
+        auto mit = byModuleAndKey_.find(moduleHint + "::" + nameOrNid);
+        if (mit != byModuleAndKey_.end()) return entries_[mit->second].thunkAddr;
+    }
     auto it = byName_.find(nameOrNid);
     if (it != byName_.end()) return entries_[it->second].thunkAddr;
     it = byNid_.find(nameOrNid);
     if (it != byNid_.end()) return entries_[it->second].thunkAddr;
     return 0;
+}
+
+void HleRegistry::recordStubCaller(VAddr thunkAddr, VAddr callerRip) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = byThunk_.find(thunkAddr);
+    if (it == byThunk_.end()) return;
+    const auto& e = entries_[it->second];
+    if (e.symbolName.rfind("STUB:", 0) == 0 && e.callCount <= 4) {
+        LOG_WARN("hle", "Stub caller %s::%s from RIP=%s",
+                 e.moduleName.c_str(), e.symbolName.c_str(), toHex(callerRip).c_str());
+    }
 }
 
 VAddr HleRegistry::getOrCreateStub(const std::string& nameOrNid, const std::string& moduleHint) {
@@ -473,7 +491,12 @@ void HleRegistry::registerAllOrbisModules() {
     modules::registerLibSceMsgDialog(*this);
     modules::registerLibScePlayGo(*this);
     modules::registerLibSceNpManager(*this);
-    LOG_INFO("hle", "Registered %zu Orbis HLE symbols across 16 modules", entries_.size());
+    modules::registerLibSceAjm(*this);
+    modules::registerLibSceVideodecAndAvPlayer(*this);
+    modules::registerLibSceFiber(*this);
+    modules::registerLibSceImeAndDialogs(*this);
+    modules::registerLibSceNpTrophyAndOfflineNet(*this);
+    LOG_INFO("hle", "Registered %zu Orbis HLE symbols across 30 modules", entries_.size());
 }
 
 } // namespace gunther

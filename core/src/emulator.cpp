@@ -68,6 +68,7 @@ Emulator::Emulator()
     : cpu_(mem_),
       gpu_(mem_),
       registry_(mem_),
+      dynLinker_(mem_, registry_),
       ctx_{mem_, cpu_, gpu_, audio_, pad_, vfs_, registry_} {
     cpu_.setHleDispatcher([this](VAddr thunk, CpuState& st) {
         return registry_.dispatch(thunk, ctx_, st);
@@ -399,6 +400,8 @@ Result<void> Emulator::loadElfMemory(const u8* data, std::size_t size, const std
     audio_.reset();
     pad_.reset();
     vfs_.reset();
+    dynLinker_.reset();
+    loadedPrxModules_.clear();
     if (!loadedApp0Dir_.empty()) {
         vfs_.mount("/app0", loadedApp0Dir_, true);
     }
@@ -449,8 +452,8 @@ Result<void> Emulator::loadElfFile(const std::string& path) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) return Result<void>::failure("Could not open file: " + path);
     auto sz = ifs.tellg();
-    if (sz < 64 || sz > 256LL * 1024 * 1024) {
-        return Result<void>::failure("File size invalid or exceeds 256 MiB limit");
+    if (sz < 64 || sz > 1024LL * 1024 * 1024) {
+        return Result<void>::failure("File size invalid or exceeds 1 GiB limit");
     }
     std::vector<u8> buf(static_cast<std::size_t>(sz));
     ifs.seekg(0);
@@ -499,8 +502,8 @@ Result<void> Emulator::loadGameDirectory(const std::string& dirPath) {
     std::ifstream ifs(bootPath, std::ios::binary | std::ios::ate);
     if (!ifs) return Result<void>::failure("Could not open boot executable: " + bootPath.string());
     auto sz = ifs.tellg();
-    if (sz < 64 || sz > 256LL * 1024 * 1024) {
-        return Result<void>::failure("Boot executable size invalid or exceeds 256 MiB limit");
+    if (sz < 64 || sz > 1024LL * 1024 * 1024) {
+        return Result<void>::failure("Boot executable size invalid or exceeds 1 GiB limit");
     }
     std::vector<u8> buf(static_cast<std::size_t>(sz));
     ifs.seekg(0);
@@ -513,13 +516,19 @@ Result<void> Emulator::loadGameDirectory(const std::string& dirPath) {
         loadedApp0Dir_.clear();
         return res;
     }
+    // Auto-discover & link any unencrypted /app0/sce_module/*.prx/*.sprx modules via DynamicLinker
+    loadedPrxModules_ = dynLinker_.autoLoadApp0Modules(vfs_);
+    if (!loadedPrxModules_.empty()) {
+        dynLinker_.linkAllModules();
+        LOG_INFO("emu", "Auto-loaded %zu PRX module(s) from /app0/sce_module", loadedPrxModules_.size());
+    }
     // Run DT_INIT & DT_INIT_ARRAY constructors if present (bounded safely so faulty constructors never hang)
     if (mainModule_.initAddr != 0) {
         LOG_INFO("emu", "Executing DT_INIT at %s", toHex(mainModule_.initAddr).c_str());
         cpu_.callGuest(mainModule_.initAddr, 0, 0, 0, 0, 200000);
     }
     if (mainModule_.initArrayAddr != 0 && mainModule_.initArraySize >= 8) {
-        u64 count = std::min<u64>(mainModule_.initArraySize / 8u, 64u);
+        u64 count = std::min<u64>(mainModule_.initArraySize / 8u, 4096u);
         for (u64 i = 0; i < count; ++i) {
             VAddr fn = 0;
             if (mem_.read(mainModule_.initArrayAddr + i * 8u, fn) && fn != 0 && fn != ~0ULL) {
@@ -733,6 +742,8 @@ StepOutcome Emulator::runSync(u64 maxInstructions) {
 }
 
 void Emulator::captureRewindUnsafe() {
+    // Auto-bypass full RAM rewind snapshots when large PS4 games exceed 64 MiB resident memory.
+    if (mem_.totalAllocatedBytes() > 64ULL * 1024ULL * 1024ULL) return;
     auto memSnap = mem_.captureSnapshot();
     auto gpuSnap = gpu_.captureSnapshot();
     auto hleSnap = ctx_.captureSnapshot();

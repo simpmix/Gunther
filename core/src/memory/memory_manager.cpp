@@ -12,6 +12,7 @@ void MemoryManager::reset() {
     pages_.clear();
     regions_.clear();
     directAllocs_.clear();
+    arenaRanges_.clear();
     heapBlocks_.clear();
     heapCursor_ = kHeapBase;
     directVirtCursor_ = kDirectMemBase;
@@ -115,6 +116,14 @@ bool MemoryManager::unmapRegion(VAddr addr, u64 size) {
     for (u64 p = firstPage; p < lastPage; ++p) {
         pages_.erase(p);
     }
+    if (arena_.active() && isArenaBackedLocked(start, end - start)) {
+        arena_.unmap(start, end - start);
+        arenaRanges_.erase(
+            std::remove_if(arenaRanges_.begin(), arenaRanges_.end(), [start, end](const auto& ar) {
+                return ar.first >= start && (ar.first + ar.second) <= end;
+            }),
+            arenaRanges_.end());
+    }
     regions_.erase(
         std::remove_if(regions_.begin(), regions_.end(), [start, end](const MemoryRegion& r) {
             return r.start >= start && (r.start + r.size) <= end;
@@ -136,6 +145,9 @@ bool MemoryManager::protect(VAddr addr, u64 size, u32 prot) {
             it->second.prot = prot;
         }
     }
+    if (arena_.active() && isArenaBackedLocked(start, end - start)) {
+        arena_.protect(start, end - start, prot);
+    }
     for (auto& r : regions_) {
         if (r.start >= start && (r.start + r.size) <= end) {
             r.prot = prot;
@@ -145,14 +157,42 @@ bool MemoryManager::protect(VAddr addr, u64 size, u32 prot) {
     return true;
 }
 
+bool MemoryManager::enableArenaMode(u64 directBudgetBytes, bool enableWriteTrack) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return arena_.init(directBudgetBytes, enableWriteTrack);
+}
+
+void MemoryManager::disableArenaMode() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    arenaRanges_.clear();
+    arena_.shutdown();
+    invalidateTlbLocked();
+}
+
+bool MemoryManager::isArenaBackedLocked(VAddr addr, u64 size) const {
+    if (!arena_.active() || arenaRanges_.empty() || size == 0) return false;
+    VAddr end = addr + size;
+    if (end < addr) return false;
+    for (const auto& [start, len] : arenaRanges_) {
+        if (addr >= start && end <= start + len) return true;
+    }
+    return false;
+}
+
+u64 MemoryManager::directMemoryBudget() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return arena_.active() ? arena_.directBudgetBytes() : kDirectMemoryTotal;
+}
+
 Result<PAddr> MemoryManager::allocateDirectMemory(u64 searchStart, u64 searchEnd, u64 len, u64 alignment, i32 memType) {
     std::lock_guard<std::mutex> lock(mutex_);
+    u64 budget = arena_.active() ? arena_.directBudgetBytes() : kDirectMemoryTotal;
     u64 align = alignment == 0 ? kLargePageSize : std::max<u64>(alignment, kPageSize);
     u64 alignedLen = alignUp(len, kPageSize);
-    u64 endLimit = searchEnd == 0 ? kDirectMemoryTotal : std::min<u64>(searchEnd, kDirectMemoryTotal);
+    u64 endLimit = searchEnd == 0 ? budget : std::min<u64>(searchEnd, budget);
     u64 candidate = alignUp(searchStart, align);
 
-    if (alignedLen == 0 || alignedLen > kDirectMemoryTotal) {
+    if (alignedLen == 0 || alignedLen > budget) {
         return Result<PAddr>::failure("Invalid direct memory size");
     }
 
@@ -174,7 +214,7 @@ Result<PAddr> MemoryManager::allocateDirectMemory(u64 searchStart, u64 searchEnd
     return Result<PAddr>::failure("Out of direct memory");
 }
 
-Result<VAddr> MemoryManager::mapDirectMemory(VAddr desiredAddr, u64 len, u32 prot, PAddr /*physStart*/, const std::string& name) {
+Result<VAddr> MemoryManager::mapDirectMemory(VAddr desiredAddr, u64 len, u32 prot, PAddr physStart, const std::string& name) {
     u64 alignedLen = alignUp(len, kPageSize);
     VAddr addr = desiredAddr;
     if (addr == 0) {
@@ -182,6 +222,17 @@ Result<VAddr> MemoryManager::mapDirectMemory(VAddr desiredAddr, u64 len, u32 pro
         addr = findFreeSpaceLocked(directVirtCursor_, alignedLen, kLargePageSize);
         if (addr == 0) return Result<VAddr>::failure("Out of direct virtual address space");
         directVirtCursor_ = addr + alignedLen;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (arena_.active() && arena_.supportsNativeAliasing() &&
+            !regionOverlapsLocked(addr, alignedLen) &&
+            arena_.mapDirectAlias(addr, physStart, alignedLen, prot)) {
+            arenaRanges_.emplace_back(addr, alignedLen);
+            regions_.push_back(MemoryRegion{addr, alignedLen, prot, name});
+            invalidateTlbLocked();
+            return Result<VAddr>::success(addr);
+        }
     }
     return mapRegion(addr, alignedLen, prot, name);
 }
@@ -275,6 +326,7 @@ u64 MemoryManager::heapUsedBytes() const {
 bool MemoryManager::isMapped(VAddr addr, u64 size) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (size == 0) return true;
+    if (isArenaBackedLocked(addr, size)) return true;
     u64 firstPage = addr >> 12;
     u64 lastPage = (addr + size - 1) >> 12;
     for (u64 p = firstPage; p <= lastPage; ++p) {
@@ -294,6 +346,10 @@ bool MemoryManager::readBytes(VAddr addr, void* dst, std::size_t size) const {
     if (!dst) return false;
     if (addr + size < addr) return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (isArenaBackedLocked(addr, size)) {
+        std::memcpy(dst, arena_.guestBase() + addr, size);
+        return true;
+    }
     u8* out = static_cast<u8*>(dst);
     std::size_t remaining = size;
     VAddr cur = addr;
@@ -316,6 +372,11 @@ bool MemoryManager::writeBytes(VAddr addr, const void* src, std::size_t size) {
     if (!src) return false;
     if (addr + size < addr) return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (isArenaBackedLocked(addr, size)) {
+        std::memcpy(arena_.guestBase() + addr, src, size);
+        arena_.dirtyTracker().markDirty(addr, size);
+        return true;
+    }
     const u8* in = static_cast<const u8*>(src);
     std::size_t remaining = size;
     VAddr cur = addr;
@@ -413,12 +474,20 @@ bool MemoryManager::copyWithin(VAddr dst, VAddr src, u64 size) {
 u8* MemoryManager::tlbFill(u64 pageIdx) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = pages_.find(pageIdx);
-    if (it == pages_.end()) return nullptr;
-    u8* ptr = it->second.data->data();
+    u8* ptr = nullptr;
+    u8 isCode = 0;
+    if (it != pages_.end()) {
+        ptr = it->second.data->data();
+        isCode = it->second.isCode;
+    } else if (isArenaBackedLocked(pageIdx << 12, kPageSize)) {
+        ptr = arena_.guestBase() + (pageIdx << 12);
+    } else {
+        return nullptr;
+    }
     auto& e = tlb_[pageIdx & kTlbMask];
     e.pageIdx = pageIdx;
     e.ptr = ptr;
-    e.isCode = it->second.isCode;
+    e.isCode = isCode;
     e.gen = tlbGen_.load(std::memory_order_acquire);
     return ptr;
 }
@@ -494,6 +563,7 @@ void MemoryManager::restoreSnapshot(const SerializedState& snap) {
 
 u8* MemoryManager::getHostPtr(VAddr addr, bool /*forWrite*/) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (isArenaBackedLocked(addr, 1)) return arena_.guestBase() + addr;
     auto it = pages_.find(addr >> 12);
     if (it == pages_.end()) return nullptr;
     return it->second.data->data() + (addr & kPageMask);
@@ -501,6 +571,7 @@ u8* MemoryManager::getHostPtr(VAddr addr, bool /*forWrite*/) {
 
 const u8* MemoryManager::getHostPtrConst(VAddr addr) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (isArenaBackedLocked(addr, 1)) return arena_.guestBase() + addr;
     auto it = pages_.find(addr >> 12);
     if (it == pages_.end()) return nullptr;
     return it->second.data->data() + (addr & kPageMask);
@@ -549,9 +620,10 @@ u64 MemoryManager::totalAllocatedBytes() const {
 
 u64 MemoryManager::directMemoryAvailable() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    u64 budget = arena_.active() ? arena_.directBudgetBytes() : kDirectMemoryTotal;
     u64 used = 0;
     for (const auto& a : directAllocs_) used += a.size;
-    return used >= kDirectMemoryTotal ? 0 : (kDirectMemoryTotal - used);
+    return used >= budget ? 0 : (budget - used);
 }
 
 } // namespace gunther

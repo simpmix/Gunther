@@ -10,6 +10,7 @@
 #include "gunther/hle/hle_context.h"
 #include "gunther/hle/hle_registry.h"
 #include "gunther/input/pad_state.h"
+#include "gunther/loader/dynamic_linker.h"
 #include "gunther/loader/elf_loader.h"
 #include "gunther/loader/pkg_parser.h"
 #include "gunther/loader/sfo_parser.h"
@@ -151,6 +152,8 @@ public:
     MemoryManager& memory() { return mem_; }
     X86_64Cpu& cpu() { return cpu_; }
     HleRegistry& hle() { return registry_; }
+    DynamicLinker& dynamicLinker() { return dynLinker_; }
+    const std::vector<std::string>& loadedPrxModules() const { return loadedPrxModules_; }
     const LoadedModule& mainModule() const { return mainModule_; }
 
     // Frame output (thread-safe)
@@ -196,8 +199,10 @@ private:
     PadState pad_;
     VirtualFileSystem vfs_;
     HleRegistry registry_;
+    DynamicLinker dynLinker_;
     HleContext ctx_;
     LoadedModule mainModule_{};
+    std::vector<std::string> loadedPrxModules_;
     std::vector<u8> loadedBinaryCopy_;
     std::string loadedApp0Dir_;
     std::string loadedDisplayName_;

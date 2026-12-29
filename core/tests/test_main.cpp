@@ -1,7 +1,19 @@
 #include "gunther/emulator.h"
+#include "gunther/audio/atrac9_decoder.h"
 #include "gunther/common/crc32c.h"
+#include "gunther/common/file_stream.h"
+#include "gunther/common/host_vm.h"
 #include "gunther/cpu/arm64_compat.h"
+#include "gunther/cpu/jit/aarch64_emitter.h"
+#include "gunther/cpu/jit/ir.h"
+#include "gunther/cpu/jit/jit_backend.h"
+#include "gunther/cpu/jit/x86_lifter.h"
 #include "gunther/gpu/gcn_decoder.h"
+#include "gunther/gpu/gcn_descriptors.h"
+#include "gunther/gpu/shader_recompiler/gcn_spirv_compiler.h"
+#include "gunther/gpu/texture_cache/bcn_decoder.h"
+#include "gunther/gpu/texture_cache/gcn_tiling.h"
+#include "gunther/loader/dynamic_linker.h"
 #include "gunther/loader/nid.h"
 #include "gunther/loader/pkg_parser.h"
 #include "gunther/loader/sfo_parser.h"
@@ -1342,6 +1354,322 @@ static void testV6MultiThreadGpuFolderAndGame(const std::string& assetsDir) {
     }
 }
 
+void testProjectValkyrie() {
+    std::cout << "[test] Project Valkyrie (VM, Arena, DynLD, AVX1, DynIR/AArch64, SPIR-V, Tiling, BCn, ATRAC9, 30 HLE)\n";
+
+    // 1. Host VM & DirtyPageTracker & OrbisArena
+    {
+        u64 ram = vm::queryHostRamBytes();
+        u64 budget = vm::recommendedDirectMemoryBudget(ram);
+        CHECK(ram > 0 && budget >= 1536ULL * 1024ULL * 1024ULL,
+              "Host RAM query and dynamic Direct Memory budget valid");
+
+        void* va = vm::reserveVirtual(16ULL * 1024ULL * 1024ULL);
+        CHECK(va != nullptr, "Virtual reservation succeeded");
+        if (va) {
+            CHECK(vm::commitPages(va, 4096, vm::PageProt::ReadWrite), "Page commit RW succeeded");
+            static_cast<u8*>(va)[0] = 0x5Au;
+            CHECK(static_cast<u8*>(va)[0] == 0x5Au, "Committed page readable/writable");
+            vm::decommitPages(va, 4096);
+            vm::releaseVirtual(va, 16ULL * 1024ULL * 1024ULL);
+        }
+
+        DirtyPageTracker dt;
+        u64 epoch = dt.currentEpoch();
+        dt.markDirty(0x800000000ULL, 4096);
+        std::vector<DirtyRange> drained;
+        bool isDirty = dt.consumeDirty(0x800000000ULL, 4096, epoch);
+        dt.drainDirtyRanges(drained);
+        CHECK(isDirty && drained.size() == 1 && drained[0].start == 0x800000000ULL,
+              "DirtyPageTracker records and drains dirty page ranges");
+
+        MemoryManager mm;
+        bool okArena = mm.enableArenaMode(64ULL * 1024ULL * 1024ULL, false);
+        CHECK(okArena && mm.directMemoryBudget() == 64ULL * 1024ULL * 1024ULL,
+              "MemoryManager OrbisArena mode enabled with custom budget");
+        mm.disableArenaMode();
+    }
+
+    // 2. 64-bit Streaming IFileStream
+    {
+        std::vector<u8> payload(8192);
+        for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<u8>(i & 0xFFu);
+        MemoryFileStream ms(payload, "mem://test");
+        u8 slice[16]{};
+        CHECK(ms.readExact(5000, slice, sizeof(slice)) && slice[0] == (5000 & 0xFFu) && slice[15] == (5015 & 0xFFu),
+              "MemoryFileStream random-access readExact accurate");
+    }
+
+    // 3. Multi-module DynamicLinker + Module-Scoped NIDs
+    {
+        MemoryManager mm;
+        HleRegistry hle(mm);
+        hle.registerAllOrbisModules();
+        CHECK(hle.registeredCount() >= 300,
+              "All 30 Orbis HLE modules registered (count >= 300)");
+        CHECK(hle.resolve("sceAjmInitialize", "libSceAjm") != 0 &&
+              hle.resolve("sceFiberRun", "libSceFiber") != 0 &&
+              hle.resolve("sceNpTrophyUnlockTrophy", "libSceNpTrophy") != 0 &&
+              hle.resolve("sceAvPlayerInit", "libSceAvPlayer") != 0 &&
+              hle.resolve("sceImeDialogInit", "libSceImeDialog") != 0,
+              "New game HLE modules resolve via module-scoped lookup");
+
+        auto buildMiniElf = [](bool isPrx) -> std::vector<u8> {
+            std::vector<u8> e(0x400, 0);
+            auto w16 = [&](std::size_t o, u16 v) { std::memcpy(e.data() + o, &v, 2); };
+            auto w32 = [&](std::size_t o, u32 v) { std::memcpy(e.data() + o, &v, 4); };
+            auto w64 = [&](std::size_t o, u64 v) { std::memcpy(e.data() + o, &v, 8); };
+            std::memcpy(e.data(), "\x7F" "ELF", 4);
+            e[4] = 2; e[5] = 1; e[6] = 1;
+            w16(16, 3);
+            w16(18, 62);
+            w32(20, 1);
+            w64(24, 0x100);
+            w64(32, 64);
+            w16(52, 64); w16(54, 56); w16(56, 2);
+            w32(64 + 0, 1); w32(64 + 4, 7); w64(64 + 8, 0); w64(64 + 16, 0);
+            w64(64 + 24, 0); w64(64 + 32, 0x400); w64(64 + 40, 0x400); w64(64 + 48, 0x1000);
+            w32(120 + 0, 2); w32(120 + 4, 6); w64(120 + 8, 0x200); w64(120 + 16, 0x200);
+            w64(120 + 24, 0x200); w64(120 + 32, 0x80); w64(120 + 40, 0x80); w64(120 + 48, 8);
+            e[0x100] = 0xC3;
+            w64(0x200, 5); w64(0x208, 0x300);
+            w64(0x210, 10); w64(0x218, 0x20);
+            w64(0x220, 6); w64(0x228, 0x340);
+            w64(0x230, 7); w64(0x238, 0x380);
+            w64(0x240, 8); w64(0x248, 24);
+            w64(0x250, 0); w64(0x258, 0);
+            const char* sym = "myPluginFn";
+            std::memcpy(e.data() + 0x301, sym, 11);
+            w32(0x340 + 24 + 0, 1);
+            e[0x340 + 24 + 4] = 0x12;
+            w16(0x340 + 24 + 6, isPrx ? 1 : 0);
+            w64(0x340 + 24 + 8, isPrx ? 0x100 : 0);
+            w64(0x380 + 0, 0x180);
+            w64(0x380 + 8, (1ULL << 32) | (isPrx ? 8ULL : 6ULL));
+            w64(0x380 + 16, isPrx ? 0x100 : 0);
+            return e;
+        };
+        auto eboot = buildMiniElf(false);
+        auto prx = buildMiniElf(true);
+        DynamicLinker dl(mm, hle);
+        auto hMain = dl.loadModuleFromMemory(eboot.data(), eboot.size(), "eboot.bin", "/app0/eboot.bin", true);
+        auto hPrx = dl.loadModuleFromMemory(prx.data(), prx.size(), "plugin.prx", "/app0/sce_module/plugin.prx", false);
+        CHECK(hMain.ok && hPrx.ok, "DynamicLinker loaded eboot.bin + plugin.prx");
+        dl.linkAllModules();
+        VAddr prxSym = dl.findExport(hPrx.value, "myPluginFn");
+        VAddr gotVal = mm.readOrZero<VAddr>(kDefaultExeBase + 0x180);
+        CHECK(prxSym != 0 && gotVal == prxSym,
+              "DynamicLinker resolved eboot GOT slot directly to plugin.prx export");
+    }
+
+    // 4. AMD Jaguar CPUID + XGETBV + AVX1 VEX (VADDPS ymm2, ymm0, ymm1 + VZEROUPPER)
+    {
+        MemoryManager mm;
+        mm.mapRegion(0x400000, 0x4000, MemProt::RWX, "avx_code");
+        X86_64Cpu cpu(mm);
+        cpu.reset();
+        const u8 code[] = {
+            0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1
+            0x0F, 0xA2,                         // cpuid
+            0x41, 0x89, 0xCC,                   // mov r12d, ecx
+            0x31, 0xC9,                         // xor ecx, ecx
+            0x0F, 0x01, 0xD0,                   // xgetbv
+            0xC5, 0xFC, 0x58, 0xD1,             // vaddps ymm2, ymm0, ymm1
+            0xF4                                // hlt
+        };
+        mm.writeBytes(0x400000, code, sizeof(code));
+        cpu.state().rip = 0x400000;
+        for (int k = 0; k < 4; ++k) {
+            cpu.state().xmm[0].setF32At(k, static_cast<f32>(k + 1));
+            cpu.state().xmm[1].setF32At(k, 10.0f);
+            cpu.state().ymmHi[0].setF32At(k, static_cast<f32>(k + 5));
+            cpu.state().ymmHi[1].setF32At(k, 100.0f);
+        }
+        auto stop = StepOutcome::Ok;
+        cpu.run(16, &stop);
+        bool avxCaps = (cpu.state().gpr[R12] & ((1u << 28) | (1u << 27) | (1u << 26))) ==
+                       ((1u << 28) | (1u << 27) | (1u << 26));
+        bool xcrOk = (cpu.state().gpr[RAX] == 7);
+        bool ymmOk = (std::fabs(cpu.state().xmm[2].f32At(0) - 11.0f) < 1e-5f &&
+                      std::fabs(cpu.state().xmm[2].f32At(3) - 14.0f) < 1e-5f &&
+                      std::fabs(cpu.state().ymmHi[2].f32At(0) - 105.0f) < 1e-5f &&
+                      std::fabs(cpu.state().ymmHi[2].f32At(3) - 108.0f) < 1e-5f);
+        CHECK(stop == StepOutcome::Halted && avxCaps && xcrOk && ymmOk,
+              "Jaguar CPUID/XGETBV + VEX 256-bit VADDPS ymm2, ymm0, ymm1 executed accurately");
+
+        const u8 vzu[] = { 0xC5, 0xF8, 0x77, 0xF4 }; // vzeroupper; hlt
+        mm.writeBytes(0x400100, vzu, sizeof(vzu));
+        cpu.state().halted = false;
+        cpu.state().rip = 0x400100;
+        cpu.run(4, &stop);
+        CHECK(cpu.state().ymmHi[2].lo64() == 0 && std::fabs(cpu.state().xmm[2].f32At(0) - 11.0f) < 1e-5f,
+              "VZEROUPPER cleared upper YMM lanes while preserving XMM");
+    }
+
+    // 5. Gunther-DynIR optimizer + AArch64 machine code emitter
+    {
+        jit::IrBlock blk;
+        blk.startRip = 0x401000;
+        blk.endRip = 0x401014;
+        blk.guestInstCount = 5;
+        blk.pagesTouched = {0x401};
+        blk.liveFlagsOut = jit::IrFlag::None;
+        auto c10 = blk.emit({jit::IrOp::Const64, jit::IrType::U64, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 10});
+        auto c32 = blk.emit({jit::IrOp::Const64, jit::IrType::U64, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 32});
+        auto sum = blk.emit({jit::IrOp::Add, jit::IrType::U64, jit::kInvalidValue, c10, c32});
+        jit::IrInst flg{jit::IrOp::ComputeFlagsAdd, jit::IrType::Void, jit::kInvalidValue, c10, c32};
+        flg.flagsWritten = jit::IrFlag::All;
+        blk.emit(flg);
+        jit::IrInst wr{jit::IrOp::WriteGpr, jit::IrType::Void, jit::kInvalidValue, sum};
+        wr.reg = RAX;
+        blk.emit(wr);
+        jit::IrInst vec{jit::IrOp::VecAddF32, jit::IrType::Void};
+        vec.reg = 2; vec.imm = (0u) | (1u << 4);
+        blk.emit(vec);
+
+        auto opt = jit::optimizeIrBlock(blk);
+        CHECK(opt.constantsFolded >= 1 && opt.deadFlagsEliminated >= 1,
+              "Gunther-DynIR folded constants & eliminated dead RFLAGS");
+
+        MemoryManager mm;
+        jit::AArch64JitBackend jitEngine(mm);
+        jitEngine.init(1024 * 1024, false);
+        const auto* cb = jitEngine.compileIrBlock(blk, 1);
+        CHECK(cb != nullptr && !cb->hostWords.empty(), "AArch64 JIT emitted machine code words");
+        bool hasRet = false, hasFadd4s = false;
+        for (u32 w : cb->hostWords) {
+            if (w == 0xD65F03C0u) hasRet = true;
+            if ((w & 0xFFE0FC00u) == 0x4E20D400u) hasFadd4s = true;
+        }
+        CHECK(hasRet && hasFadd4s, "AArch64 JIT emitted valid NEON FADD.4S + RET encodings");
+        jitEngine.invalidatePage(0x401);
+        CHECK(jitEngine.lookup(0x401000, 1) == nullptr, "AArch64 JIT exact SMC page invalidation worked");
+    }
+
+    // 6. Clean-Room GCN 1.1 -> Binary SPIR-V 1.3 Compiler + Persistent Disk Cache
+    {
+        const u32 gcnShader[] = {
+            (3u << 25) | (2u << 17) | (1u << 9) | (256u + 0u),
+            0x7E040200u | (41u << 9),
+            0xF800080Fu, 0x00000202u,
+            0xBF810000u,
+        };
+        auto vs = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(gcnShader), sizeof(gcnShader), shader::SpvStage::Vertex);
+        auto fs = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(gcnShader), sizeof(gcnShader), shader::SpvStage::Fragment);
+        auto cs = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(gcnShader), sizeof(gcnShader), shader::SpvStage::GLCompute);
+        CHECK(vs.valid && fs.valid && cs.valid &&
+              vs.spirv[0] == shader::SpirvEmitter::kMagic &&
+              fs.spirv[0] == shader::SpirvEmitter::kMagic &&
+              cs.spirv[0] == shader::SpirvEmitter::kMagic &&
+              vs.spirv[1] == shader::SpirvEmitter::kVersion13,
+              "GCN 1.1 -> SPIR-V 1.3 VS/PS/CS binaries valid (magic + v1.3 + structure)");
+        shader::PersistentShaderCache cache;
+        cache.insert(fs);
+        const std::string cpath = "valkyrie_test.gshc";
+        CHECK(cache.saveToFile(cpath), "PersistentShaderCache saved .gshc");
+        shader::PersistentShaderCache cache2;
+        CHECK(cache2.loadFromFile(cpath) && cache2.find(fs.contentHash, shader::SpvStage::Fragment) != nullptr,
+              "PersistentShaderCache reloaded valid SPIR-V from disk");
+        std::remove(cpath.c_str());
+    }
+
+    // 7. GCN 1.1 Sea Islands Detiler/Tiler round-trip
+    {
+        std::vector<u8> linear(64 * 64 * 4);
+        for (std::size_t i = 0; i < linear.size(); ++i) linear[i] = static_cast<u8>((i * 37 + 13) & 0xFFu);
+        std::vector<u8> tiled(linear.size()), out(linear.size());
+        gcn::tileSurface(linear.data(), tiled.data(), 64, 64, 4, gcn::TileMode::Thin1D);
+        gcn::detileSurface(tiled.data(), out.data(), 64, 64, 4, gcn::TileMode::Thin1D);
+        CHECK(out == linear, "GCN Thin1D 8x8 Morton tile/detile byte-exact round-trip");
+
+        gcn::tileSurface(linear.data(), tiled.data(), 64, 64, 4, gcn::TileMode::Thin2D);
+        gcn::detileSurface(tiled.data(), out.data(), 64, 64, 4, gcn::TileMode::Thin2D);
+        CHECK(out == linear, "GCN Thin2D 4x4 macro-tile bank-swizzle round-trip byte-exact");
+    }
+
+    // 8. BC1 & BC4 Decoder exactness
+    {
+        const u8 bc1Red[8] = { 0x00, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        std::vector<u8> rgba;
+        CHECK(gcn::decodeBcnToRgba8(gcn::GcnPixelFormat::BC1, bc1Red, 4, 4, rgba) &&
+              rgba.size() == 64 && rgba[0] == 255 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 255,
+              "BC1 solid red block decoded cleanly to RGBA8888");
+        const u8 bc4Blk[8] = { 200, 100, 0, 0, 0, 0, 0, 0 };
+        CHECK(gcn::decodeBcnToRgba8(gcn::GcnPixelFormat::BC4, bc4Blk, 4, 4, rgba) &&
+              rgba[0] == 200 && rgba[1] == 200 && rgba[2] == 200 && rgba[3] == 255,
+              "BC4 block decoded cleanly to RGBA8888");
+    }
+
+    // 9. ATRAC9 Config Parser & 7.1->Stereo Downmix
+    {
+        u32 w = (0xFEu << 24) | (7u << 18) | (1u << 15) | (127u << 3) | (2u << 1);
+        u8 cfgBytes[4] = { static_cast<u8>(w >> 24), static_cast<u8>(w >> 16), static_cast<u8>(w >> 8), static_cast<u8>(w) };
+        auto at9 = audio::parseAtrac9Config(cfgBytes);
+        CHECK(at9.valid && at9.sampleRate == 48000 && at9.channels == 2 && at9.frameBytes == 128 && at9.superframeFrames == 4,
+              "ATRAC9 config header parsed accurately (48kHz 2ch 128B/frame 4f/superframe)");
+
+        f32 s71[8] = { 0.4f, 0.2f, 0.5f, 0.0f, 0.1f, 0.1f, 0.1f, 0.1f };
+        std::vector<f32> st;
+        audio::downmixToStereo(s71, 8, 1, st);
+        CHECK(st.size() == 2 && st[0] > st[1] && st[0] <= 1.0f && st[1] >= 0.0f,
+              "7.1 -> stereo audio downmix valid and clamped");
+    }
+
+    // 10. End-to-end x86-64 -> Gunther-DynIR Lifter -> Optimizer -> AArch64 JIT + TEST no-writeback
+    {
+        MemoryManager mm;
+        mm.mapRegion(0x402000, 0x1000, MemProt::RWX, "lift_code");
+        const u8 guestBlock[] = {
+            0xB8, 0x0A, 0x00, 0x00, 0x00, // mov eax, 10
+            0x83, 0xC0, 0x20,             // add eax, 32
+            0x85, 0xC0,                   // test eax, eax (must NOT emit WriteGpr!)
+            0x0F, 0x58, 0xD1,             // addps xmm2, xmm1
+            0x75, 0x04,                   // jne +4
+        };
+        mm.writeBytes(0x402000, guestBlock, sizeof(guestBlock));
+        auto blk = jit::liftX86BlockToIr(mm, 0x402000, 32);
+        std::size_t writeGprCount = 0;
+        for (const auto& ins : blk.insts) {
+            if (ins.op == jit::IrOp::WriteGpr) writeGprCount++;
+        }
+        CHECK(blk.guestInstCount == 5 && blk.hasCondBranch && blk.takenTarget == 0x402013 &&
+              writeGprCount == 2 && !blk.endsWithFallback,
+              "x86-64 IR lifter decoded MOV/ADD/TEST(no-writeback)/ADDPS/JNE end-to-end");
+        jit::AArch64JitBackend jitBackend(mm);
+        jitBackend.init(1024 * 1024, false);
+        const auto* compiled = jitBackend.compileIrBlock(blk, 1);
+        CHECK(compiled != nullptr && compiled->hostWords.size() >= 10,
+              "Lifted x86-64 block compiled to AArch64 machine code cleanly");
+    }
+
+    // 11. GCN s_cbranch -> structured SPIR-V OpSelectionMerge + OpBranchConditional + Emulator DynamicLinker wiring
+    {
+        const u32 branchShader[] = {
+            (3u << 25) | (2u << 17) | (1u << 9) | (256u + 0u), // v_add_f32 v2, v0, v1
+            0xBF840001u,                                       // s_cbranch_scc0 +1
+            0xF800080Fu, 0x00000202u,                          // exp mrt0
+            0xBF810000u,                                       // s_endpgm
+        };
+        auto fs = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(branchShader), sizeof(branchShader),
+                                            shader::SpvStage::Fragment);
+        bool hasMerge = false, hasBranchCond = false;
+        for (std::size_t p = 5; p < fs.spirv.size();) {
+            u32 wc = fs.spirv[p] >> 16;
+            u16 op = static_cast<u16>(fs.spirv[p] & 0xFFFFu);
+            if (op == 247u) hasMerge = true;
+            if (op == 250u) hasBranchCond = true;
+            if (wc == 0) break;
+            p += wc;
+        }
+        CHECK(fs.valid && hasMerge && hasBranchCond,
+              "GCN s_cbranch lowered to structured SPIR-V OpSelectionMerge + OpBranchConditional");
+
+        Emulator emu;
+        CHECK(emu.dynamicLinker().modules().empty() && emu.loadedPrxModules().empty(),
+              "Emulator exposes wired DynamicLinker & PRX module tracking");
+    }
+}
+
 int main(int argc, char** argv) {
     std::string assetsDir = (argc > 1) ? argv[1] : "../app/src/main/assets/homebrew";
     testNidComputation();
@@ -1356,6 +1684,7 @@ int main(int argc, char** argv) {
     testConcurrentSaveLoadRewind(assetsDir);
     testReviewRegressionsAndEdgeCases(assetsDir);
     testV6MultiThreadGpuFolderAndGame(assetsDir);
+    testProjectValkyrie();
     benchmarkBundledHomebrew(assetsDir);
 
     std::cout << "\n=== Summary: " << g_failures << " failure(s) ===\n";

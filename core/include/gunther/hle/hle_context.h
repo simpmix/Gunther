@@ -233,6 +233,11 @@ void registerLibSceCommonDialog(HleRegistry& reg);
 void registerLibSceMsgDialog(HleRegistry& reg);
 void registerLibScePlayGo(HleRegistry& reg);
 void registerLibSceNpManager(HleRegistry& reg);
+void registerLibSceAjm(HleRegistry& reg);
+void registerLibSceVideodecAndAvPlayer(HleRegistry& reg);
+void registerLibSceFiber(HleRegistry& reg);
+void registerLibSceImeAndDialogs(HleRegistry& reg);
+void registerLibSceNpTrophyAndOfflineNet(HleRegistry& reg);
 } // namespace modules
 
 } // namespace gunther

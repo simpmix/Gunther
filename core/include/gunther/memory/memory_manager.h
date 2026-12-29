@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gunther/common/types.h"
+#include "gunther/memory/orbis_arena.h"
 
 #include <array>
 #include <atomic>
@@ -212,8 +213,17 @@ public:
     std::vector<MemoryRegion> regions() const;
     u64 totalAllocatedBytes() const;
     u64 directMemoryAvailable() const;
+    u64 directMemoryBudget() const;
 
-    static constexpr u64 kDirectMemoryTotal = 512ULL * 1024ULL * 1024ULL; // 512 MiB virtual cap for mobile safety
+    // Unified Orbis Virtual Arena controls (multi-GB direct budget + physical aliasing + write-tracking)
+    bool enableArenaMode(u64 directBudgetBytes = 0, bool enableWriteTrack = false);
+    void disableArenaMode();
+    bool arenaActive() const { return arena_.active(); }
+    OrbisArena& arena() { return arena_; }
+    const OrbisArena& arena() const { return arena_; }
+    DirtyPageTracker& dirtyTracker() { return arena_.dirtyTracker(); }
+
+    static constexpr u64 kDirectMemoryTotal = 512ULL * 1024ULL * 1024ULL; // Legacy sparse default; arena mode scales to device RAM (up to 5.375 GiB)
 
 private:
     struct Page {
@@ -250,6 +260,9 @@ private:
     std::unordered_map<u64, Page> pages_;
     std::vector<MemoryRegion> regions_;
     std::vector<DirectAlloc> directAllocs_;
+    std::vector<std::pair<VAddr, u64>> arenaRanges_; // Ranges backed directly by OrbisArena (zero-copy aliasing)
+    OrbisArena arena_;
+    bool isArenaBackedLocked(VAddr addr, u64 size) const;
     VAddr heapCursor_ = kHeapBase;
     VAddr directVirtCursor_ = kDirectMemBase;
     VAddr flexVirtCursor_ = kFlexibleMemBase;

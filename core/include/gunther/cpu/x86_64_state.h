@@ -51,7 +51,15 @@ struct CpuState {
     u64 fsBase = kDefaultTlsBase;
     u64 gsBase = 0;
     std::array<XmmReg, 16> xmm{};
+    std::array<XmmReg, 16> ymmHi{}; // Upper 128-bit lanes for AMD Jaguar AVX1 (YMM0..YMM15)
+    std::array<f64, 8> st{};        // x87 register stack ST(0)..ST(7) for legacy CRT/middleware
+    u16 fpuControl = 0x037F;
+    u16 fpuStatus = 0;
+    u16 fpuTag = 0xFFFF;
     u32 mxcsr = 0x1F80;
+    u64 xcr0 = 0x7ULL;              // x87 + SSE + AVX1 enabled
+    u64 dtvPtr = 0;                 // Per-thread TLS Dynamic Thread Vector pointer
+    u64 tscOffset = 0;
     u64 instructionsExecuted = 0;
     u64 cycles = 0;
     bool halted = false;
@@ -71,7 +79,15 @@ struct CpuState {
         fsBase = kDefaultTlsBase;
         gsBase = 0;
         for (auto& x : xmm) x = XmmReg{};
+        for (auto& y : ymmHi) y = XmmReg{};
+        st.fill(0.0);
+        fpuControl = 0x037F;
+        fpuStatus = 0;
+        fpuTag = 0xFFFF;
         mxcsr = 0x1F80;
+        xcr0 = 0x7ULL;
+        dtvPtr = 0;
+        tscOffset = 0;
         instructionsExecuted = 0;
         cycles = 0;
         halted = false;

@@ -45,10 +45,12 @@ public:
     void registerFunc(const std::string& moduleName, const std::string& symbolName, HleFunc fn);
     void registerNidAlias(const std::string& moduleName, const std::string& nid, const std::string& symbolName, HleFunc fn);
 
-    // Resolve by exact symbol name or Orbis 11-char NID (returns thunk virtual address, or 0)
+    // Resolve by exact symbol name or Orbis 11-char NID (module-scoped first, then flat fallback)
     VAddr resolve(const std::string& nameOrNid, const std::string& moduleHint = "");
     // Allocate a logging stub thunk for unresolved imports so execution can report clearly
     VAddr getOrCreateStub(const std::string& nameOrNid, const std::string& moduleHint = "");
+    // Record caller RIP on stub miss for bring-up diagnostics
+    void recordStubCaller(VAddr thunkAddr, VAddr callerRip);
 
     bool dispatch(VAddr thunkAddr, HleContext& ctx, CpuState& cpu);
     bool isHleAddress(VAddr addr) const;
@@ -71,6 +73,7 @@ private:
     std::vector<HleSymbolEntry> entries_;
     std::unordered_map<std::string, std::size_t> byName_;
     std::unordered_map<std::string, std::size_t> byNid_;
+    std::unordered_map<std::string, std::size_t> byModuleAndKey_; // "module::symbolOrNid" -> entryIdx
     std::unordered_map<VAddr, std::size_t> byThunk_;
     std::vector<std::size_t> stubIndices_;
     std::vector<HleCallTrace> callTrace_;

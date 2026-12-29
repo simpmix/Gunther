@@ -476,19 +476,75 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         return StepOutcome::Ok;
     }
 
-    // CPUID (0F A2)
+    // Group 0F 01: XGETBV (0F 01 D0), RDTSCP (0F 01 F9)
+    if (op2 == 0x01) {
+        if (pos >= avail) { fault("Truncated 0F 01"); return StepOutcome::Fault; }
+        u8 sub = code[pos++];
+        if (sub == 0xD0) { // XGETBV
+            state_.gpr[RAX] = state_.xcr0 & 0xFFFFFFFFULL;
+            state_.gpr[RDX] = (state_.xcr0 >> 32) & 0xFFFFFFFFULL;
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
+        if (sub == 0xF9) { // RDTSCP
+            u64 t = state_.cycles * 16 + state_.instructionsExecuted + state_.tscOffset;
+            state_.gpr[RAX] = t & 0xFFFFFFFFULL;
+            state_.gpr[RDX] = (t >> 32) & 0xFFFFFFFFULL;
+            state_.gpr[RCX] = 0; // IA32_TSC_AUX (core 0)
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // VZEROUPPER / VZEROALL / EMMS (0F 77)
+    if (op2 == 0x77) {
+        for (auto& y : state_.ymmHi) y = XmmReg{};
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // CPUID (0F A2) — AMD Jaguar (PS4 btver2) feature profile
     if (op2 == 0xA2) {
         u32 leaf = static_cast<u32>(state_.gpr[RAX]);
+        u32 subleaf = static_cast<u32>(state_.gpr[RCX]);
         if (leaf == 0) {
-            state_.gpr[RAX] = 1;
+            state_.gpr[RAX] = 0xD;
             state_.gpr[RBX] = 0x68747541u; // "Auth"
             state_.gpr[RDX] = 0x69746E65u; // "enti"
             state_.gpr[RCX] = 0x444D4163u; // "cAMD" (PS4 Jaguar!)
         } else if (leaf == 1) {
             state_.gpr[RAX] = 0x00730F01u; // AMD Jaguar family
+            state_.gpr[RBX] = (6u << 16);  // 6 logical cores exposed to games
+            state_.gpr[RCX] = (1u << 0)  | // SSE3
+                              (1u << 9)  | // SSSE3
+                              (1u << 19) | // SSE4.1
+                              (1u << 20) | // SSE4.2
+                              (1u << 22) | // MOVBE
+                              (1u << 23) | // POPCNT
+                              (1u << 26) | // XSAVE
+                              (1u << 27) | // OSXSAVE
+                              (1u << 28);  // AVX1
+            state_.gpr[RDX] = (1u << 25) | (1u << 26) | (1u << 24); // SSE/SSE2/FXSR
+        } else if (leaf == 7 && subleaf == 0) {
+            state_.gpr[RAX] = 0;
+            state_.gpr[RBX] = (1u << 3); // BMI1
+            state_.gpr[RCX] = 0;
+            state_.gpr[RDX] = 0;
+        } else if (leaf == 0xD && subleaf == 0) {
+            state_.gpr[RAX] = 0x7;   // x87 + SSE + AVX supported in XCR0
+            state_.gpr[RBX] = 832;   // XSAVE area size
+            state_.gpr[RCX] = 832;
+            state_.gpr[RDX] = 0;
+        } else if (leaf == 0x80000000u) {
+            state_.gpr[RAX] = 0x80000001u;
+            state_.gpr[RBX] = state_.gpr[RCX] = state_.gpr[RDX] = 0;
+        } else if (leaf == 0x80000001u) {
+            state_.gpr[RAX] = 0x00730F01u;
             state_.gpr[RBX] = 0;
-            state_.gpr[RCX] = (1u << 0) | (1u << 9) | (1u << 19) | (1u << 20); // SSE3/SSSE3/SSE4.1/SSE4.2
-            state_.gpr[RDX] = (1u << 25) | (1u << 26); // SSE/SSE2
+            state_.gpr[RCX] = (1u << 5); // LZCNT (ABM)
+            state_.gpr[RDX] = (1u << 29); // LM (x86-64)
         } else {
             state_.gpr[RAX] = state_.gpr[RBX] = state_.gpr[RCX] = state_.gpr[RDX] = 0;
         }
@@ -2882,6 +2938,149 @@ StepOutcome X86_64Cpu::stepSlow(VAddr ripStart) {
     // Two-byte opcode escape
     if (op == 0x0F) {
         return execTwoByte(code, avail, pos, rex, rexR, rexX, rexB, rexW, op66, repF3, repF2, addr32, segOverride, ripStart);
+    }
+
+    // AMD Jaguar AVX1 VEX prefix decoder (0xC5 2-byte VEX, 0xC4 3-byte VEX)
+    if (!rex && (op == 0xC4 || op == 0xC5)) {
+        bool vR = false, vX = false, vB = false, vW = false, vL = false;
+        u8 mmmmm = 1, vvvv = 0, pp = 0;
+        if (op == 0xC5) {
+            if (pos >= avail) { fault("Truncated VEX2"); return StepOutcome::Fault; }
+            u8 b1 = code[pos++];
+            vR = ((b1 & 0x80u) == 0);
+            vvvv = static_cast<u8>((~b1 >> 3) & 0xFu);
+            vL = ((b1 & 0x04u) != 0);
+            pp = static_cast<u8>(b1 & 0x03u);
+        } else {
+            if (pos + 2 > avail) { fault("Truncated VEX3"); return StepOutcome::Fault; }
+            u8 b1 = code[pos++];
+            u8 b2 = code[pos++];
+            vR = ((b1 & 0x80u) == 0);
+            vX = ((b1 & 0x40u) == 0);
+            vB = ((b1 & 0x20u) == 0);
+            mmmmm = static_cast<u8>(b1 & 0x1Fu);
+            vW = ((b2 & 0x80u) != 0);
+            vvvv = static_cast<u8>((~b2 >> 3) & 0xFu);
+            vL = ((b2 & 0x04u) != 0);
+            pp = static_cast<u8>(b2 & 0x03u);
+        }
+        (void)vW;
+        if (pos >= avail) { fault("Truncated VEX opcode"); return StepOutcome::Fault; }
+        u8 vop = code[pos++];
+        mix_.simdOps++;
+        // VZEROUPPER / VZEROALL
+        if (mmmmm == 1 && vop == 0x77) {
+            for (u32 i = 0; i < 16; ++i) {
+                state_.ymmHi[i] = XmmReg{};
+                if (vL) state_.xmm[i] = XmmReg{};
+            }
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
+        if (mmmmm == 1) {
+            ModRM m{};
+            if (!decodeModRM(code, avail, pos, vB, vX, addr32, segOverride, m, ripStart)) {
+                fault("Bad VEX ModRM"); return StepOutcome::Fault;
+            }
+            u8 dst = static_cast<u8>(m.reg | (vR ? 8 : 0));
+            u8 rmIdx = static_cast<u8>(m.rm | (vB ? 8 : 0));
+            auto loadVec = [&](XmmReg& lo, XmmReg& hi) -> bool {
+                if (m.mod == 3) {
+                    lo = state_.xmm[rmIdx];
+                    hi = vL ? state_.ymmHi[rmIdx] : XmmReg{};
+                    return true;
+                }
+                if (!mem_.fastReadBytes(m.ea, lo.bytes, 16)) return false;
+                if (vL) return mem_.fastReadBytes(m.ea + 16, hi.bytes, 16);
+                hi = XmmReg{};
+                return true;
+            };
+            auto storeVec = [&](const XmmReg& lo, const XmmReg& hi) -> bool {
+                if (m.mod == 3) {
+                    state_.xmm[rmIdx] = lo;
+                    state_.ymmHi[rmIdx] = vL ? hi : XmmReg{};
+                    return true;
+                }
+                if (!mem_.fastWriteBytes(m.ea, lo.bytes, 16)) return false;
+                if (vL) return mem_.fastWriteBytes(m.ea + 16, hi.bytes, 16);
+                return true;
+            };
+
+            XmmReg srcLo{}, srcHi{};
+            // VMOVAPS/UPS/DQA/DQU load/store
+            if (vop == 0x28 || vop == 0x10 || vop == 0x6F) {
+                if (!loadVec(srcLo, srcHi)) { fault("VEX VMOV read fault"); return StepOutcome::Fault; }
+                state_.xmm[dst] = srcLo;
+                state_.ymmHi[dst] = vL ? srcHi : XmmReg{};
+                state_.rip = ripStart + pos;
+                return StepOutcome::Ok;
+            }
+            if (vop == 0x29 || vop == 0x11 || vop == 0x7F) {
+                if (!storeVec(state_.xmm[dst], state_.ymmHi[dst])) { fault("VEX VMOV write fault"); return StepOutcome::Fault; }
+                state_.rip = ripStart + pos;
+                return StepOutcome::Ok;
+            }
+            // VADD/VSUB/VMUL/VDIV/VMIN/VMAX/VAND/VOR/VXOR (packed PS/PD + scalar SS/SD)
+            if (vop == 0x58 || vop == 0x5C || vop == 0x59 || vop == 0x5E ||
+                vop == 0x5D || vop == 0x5F || vop == 0x54 || vop == 0x56 || vop == 0x57) {
+                if (!loadVec(srcLo, srcHi)) { fault("VEX ALU read fault"); return StepOutcome::Fault; }
+                const XmmReg aLo = state_.xmm[vvvv];
+                const XmmReg aHi = vL ? state_.ymmHi[vvvv] : XmmReg{};
+                XmmReg outLo{}, outHi{};
+                auto applyBitwise = [&](const XmmReg& x, const XmmReg& y) -> XmmReg {
+                    XmmReg r{};
+                    u64 xl = x.lo64(), xh = x.hi64(), yl = y.lo64(), yh = y.hi64();
+                    if (vop == 0x54) { r.setLo64(xl & yl); r.setHi64(xh & yh); }
+                    else if (vop == 0x56) { r.setLo64(xl | yl); r.setHi64(xh | yh); }
+                    else { r.setLo64(xl ^ yl); r.setHi64(xh ^ yh); }
+                    return r;
+                };
+                auto applyF32 = [&](f32 a, f32 b) -> f32 {
+                    switch (vop) {
+                        case 0x58: return a + b;
+                        case 0x5C: return a - b;
+                        case 0x59: return a * b;
+                        case 0x5E: return a / b;
+                        case 0x5D: return a < b ? a : b;
+                        case 0x5F: return a > b ? a : b;
+                        default: return a;
+                    }
+                };
+                auto applyF64 = [&](f64 a, f64 b) -> f64 {
+                    switch (vop) {
+                        case 0x58: return a + b;
+                        case 0x5C: return a - b;
+                        case 0x59: return a * b;
+                        case 0x5E: return a / b;
+                        case 0x5D: return a < b ? a : b;
+                        case 0x5F: return a > b ? a : b;
+                        default: return a;
+                    }
+                };
+                if (vop == 0x54 || vop == 0x56 || vop == 0x57) {
+                    outLo = applyBitwise(aLo, srcLo);
+                    if (vL) outHi = applyBitwise(aHi, srcHi);
+                } else if (pp == 2) { // scalar SS
+                    outLo = aLo;
+                    outLo.setF32At(0, applyF32(aLo.f32At(0), srcLo.f32At(0)));
+                } else if (pp == 3) { // scalar SD
+                    outLo = aLo;
+                    outLo.setF64At(0, applyF64(aLo.f64At(0), srcLo.f64At(0)));
+                } else if (pp == 1) { // packed PD
+                    for (int k = 0; k < 2; ++k) outLo.setF64At(k, applyF64(aLo.f64At(k), srcLo.f64At(k)));
+                    if (vL) for (int k = 0; k < 2; ++k) outHi.setF64At(k, applyF64(aHi.f64At(k), srcHi.f64At(k)));
+                } else { // packed PS
+                    for (int k = 0; k < 4; ++k) outLo.setF32At(k, applyF32(aLo.f32At(k), srcLo.f32At(k)));
+                    if (vL) for (int k = 0; k < 4; ++k) outHi.setF32At(k, applyF32(aHi.f32At(k), srcHi.f32At(k)));
+                }
+                state_.xmm[dst] = outLo;
+                state_.ymmHi[dst] = vL ? outHi : XmmReg{};
+                state_.rip = ripStart + pos;
+                return StepOutcome::Ok;
+            }
+        }
+        fault("Unsupported VEX/AVX instruction");
+        return StepOutcome::Fault;
     }
 
     // ---- Fast single-byte ops ----

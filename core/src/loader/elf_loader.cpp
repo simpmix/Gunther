@@ -187,6 +187,7 @@ Result<std::vector<u8>> unwrapSelfIfNeeded(const u8* data, std::size_t size, boo
     u64 phOff = readLE64(data + elfHeaderOff + 32);
     u16 phEntSize = readLE16(data + elfHeaderOff + 54);
     u16 phNum = readLE16(data + elfHeaderOff + 56);
+    constexpr u64 kMaxSelfImageBytes = 1024ULL * 1024ULL * 1024ULL; // 1 GiB
     if (phEntSize < 56 || phNum > 256 || phOff > size - elfHeaderOff ||
         static_cast<u64>(phNum) * phEntSize > (size - elfHeaderOff - phOff)) {
         return Result<std::vector<u8>>::failure("SELF embedded ELF program headers out of bounds");
@@ -206,14 +207,14 @@ Result<std::vector<u8>> unwrapSelfIfNeeded(const u8* data, std::size_t size, boo
         phs[i].memsz = readLE64(p + 40);
         phs[i].align = readLE64(p + 48);
         if (phs[i].filesz > 0) {
-            if (phs[i].offset > 256u * 1024u * 1024u || phs[i].filesz > 256u * 1024u * 1024u) {
-                return Result<std::vector<u8>>::failure("Unwrapped SELF segment exceeds 256 MiB limit");
+            if (phs[i].offset > kMaxSelfImageBytes || phs[i].filesz > kMaxSelfImageBytes) {
+                return Result<std::vector<u8>>::failure("Unwrapped SELF segment exceeds 1 GiB limit");
             }
             maxEnd = std::max<std::size_t>(maxEnd, static_cast<std::size_t>(phs[i].offset + phs[i].filesz));
         }
     }
-    if (maxEnd > 256u * 1024u * 1024u) {
-        return Result<std::vector<u8>>::failure("Unwrapped SELF exceeds 256 MiB limit");
+    if (maxEnd > kMaxSelfImageBytes) {
+        return Result<std::vector<u8>>::failure("Unwrapped SELF exceeds 1 GiB limit");
     }
 
     std::vector<u8> elf(maxEnd, 0);
@@ -344,7 +345,7 @@ ElfInspection inspectElfOrSelf(const u8* data, std::size_t size) {
         }
         if (okStr && okSym && okJmp && pd.pltRelSz > 0) {
             std::size_t nrel = static_cast<std::size_t>(pd.pltRelSz / 24u);
-            for (std::size_t i = 0; i < nrel && i < 2048; ++i) {
+            for (std::size_t i = 0; i < nrel && i < 65536; ++i) {
                 std::size_t roff = jmpOff + i * 24;
                 if (roff + 24 > elf.size()) break;
                 u64 info = readLE64(elf.data() + roff + 8);
@@ -420,8 +421,8 @@ Result<LoadedModule> loadElfIntoMemory(const u8* data, std::size_t size,
         mod.programHeaders.push_back(ph);
 
         if (ph.type == kPtLoad && ph.memsz > 0) {
-            if (ph.vaddr + ph.memsz < ph.vaddr || ph.memsz > 512ULL * 1024ULL * 1024ULL) {
-                return Result<LoadedModule>::failure("ELF PT_LOAD segment size overflow or exceeds 512 MiB");
+            if (ph.vaddr + ph.memsz < ph.vaddr || ph.memsz > 2048ULL * 1024ULL * 1024ULL) {
+                return Result<LoadedModule>::failure("ELF PT_LOAD segment size overflow or exceeds 2 GiB");
             }
             if (ph.filesz > ph.memsz) {
                 return Result<LoadedModule>::failure("ELF PT_LOAD filesz exceeds memsz");
@@ -442,8 +443,8 @@ Result<LoadedModule> loadElfIntoMemory(const u8* data, std::size_t size,
     if (minVaddr == ~0ULL || maxVaddr <= minVaddr) {
         return Result<LoadedModule>::failure("ELF contains no loadable PT_LOAD segments");
     }
-    if (maxVaddr - minVaddr > 512ULL * 1024ULL * 1024ULL) {
-        return Result<LoadedModule>::failure("ELF virtual image span exceeds 512 MiB limit");
+    if (maxVaddr - minVaddr > 2048ULL * 1024ULL * 1024ULL) {
+        return Result<LoadedModule>::failure("ELF virtual image span exceeds 2 GiB limit");
     }
 
     // ET_DYN (PIE / Orbis eboot.bin) gets biased by defaultBase; ET_EXEC uses absolute vaddrs (biased only if 0)

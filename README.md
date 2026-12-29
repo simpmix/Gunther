@@ -5,7 +5,7 @@
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v6.1.0-000000)
+![Version](https://img.shields.io/badge/release-v7.0.0-000000)
 ![APK Size](https://img.shields.io/badge/APK%20size-3.65%20MiB-18181B)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
@@ -53,7 +53,13 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layout, `.gstate` v2
 
 ---
 
-## Features & Highlights (`v6.1.0`)
+## Features & Highlights (`v7.0.0`)
+
+### Project Valkyrie Foundation (`v6.1.0` → `v7.0.0`)
+- **Multi-Module PRX `DynamicLinker` & `OrbisArena`:** Auto-loads `/app0/sce_module/*.prx` / `*.sprx`, adds module-scoped NIDs, weak/strong symbol precedence, `PT_SCE_RELRO`, TLS `DTV`, 64-bit `IFileStream`, dynamic RAM-scaled direct memory pool (up to `5.375 GiB` with `memfd` aliasing on Android/Linux), and epoch-based `DirtyPageTracker`.
+- **AMD Jaguar `AVX1` & `Gunther-DynIR` AArch64 JIT Foundation:** Adds `VEX` (`0xC4`/`0xC5`) 128/256-bit AVX1 decoding, `CPUID` Jaguar AVX1/XSAVE/BMI1/LZCNT, `XGETBV`, live x86-64 → typed SSA `IrBlock` lifter, lazy dead-`RFLAGS` optimizer, clean-room ARMv8-A/NEON emitter, and W^X `AArch64JitBackend` with Fastmem lowering, SMC invalidation, and `.gjit` profile persistence.
+- **Direct GCN 1.1 → SPIR-V 1.3 Compiler, Detiler & BCn Decoder:** Zero-dependency binary SPIR-V 1.3 emitter (VS/PS/CS + structured `OpSelectionMerge`/`OpBranchConditional` + `.gshc` disk cache), `V#`/`T#`/`S#` descriptors, Sea Islands `Thin1D`/`Thin2D` Morton detiler, and BC1–BC5/BC7 Mode 6 → `RGBA8888` decoder.
+- **30 Orbis HLE Modules, ATRAC9 Parser & Android Platform Helpers:** Expands to 30 HLE modules (300+ symbols, adding `libSceAjm`, `libSceVideodec`, `libSceAvPlayer`, `libSceFiber`, `libSceImeDialog`, `libSceSaveDataDialog`, `libSceNpTrophy`, `libSceNet`/`NetCtl`/`Http`/`Ssl`, `libSceRandom`, `libSceDiscMap`, `libSceAudio3d`), ATRAC9 config parser + 7.1→stereo downmixer, `ThermalGovernor.kt` (ADPF), and `ControllerManager.kt` (gyro/accel + rumble).
 
 ### Real Gaming & Engine Upgrades (`v6.0.0` → `v6.1.0`)
 - **Cooperative Guest Multi-Threading (`GuestThread` / `Emulator::stepScheduler`):** Real `scePthreadCreate`/`Join`/`Detach`/`Exit`/`Once`/`Rename`, blocking mutexes (`Lock`/`Trylock`/`Unlock`), condvars (`Wait`/`Timedwait`/`Signal`/`Broadcast`), semaphores (`sceKernel*Sema`), and event flags (`sceKernel*EventFlag`) with per-thread stacks & TLS (`fs:[0]`).

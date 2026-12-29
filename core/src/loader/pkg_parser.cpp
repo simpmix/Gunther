@@ -182,7 +182,7 @@ Result<u32> extractFakePkgToDir(const std::string& pkgPath, const std::string& o
         if (e.id == 0x0001 || e.id == 0x0010 || e.id == 0x0020 || e.id == 0x0080 || e.id == 0x0100 || e.id == 0x0200) {
             continue;
         }
-        if (static_cast<u64>(e.offset) + e.size > info.totalFileSize || e.size > 256u * 1024u * 1024u) {
+        if (static_cast<u64>(e.offset) + e.size > info.totalFileSize) {
             continue;
         }
         std::string rel = sanitizePkgRelPath(e.name);
@@ -196,14 +196,14 @@ Result<u32> extractFakePkgToDir(const std::string& pkgPath, const std::string& o
         std::ofstream ofs(dstPath, std::ios::binary | std::ios::trunc);
         if (!ofs) continue;
         ifs.seekg(static_cast<std::streamoff>(e.offset));
-        u32 rem = e.size;
+        u64 rem = e.size;
         while (rem > 0) {
-            std::size_t n = std::min<std::size_t>(rem, chunk.size());
+            std::size_t n = static_cast<std::size_t>(std::min<u64>(rem, chunk.size()));
             ifs.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(n));
             std::streamsize got = ifs.gcount();
             if (got <= 0) break;
             ofs.write(reinterpret_cast<const char*>(chunk.data()), got);
-            rem -= static_cast<u32>(got);
+            rem -= static_cast<u64>(got);
         }
         ofs.close();
         extracted++;

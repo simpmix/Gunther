@@ -1,5 +1,17 @@
 # Changelog
 
+## [7.0.0] - 2026-12-29 — Project Valkyrie Foundation (DynIR JIT, SPIR-V 1.3, OrbisArena, PRX Linker & 30 HLE Modules)
+
+### Added & Upgraded
+- **Host VM & Streaming I/O (`host_vm.h/cpp`, `file_stream.h/cpp`):** Cross-platform `PhysicalPool` (`memfd_create` / ashmem / pagefile aliasing), Android W^X-safe `JitArena` (dual-view `memfd` RW+RX with RW→RX flip fallback), fault handler hook (`SIGSEGV`/`SIGBUS`/VEH), dynamic host RAM budgeting, big.LITTLE core affinity hints, and 64-bit random-access `IFileStream` (`LocalFileStream::fromOwnedFd` for Android SAF).
+- **Unified Memory Arena (`orbis_arena.h/cpp`, `memory_manager.h/cpp`):** Dual-mode `OrbisArena` scaling direct memory up to `5.375 GiB` (based on host RAM), zero-copy virtual aliasing on Android/Linux, `guestBase()` Fastmem pointer, and epoch-based `DirtyPageTracker`. Lifted ELF/SELF/fPKG limits (`256 MiB → 1 GiB`, image span `512 MiB → 2 GiB`, `DT_INIT_ARRAY` `64 → 4096`) and added `RewindBuffer` auto-bypass above `64 MiB`.
+- **Multi-Module PRX Dynamic Linker (`dynamic_linker.h/cpp`, `emulator.cpp`, `hle_registry.h/cpp`):** Auto-discovers and links `/app0/sce_module/*.prx` / `*.sprx` inside `Emulator::loadGameDirectory()`, adds weak/strong symbol precedence, full `R_X86_64_{PC32,DTPMOD64,DTPOFF64,TPOFF64,IRELATIVE}` relocations, `PT_SCE_RELRO` protection, TLS `DTV` allocation, and module-scoped NID resolution (`byModuleAndKey_`).
+- **AMD Jaguar ISA (`AVX1`) & `Gunther-DynIR` AArch64 JIT (`cpu/jit/`):** Added `ymmHi[16]`, x87 state, `xcr0`, Jaguar `CPUID` (`AVX1`, `XSAVE`, `OSXSAVE`, `MOVBE`, `POPCNT`, `BMI1`, `LZCNT`), `XGETBV`, `RDTSCP`, **2-byte (`0xC5`) & 3-byte (`0xC4`) VEX AVX1 decoding**, live **`x86_lifter`** (`MOV`/`ALU`/`TEST` no-writeback/`SSE`/`JMP`/`Jcc` → typed SSA `IrBlock`), **`ir_optimizer`** (constant folding, algebraic rules, reverse lazy dead-`RFLAGS` elimination, DCE), clean-room **AArch64/NEON machine-code emitter**, and W^X `AArch64JitBackend` with Fastmem lowering, exact SMC page invalidation, and `.gjit` profile persistence.
+- **GPU Descriptors, Direct SPIR-V 1.3 Compiler, Detiler & BCn Decoder (`gpu/`):** Added `V#`/`T#`/`S#` descriptors, `IGpuBackend`, clean-room **GCN 1.1 → Binary SPIR-V 1.3 compiler** (VS/PS/CS + structured `OpSelectionMerge`/`OpBranchConditional` for `s_cbranch_*` + `v_subrev_f32` + persistent `.gshc` disk cache), Sea Islands `Thin1D`/`Thin2D` Morton/bank-swizzle detiler & tiler, and BC1–BC5 + BC7 Mode 6 → `RGBA8888` decoder.
+- **ATRAC9 Audio & 30 Orbis HLE Modules (`atrac9_decoder.h/cpp`, `libSceGameModules.cpp`):** Added ATRAC9 32-bit header parser, 5.1/7.1 → stereo downmixer, and 14 new modules (`libSceAjm`, `libSceVideodec`, `libSceAvPlayer`, `libSceFiber`, `libSceImeDialog`, `libSceSaveDataDialog`, `libSceNpTrophy`, `libSceNet`, `libSceNetCtl`, `libSceHttp`, `libSceSsl`, `libSceRandom`, `libSceDiscMap`, `libSceAudio3d`).
+- **Android Platform Helpers (`app/src/main/java/com/gunther/ps4emu/platform/`):** Added `ThermalGovernor.kt` (Android `getThermalHeadroom()` + ADPF `PerformanceHintManager`), `ControllerManager.kt` (6-axis gyro/accelerometer + dual-motor `Vibrator` rumble), and `VIBRATE` permission.
+- **CI & Verification:** Added `spirv-tools` to `.github/workflows/build.yml` and 29 new `testProjectValkyrie()` checks (**`138/138` host tests passing**, `0` failures).
+
 ## [6.1.0] - 2026-12-25 — `DT_INIT_ARRAY`, `.gstate` v3, Bilinear Sprites, `qsort`/`bsearch` & Enemy Fire
 
 ### Added & Improved
