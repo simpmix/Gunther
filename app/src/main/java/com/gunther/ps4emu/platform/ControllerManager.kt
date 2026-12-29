@@ -43,10 +43,11 @@ class ControllerManager(
     }
 
     fun applyRumble(largeMotor: Int, smallMotor: Int, durationMs: Long = 90L) {
+        val vib = vibrator ?: return
         val strength = ((largeMotor * 0.7f + smallMotor * 0.3f).toInt()).coerceIn(0, 255)
-        if (strength < 8 || vibrator == null || !vibrator.hasVibrator()) return
+        if (strength < 8 || !vib.hasVibrator()) return
         runCatching {
-            vibrator.vibrate(VibrationEffect.createOneShot(durationMs, strength))
+            vib.vibrate(VibrationEffect.createOneShot(durationMs, strength))
         }
     }
 

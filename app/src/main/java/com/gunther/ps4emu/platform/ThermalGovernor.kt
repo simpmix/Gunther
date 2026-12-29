@@ -21,11 +21,12 @@ class ThermalGovernor(context: Context) {
     private var currentScale: Float = 1.0f
 
     fun startSession(targetFps: Int, renderThreadIds: IntArray) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hintManager != null && renderThreadIds.isNotEmpty()) {
+        val hm = hintManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && renderThreadIds.isNotEmpty()) {
             val targetNs = (1_000_000_000L / targetFps.coerceIn(15, 120))
             runCatching {
                 hintSession?.close()
-                hintSession = hintManager.createHintSession(renderThreadIds, targetNs)
+                hintSession = hm.createHintSession(renderThreadIds, targetNs)
             }
         }
     }
@@ -41,8 +42,9 @@ class ThermalGovernor(context: Context) {
      * based on predictive thermal headroom over the next 10 seconds.
      */
     fun sampleRecommendedScale(aggressive: Boolean = false): Float {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && powerManager != null) {
-            val headroom = runCatching { powerManager.getThermalHeadroom(10) }.getOrDefault(Float.NaN)
+        val pm = powerManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && pm != null) {
+            val headroom = runCatching { pm.getThermalHeadroom(10) }.getOrDefault(Float.NaN)
             if (headroom.isFinite()) {
                 currentScale = when {
                     headroom >= 0.98f -> 0.50f
