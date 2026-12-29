@@ -77,7 +77,11 @@ HostArchProfile probeProfile() {
 }
 
 #if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__clang__)
 __attribute__((target("crc")))
+#else
+__attribute__((target("+crc")))
+#endif
 u32 crc32cArmv8(u32 seed, const u8* data, std::size_t size) {
     u32 c = ~seed;
     std::size_t i = 0;
