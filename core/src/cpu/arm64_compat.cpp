@@ -84,17 +84,29 @@ u32 crc32cArmv8(u32 seed, const u8* data, std::size_t size) {
     while (i + 8 <= size) {
         u64 q = 0;
         std::memcpy(&q, data + i, 8);
+#if defined(__clang__)
         c = __builtin_arm_crc32cd(c, q);
+#else
+        c = __builtin_aarch64_crc32cx(c, q);
+#endif
         i += 8;
     }
     while (i + 4 <= size) {
         u32 d = 0;
         std::memcpy(&d, data + i, 4);
+#if defined(__clang__)
         c = __builtin_arm_crc32cw(c, d);
+#else
+        c = __builtin_aarch64_crc32cw(c, d);
+#endif
         i += 4;
     }
     while (i < size) {
+#if defined(__clang__)
         c = __builtin_arm_crc32cb(c, data[i++]);
+#else
+        c = __builtin_aarch64_crc32cb(c, data[i++]);
+#endif
     }
     return ~c;
 }
