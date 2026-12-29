@@ -1,0 +1,85 @@
+#pragma once
+
+#include "gunther/common/types.h"
+#include "gunther/gpu/gpu_backend.h"
+#include "gunther/gpu/shader_recompiler/gcn_spirv_compiler.h"
+
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace gunther {
+class MemoryManager;
+}
+
+namespace gunther::gpu {
+
+struct PipelineKey {
+    u64 vsHash = 0;
+    u64 psHash = 0;
+    u32 blendMode = 0;
+    u32 cullMode = 0;
+    u32 depthControl = 0;
+    u32 primitiveType = 4;
+
+    bool operator==(const PipelineKey& o) const {
+        return vsHash == o.vsHash && psHash == o.psHash &&
+               blendMode == o.blendMode && cullMode == o.cullMode &&
+               depthControl == o.depthControl && primitiveType == o.primitiveType;
+    }
+};
+
+struct PipelineKeyHash {
+    std::size_t operator()(const PipelineKey& k) const {
+        u64 h = k.vsHash ^ (k.psHash * 0x9E3779B97F4A7C15ULL);
+        h ^= (static_cast<u64>(k.blendMode) << 0) |
+             (static_cast<u64>(k.cullMode) << 8) |
+             (static_cast<u64>(k.depthControl) << 16) |
+             (static_cast<u64>(k.primitiveType) << 24);
+        return static_cast<std::size_t>(h ^ (h >> 33));
+    }
+};
+
+// Liverpool-VK hardware GPU pipeline backend.
+// Routes real GCN 1.1 VS/PS/CS draws & compute dispatches through Gunther's clean-room
+// SPIR-V 1.3 recompiler, persistent .gshc cache, pipeline key cache, and (when attached on
+// Android/Vulkan) live VkShaderModule / VkPipeline execution.
+class LiverpoolVkBackend final : public IGpuBackend {
+public:
+    explicit LiverpoolVkBackend(MemoryManager& mem);
+
+    BackendKind kind() const override { return BackendKind::VulkanHw; }
+    void reset() override;
+    void setResolutionScale(f32 scale) override;
+    bool executeDraw(const DrawCallState& draw) override;
+    bool executeCompute(const ComputeDispatchState& dispatch) override;
+    void flushAndSync() override;
+    GpuBackendStats backendStats() const override;
+
+    // Persistent shader cache integration (.gshc)
+    bool loadShaderCache(const std::string& path);
+    bool saveShaderCache(const std::string& path) const;
+
+    // Optional native Vulkan hook for creating real VkShaderModules / VkPipelines on device
+    using CompilePipelineHook = bool (*)(const PipelineKey& key,
+                                         const shader::CompiledSpirvShader& vs,
+                                         const shader::CompiledSpirvShader& ps,
+                                         void* userData);
+    void setPipelineHook(CompilePipelineHook hook, void* userData);
+
+    std::size_t cachedPipelineCount() const;
+    std::size_t cachedShaderCount() const;
+
+private:
+    const shader::CompiledSpirvShader* getOrCompileStage(VAddr pgmAddr, shader::SpvStage stage);
+
+    MemoryManager& mem_;
+    mutable std::mutex mutex_;
+    shader::PersistentShaderCache shaderCache_;
+    std::unordered_map<PipelineKey, bool, PipelineKeyHash> pipelineCache_;
+    CompilePipelineHook pipelineHook_ = nullptr;
+    void* hookUser_ = nullptr;
+    GpuBackendStats stats_{};
+};
+
+} // namespace gunther::gpu

@@ -5,7 +5,7 @@
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v7.0.0-000000)
+![Version](https://img.shields.io/badge/release-v7.1.0-000000)
 ![APK Size](https://img.shields.io/badge/APK%20size-3.65%20MiB-18181B)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)

@@ -107,9 +107,10 @@ CompiledSpirvShader compileGcnToSpirv(const u8* code, std::size_t sizeBytes, Spv
             }
         }
         SpvId sampledImgVar = 0;
+        SpvId sImgTy = 0;
         if (usesTex) {
             SpvId imgTy = spv.typeImage2D(f32Ty, false);
-            SpvId sImgTy = spv.typeSampledImage(imgTy);
+            sImgTy = spv.typeSampledImage(imgTy);
             SpvId sImgPtrTy = spv.typePointer(SpvStorageClass::UniformConstant, sImgTy);
             sampledImgVar = spv.addVariable(sImgPtrTy, SpvStorageClass::UniformConstant);
             spv.decorateBinding(sampledImgVar, 0, 0);
@@ -182,8 +183,6 @@ CompiledSpirvShader compileGcnToSpirv(const u8* code, std::size_t sizeBytes, Spv
             spv.emitCompositeConstruct(v4fTy, finalColor, {accX, accY, accZ, accW});
         }
         if (sampledImgVar != 0) {
-            SpvId imgTy = spv.typeImage2D(f32Ty, false);
-            SpvId sImgTy = spv.typeSampledImage(imgTy);
             SpvId simg = spv.allocId();
             spv.emitLoad(sImgTy, simg, sampledImgVar);
             SpvId uv = spv.allocId();

@@ -18,8 +18,35 @@ jobs:
         run: |
           cmake -S core -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DGUNTHER_BUILD_TESTS=ON
           cmake --build build-host --parallel
-      - name: Run unit, integration & benchmark tests
-        run: ./build-host/gunther_tests app/src/main/assets/homebrew
+      - name: Run unit, integration & benchmark tests + dump SPIR-V
+        run: |
+          mkdir -p spv_out
+          ./build-host/gunther_tests app/src/main/assets/homebrew --dump-spirv spv_out
+      - name: Validate every emitted SPIR-V 1.3 shader with spirv-val
+        run: |
+          for f in spv_out/*.spv; do
+            echo "Validating $f"
+            spirv-val --target-env vulkan1.1 "$f"
+          done
+
+  arm64-jit-qemu:
+    name: Real ARM64 Cross-Compile & QEMU JIT Execution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install AArch64 cross-compiler & QEMU user-mode emulator
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++-aarch64-linux-gnu qemu-user
+      - name: Cross-compile Gunther core tests for AArch64
+        run: |
+          cmake -S core -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DGUNTHER_BUILD_TESTS=ON
+          cmake --build build-arm64 --parallel
+      - name: Execute real AArch64 JIT machine code via QEMU
+        env:
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+        run: qemu-aarch64 ./build-arm64/gunther_tests app/src/main/assets/homebrew
 
   android-apk:
     name: Build Android APK

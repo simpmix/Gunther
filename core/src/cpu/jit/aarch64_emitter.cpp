@@ -236,7 +236,7 @@ void AArch64Emitter::vsub4s(u8 vd, u8 vn, u8 vm) { emitWord(0x6EA08400u | ((vm &
 void AArch64Emitter::emitPrologue() {
     // AAPCS64 trampoline signature: u64 (*fn)(CpuState* x0, u8* memBase x1, u64 fuel x2)
     stpPre(kFp, kLr, kSp, -16);
-    movReg(kFp, kSp);
+    addImm(kFp, kSp, 0, true); // MOV X29, SP (ORR uses XZR for reg 31; ADD imm uses SP!)
     stpPre(26, 27, kSp, -16);
     stpPre(28, 19, kSp, -16);
     movReg(kRegCpuState, 0);

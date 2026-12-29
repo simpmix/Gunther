@@ -28,6 +28,7 @@ set(GUNTHER_CORE_SOURCES
     src/cpu/jit/aarch64_emitter.cpp
     src/cpu/jit/aarch64_jit.cpp
     src/gpu/liverpool_gpu.cpp
+    src/gpu/vulkan_gpu_backend.cpp
     src/gpu/gcn_decoder.cpp
     src/gpu/texture_cache/gcn_tiling.cpp
     src/gpu/texture_cache/bcn_decoder.cpp

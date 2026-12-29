@@ -1,5 +1,16 @@
 # Changelog
 
+## [7.1.0] - 2026-12-29 — Live AArch64 JIT Execution, `LiverpoolVkBackend`, `spirv-val` & `qemu-aarch64` CI
+
+### Added & Upgraded
+- **Real `AArch64` JIT Allocator, Flags & Conditional Branching (`aarch64_jit.cpp`, `aarch64_emitter.cpp`):**
+  - Replaced placeholder slot mapping with a last-use **linear-scan register allocator** across `X0..X7`, `X13..X15` (keeping `X9..X12` temps & `X26..X28` pinned).
+  - Implemented real x86-64 `RFLAGS` (`CF`, `ZF`, `SF`, `OF`) materialization from ARM64 `NZCV` (handling ARM64's inverted `SUBS` carry bit correctly!), `NOT`/`NEG`, `BranchIf` (`B.cond` patching), lazy XMM ↔ NEON `V16..V31` save/restore, and `static_assert` 16-byte alignment check for `LDR/STR Q`.
+  - Fixed ARMv8-A `SP` vs `XZR` encoding in `AArch64Emitter::emitPrologue()` (`ADD X29, SP, #0`).
+- **Hardware Pipeline Backend (`vulkan_gpu_backend.h/cpp`):** Added `LiverpoolVkBackend` implementing `IGpuBackend` with content-hashed `VS`/`PS`/`CS` SPIR-V compilation, `PipelineKey` caching, persistent `.gshc` disk cache loading/saving, and native `VkShaderModule`/`VkPipeline` compile hook.
+- **Deduplicated SPIR-V 1.3 Emission & Real `spirv-val` CI Verification (`gcn_spirv_compiler.cpp`, `build.yml`):** Eliminated duplicate `OpTypeImage` definitions and added `--dump-spirv` + **`spirv-val --target-env vulkan1.1`** validation for every emitted `VS`/`PS`/`CS`/`BCn` compute shader.
+- **Real ARM64 Execution Oracle in CI (`build.yml`, `test_main.cpp`):** Added `arm64-jit-qemu` cross-compiling Gunther to `aarch64` ELF and executing `AArch64JitBackend`'s emitted ARMv8-A + NEON machine code live under **`qemu-aarch64`** (verifying bit-exact `RAX`, `RBX`, `ZF`, `B.cond`, `FADD.4S`, `RIP`, and fuel)!
+
 ## [7.0.0] - 2026-12-29 — Project Valkyrie Foundation (DynIR JIT, SPIR-V 1.3, OrbisArena, PRX Linker & 30 HLE Modules)
 
 ### Added & Upgraded

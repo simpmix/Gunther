@@ -12,6 +12,7 @@
 #include "gunther/gpu/gcn_decoder.h"
 #include "gunther/gpu/gcn_descriptors.h"
 #include "gunther/gpu/gpu_backend.h"
+#include "gunther/gpu/vulkan_gpu_backend.h"
 #include "gunther/gpu/shader_recompiler/gcn_spirv_compiler.h"
 #include "gunther/gpu/texture_cache/bcn_decoder.h"
 #include "gunther/gpu/texture_cache/bcn_vk_shaders.h"
@@ -1778,10 +1779,119 @@ void testProjectValkyrie() {
         CHECK(std::fabs(snap.accelX - 0.5f) < 1e-5f && std::fabs(snap.gyroZ - 0.3f) < 1e-5f,
               "PadState stores 6-axis gyro/accelerometer motion samples");
     }
+
+    // 15. LiverpoolVkBackend end-to-end VS/PS/CS pipeline cache + hook + .gshc persistence
+    {
+        MemoryManager mm;
+        mm.mapRegion(0x600000, 0x2000, MemProt::RW, "gcn_pgm");
+        const u32 vsCode[] = { 0xBF810000u };
+        const u32 psCode[] = {
+            (3u << 25) | (2u << 17) | (1u << 9) | (256u + 0u), // v_add_f32 v2, v0, v1
+            0xF800080Fu, 0x00000202u,
+            0xBF810000u,
+        };
+        const u32 csCode[] = { 0xBF8A0000u, 0xBF810000u };
+        mm.writeBytes(0x600000, vsCode, sizeof(vsCode));
+        mm.writeBytes(0x600400, psCode, sizeof(psCode));
+        mm.writeBytes(0x600800, csCode, sizeof(csCode));
+
+        gpu::LiverpoolVkBackend vk(mm);
+        int hookCalls = 0;
+        vk.setPipelineHook([](const gpu::PipelineKey&, const shader::CompiledSpirvShader& vs,
+                              const shader::CompiledSpirvShader& ps, void* ud) -> bool {
+            if (!vs.valid || !ps.valid) return false;
+            (*static_cast<int*>(ud))++;
+            return true;
+        }, &hookCalls);
+
+        gpu::DrawCallState draw{};
+        draw.vsPgmAddr = 0x600000;
+        draw.psPgmAddr = 0x600400;
+        draw.vertexOrIndexCount = 3;
+        bool d1 = vk.executeDraw(draw);
+        bool d2 = vk.executeDraw(draw); // Must hit pipeline + shader cache!
+        gpu::ComputeDispatchState cd{0x600800, 4, 2, 1};
+        bool c1 = vk.executeCompute(cd);
+        CHECK(d1 && d2 && c1 && hookCalls == 1 && vk.cachedPipelineCount() == 1 && vk.cachedShaderCount() == 3,
+              "LiverpoolVkBackend compiled & cached VS/PS/CS pipelines (hook fired once on repeat draw)");
+    }
+
+    // 16. REAL Native AArch64 Hardware/QEMU JIT Execution Test!
+#if defined(__aarch64__)
+    {
+        std::cout << "[test] Executing LIVE AArch64 JIT machine code on native ARM64/QEMU!\n";
+        MemoryManager mm;
+        mm.mapRegion(0x404000, 0x1000, MemProt::RWX, "jit_arm64");
+        const u8 guest[] = {
+            0xB8, 0x0A, 0x00, 0x00, 0x00, // mov eax, 10
+            0x83, 0xC0, 0x20,             // add eax, 32  (42)
+            0xC1, 0xE0, 0x01,             // shl eax, 1   (84)
+            0xF7, 0xDB,                   // neg ebx      (was 10 -> 0xFFFFFFF6)
+            0x0F, 0x58, 0xD1,             // addps xmm2, xmm1
+            0x83, 0xF8, 0x54,             // cmp eax, 84  (ZF=1)
+            0x75, 0x10,                   // jne +16 (must NOT be taken!)
+        };
+        mm.writeBytes(0x404000, guest, sizeof(guest));
+        auto blk = jit::liftX86BlockToIr(mm, 0x404000, 32);
+        jit::AArch64JitBackend armJit(mm);
+        CHECK(armJit.init(1024 * 1024, false), "ARM64 W^X JitArena allocated");
+        const auto* compiled = armJit.compileIrBlock(blk, 1);
+        CHECK(compiled != nullptr, "ARM64 JIT compiled live guest block");
+        CpuState st{};
+        st.reset();
+        st.rip = 0x404000;
+        st.gpr[RBX] = 10;
+        for (int k = 0; k < 4; ++k) {
+            st.xmm[1].setF32At(k, 2.5f);
+            st.xmm[2].setF32At(k, static_cast<f32>(k + 1));
+        }
+        u64 remFuel = armJit.execute(compiled, st, 100);
+        bool vecOk = std::fabs(st.xmm[2].f32At(0) - 3.5f) < 1e-5f &&
+                     std::fabs(st.xmm[2].f32At(3) - 6.5f) < 1e-5f;
+        if (!(remFuel == 93 && st.gpr[RAX] == 84 && st.gpr[RBX] == 0xFFFFFFF6ULL &&
+              st.flag(RFlags::ZF) && st.rip == blk.fallthroughTarget && vecOk)) {
+            std::cout << "  [arm64-diag] fuel=" << remFuel << " RAX=" << st.gpr[RAX]
+                      << " RBX=" << st.gpr[RBX] << " ZF=" << st.flag(RFlags::ZF)
+                      << " RIP=" << toHex(st.rip) << " exp=" << toHex(blk.fallthroughTarget)
+                      << " xmm2[0]=" << st.xmm[2].f32At(0) << " xmm2[3]=" << st.xmm[2].f32At(3) << "\n";
+        }
+        CHECK(remFuel == 93 && st.gpr[RAX] == 84 && st.gpr[RBX] == 0xFFFFFFF6ULL &&
+              st.flag(RFlags::ZF) && st.rip == blk.fallthroughTarget && vecOk,
+              "LIVE AArch64/NEON JIT executed bit-exact GPRs, RFLAGS(ZF), B.cond, XMM(FADD.4S), RIP & fuel!");
+    }
+#endif
+}
+
+void dumpSpirvForValidation(const std::string& outDir) {
+    namespace fs = std::filesystem;
+    fs::create_directories(outDir);
+    auto writeSpv = [&](const std::string& name, const std::vector<u32>& words) {
+        std::ofstream ofs(fs::path(outDir) / name, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 4));
+    };
+    const u32 vsCode[] = { 0xBF810000u };
+    const u32 psCode[] = {
+        (3u << 25) | (2u << 17) | (1u << 9) | (256u + 0u),
+        0x7E040200u | (41u << 9),
+        0xBF840001u,
+        0xF800080Fu, 0x00000202u,
+        0xBF810000u,
+    };
+    const u32 csCode[] = { 0xBF8A0000u, 0xBF810000u };
+    writeSpv("valkyrie_vs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(vsCode), sizeof(vsCode), shader::SpvStage::Vertex).spirv);
+    writeSpv("valkyrie_ps.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psCode), sizeof(psCode), shader::SpvStage::Fragment).spirv);
+    writeSpv("valkyrie_cs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csCode), sizeof(csCode), shader::SpvStage::GLCompute).spirv);
+    writeSpv("valkyrie_bcn_compute.spv", gcn::buildBcnDecompressComputeSpirv());
+    std::cout << "[spv] Dumped 4 SPIR-V 1.3 modules to " << outDir << "\n";
 }
 
 int main(int argc, char** argv) {
     std::string assetsDir = (argc > 1) ? argv[1] : "../app/src/main/assets/homebrew";
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--dump-spirv") {
+            dumpSpirvForValidation(argv[i + 1]);
+        }
+    }
     testNidComputation();
     testMemoryManager();
     testCpuExecutionAndSse();
