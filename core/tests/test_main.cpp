@@ -1044,6 +1044,7 @@ static void testReviewRegressionsAndEdgeCases(const std::string& assetsDir) {
         MemoryManager fmem;
         X86_64Cpu fcpu(fmem);
         fcpu.setDecodeCacheEnabled(true);
+        fcpu.setJitEnabled(false); // Test Tier-0 peephole fusion directly (otherwise ARM64 Tier-1 JIT promotes this loop at hit 16!)
         fmem.mapRegion(0x400000, 0x4000, MemProt::RWX, "fusion");
         // mov ecx, 1000; xor eax, eax; loop: add eax, ecx; sub ecx, 1; jne loop; hlt
         const u8 fcode[] = {
