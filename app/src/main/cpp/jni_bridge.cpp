@@ -136,8 +136,8 @@ struct EngineHolder {
 
     void savePersistentCaches() const {
         if (cacheDir_.empty()) return;
-        vkBackend.saveShaderCache(cacheDir_ + "/gunther_shaders.gshc");
-        renderer.savePipelineCache(cacheDir_ + "/gunther_vk.pcache");
+        vkBackend.saveShaderCacheIfDirty(cacheDir_ + "/gunther_shaders.gshc");
+        renderer.savePipelineCacheIfDirty(cacheDir_ + "/gunther_vk.pcache");
     }
 
     void startPresenter() {
@@ -336,6 +336,7 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeStop(JNIEnv*, jobject) {
 
 JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeReset(JNIEnv*, jobject) {
+    engine().savePersistentCaches();
     engine().emulator.reset();
     engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
 }

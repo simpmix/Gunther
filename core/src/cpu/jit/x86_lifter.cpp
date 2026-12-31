@@ -346,16 +346,28 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             flagsStale = false;
             cfStale = false;
             handled = true;
-        } else if (op == 0x63 && rexW && pos < avail) { // MOVSXD r64, r32
+        } else if (op == 0x63 && rexW && pos < avail) { // MOVSXD r64, r/m32
             u8 modrm = buf[pos];
-            if (((modrm >> 6) & 3u) == 3u) {
+            u8 mod = (modrm >> 6) & 3u;
+            u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+            if (mod == 3u) {
                 pos++;
-                u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
                 u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
                 ValueId v = emitReadGpr(blk, src, 4);
                 ValueId sext = blk.emit({IrOp::SExt, IrType::U64, kInvalidValue, v, kInvalidValue, kInvalidValue, 4, 0, 8});
                 emitWriteGpr(blk, dst, sext, 8);
                 handled = true;
+            } else {
+                ValueId ea = kInvalidValue;
+                if (decodeMemEa(buf, avail, pos, curRip, rexX, rexB, 0, blk, ea)) {
+                    IrInst ld{};
+                    ld.op = IrOp::Load; ld.type = IrType::U32; ld.a = ea; ld.byteSize = 4;
+                    ValueId v = blk.emit(ld);
+                    blk.touchesMemory = true;
+                    ValueId sext = blk.emit({IrOp::SExt, IrType::U64, kInvalidValue, v, kInvalidValue, kInvalidValue, 4, 0, 8});
+                    emitWriteGpr(blk, dst, sext, 8);
+                    handled = true;
+                }
             }
         } else if (op == 0xFF && pos < avail) { // INC / DEC r
             u8 modrm = buf[pos];
@@ -479,16 +491,29 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                     }
                 }
             }
-        } else if (op == 0x85 && pos < avail) { // TEST r, r
+        } else if (op == 0x85 && pos < avail) { // TEST r/m, r
             u8 modrm = buf[pos];
-            if (((modrm >> 6) & 3u) == 3u) {
+            u8 mod = (modrm >> 6) & 3u;
+            u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+            if (mod == 3u) {
                 pos++;
-                u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
                 u8 rm = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
                 emitAluAndFlags(blk, 4 /*AND*/, rm, emitReadGpr(blk, rm, sz), emitReadGpr(blk, r, sz), sz, true /*TEST no writeback*/);
                 flagsStale = false;
                 cfStale = false;
                 handled = true;
+            } else {
+                ValueId ea = kInvalidValue;
+                if (decodeMemEa(buf, avail, pos, curRip, rexX, rexB, 0, blk, ea)) {
+                    IrInst ld{};
+                    ld.op = IrOp::Load; ld.type = sz == 8 ? IrType::U64 : IrType::U32; ld.a = ea; ld.byteSize = sz;
+                    ValueId memVal = blk.emit(ld);
+                    blk.touchesMemory = true;
+                    emitAluAndFlags(blk, 4 /*AND*/, r, memVal, emitReadGpr(blk, r, sz), sz, true /*TEST no writeback*/);
+                    flagsStale = false;
+                    cfStale = false;
+                    handled = true;
+                }
             }
         } else if (op == 0x0F && pos + 1 < avail) { // Two-byte opcodes
             u8 op2 = readU8(buf, pos);
@@ -545,30 +570,58 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 flagsStale = true;
                 handled = true;
             }
-            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && (op2 == 0xB6 || op2 == 0xB7) && ((modrm >> 6) & 3u) == 3u) {
-                // MOVZX r, r8/r16
-                pos++;
+            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && (op2 == 0xB6 || op2 == 0xB7)) {
+                // MOVZX r, r/m8 or r/m16
+                u8 mod = (modrm >> 6) & 3u;
                 u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
-                u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
-                u64 srcBytes = (op2 == 0xB6) ? 1ULL : 2ULL;
-                if (rex || op2 == 0xB7 || src < 4 || src >= 8) {
-                    ValueId v = emitReadGpr(blk, src, sz);
-                    ValueId zext = blk.emit({IrOp::ZExt, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, srcBytes, 0, sz});
-                    emitWriteGpr(blk, dst, zext, sz);
-                    handled = true;
+                u8 srcBytes = (op2 == 0xB6) ? 1u : 2u;
+                if (mod == 3u) {
+                    u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                    if (rex || op2 == 0xB7 || src < 4 || src >= 8) {
+                        pos++;
+                        ValueId v = emitReadGpr(blk, src, sz);
+                        ValueId zext = blk.emit({IrOp::ZExt, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, srcBytes, 0, sz});
+                        emitWriteGpr(blk, dst, zext, sz);
+                        handled = true;
+                    }
+                } else {
+                    ValueId ea = kInvalidValue;
+                    if (decodeMemEa(buf, avail, pos, curRip, rexX, rexB, 0, blk, ea)) {
+                        IrInst ld{};
+                        ld.op = IrOp::Load; ld.type = IrType::U32; ld.a = ea; ld.byteSize = srcBytes;
+                        ValueId v = blk.emit(ld);
+                        blk.touchesMemory = true;
+                        ValueId zext = blk.emit({IrOp::ZExt, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, srcBytes, 0, sz});
+                        emitWriteGpr(blk, dst, zext, sz);
+                        handled = true;
+                    }
                 }
             }
-            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && (op2 == 0xBE || op2 == 0xBF) && ((modrm >> 6) & 3u) == 3u) {
-                // MOVSX r, r8/r16
-                pos++;
+            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && (op2 == 0xBE || op2 == 0xBF)) {
+                // MOVSX r, r/m8 or r/m16
+                u8 mod = (modrm >> 6) & 3u;
                 u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
-                u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
-                u64 srcBytes = (op2 == 0xBE) ? 1ULL : 2ULL;
-                if (rex || op2 == 0xBF || src < 4 || src >= 8) {
-                    ValueId v = emitReadGpr(blk, src, sz);
-                    ValueId sext = blk.emit({IrOp::SExt, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, srcBytes, 0, sz});
-                    emitWriteGpr(blk, dst, sext, sz);
-                    handled = true;
+                u8 srcBytes = (op2 == 0xBE) ? 1u : 2u;
+                if (mod == 3u) {
+                    u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                    if (rex || op2 == 0xBF || src < 4 || src >= 8) {
+                        pos++;
+                        ValueId v = emitReadGpr(blk, src, sz);
+                        ValueId sext = blk.emit({IrOp::SExt, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, srcBytes, 0, sz});
+                        emitWriteGpr(blk, dst, sext, sz);
+                        handled = true;
+                    }
+                } else {
+                    ValueId ea = kInvalidValue;
+                    if (decodeMemEa(buf, avail, pos, curRip, rexX, rexB, 0, blk, ea)) {
+                        IrInst ld{};
+                        ld.op = IrOp::Load; ld.type = IrType::U32; ld.a = ea; ld.byteSize = srcBytes;
+                        ValueId v = blk.emit(ld);
+                        blk.touchesMemory = true;
+                        ValueId sext = blk.emit({IrOp::SExt, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, srcBytes, 0, sz});
+                        emitWriteGpr(blk, dst, sext, sz);
+                        handled = true;
+                    }
                 }
             }
             if (!handled && (!op66 || rexW) && !repF3 && !repF2 && op2 >= 0x40 && op2 <= 0x4F && ((modrm >> 6) & 3u) == 3u) {

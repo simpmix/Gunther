@@ -298,6 +298,15 @@ void registerLibSceGnmDriver(HleRegistry& reg) {
     });
     reg.registerFunc(kMod, "sceGnmFlushCommandBuffer", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "sceGnmInitializeDefaultHardwareState", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmMapComputeQueueWithPriority", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<u32>(1));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceGnmComputeWaitOnAddress", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmDrawIndexMultiInstanced", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmSetCsShaderWithModifier", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmSetVsShaderWithModifier", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceGnmSetPsShaderWithModifier", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 }
 
 } // namespace gunther::modules

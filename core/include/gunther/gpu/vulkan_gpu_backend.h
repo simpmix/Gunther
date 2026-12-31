@@ -66,6 +66,8 @@ public:
     // Persistent shader cache integration (.gshc)
     bool loadShaderCache(const std::string& path);
     bool saveShaderCache(const std::string& path) const;
+    bool saveShaderCacheIfDirty(const std::string& path) const;
+    bool hasUnsavedShaders() const;
 
     // Optional native Vulkan hooks for creating real VkShaderModules / VkPipelines & submitting draws
     using CompilePipelineHook = bool (*)(const PipelineKey& key,

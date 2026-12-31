@@ -255,7 +255,7 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
                 ins.imm = out;
                 constMap[ins.dst] = out;
                 stats.constantsFolded++;
-                outInsts.push_back(ins);
+                pushOut(ins);
                 continue;
             }
         }
@@ -292,7 +292,7 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
             ins.imm = 0;
             constMap[ins.dst] = 0;
             stats.algebraicSimplified++;
-            outInsts.push_back(ins);
+            pushOut(ins);
             continue;
         }
         if ((ins.op == IrOp::Shl || ins.op == IrOp::Shr || ins.op == IrOp::Sar || ins.op == IrOp::Ror) &&
@@ -311,7 +311,7 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
                 ins.imm = 0;
                 constMap[ins.dst] = 0;
                 stats.algebraicSimplified++;
-                outInsts.push_back(ins);
+                pushOut(ins);
                 continue;
             }
             if (cb != constMap.end() && cb->second == 1 && ins.a != kInvalidValue) {
@@ -336,7 +336,7 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
                     ins.a = xVal;
                     ins.b = xVal;
                     stats.algebraicSimplified++;
-                    outInsts.push_back(ins);
+                    pushOut(ins);
                     continue;
                 }
                 IrInst shC{};

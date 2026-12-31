@@ -53,6 +53,8 @@ public:
     // Live Vulkan 3D pipeline compilation, persistent VkPipelineCache & offscreen draw submission
     bool loadPipelineCache(const std::string& path);
     bool savePipelineCache(const std::string& path) const;
+    bool savePipelineCacheIfDirty(const std::string& path) const;
+    bool isPipelineCacheDirty() const;
     void clearPipelines();
 
     bool compileGraphicsPipeline(u32 blendMode, u32 cullMode, u32 primitiveType,
@@ -256,6 +258,7 @@ private:
     std::unordered_map<u64, VkPipeline> graphicsPipelineMap_;
     std::unordered_map<u64, VkPipeline> computePipelineMap_;
     u64 nextAnonPipelineKey_ = 0xF000000000000000ULL;
+    mutable bool pipelineCacheDirty_ = false;
 };
 
 } // namespace gunther::android

@@ -46,13 +46,16 @@ class PersistentShaderCache {
 public:
     bool loadFromFile(const std::string& path);
     bool saveToFile(const std::string& path) const;
+    bool saveIfDirty(const std::string& path) const;
+    bool isDirty() const { return dirty_; }
     const CompiledSpirvShader* find(u64 contentHash, SpvStage stage) const;
     void insert(CompiledSpirvShader shader);
     std::size_t size() const { return entries_.size(); }
-    void clear() { entries_.clear(); }
+    void clear() { entries_.clear(); dirty_ = false; }
 
 private:
     std::unordered_map<u64, CompiledSpirvShader> entries_;
+    mutable bool dirty_ = false;
 };
 
 } // namespace gunther::shader
