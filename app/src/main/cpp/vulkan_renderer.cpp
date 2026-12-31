@@ -4,6 +4,7 @@
 #include <android/log.h>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 
 #define VK_TAG "GuntherVulkan"
@@ -1363,6 +1364,7 @@ void VulkanRenderer::destroyVulkan() {
             vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
             pipelineCache_ = VK_NULL_HANDLE;
         }
+        pipelineCacheDirty_ = false;
         destroySwapchain();
         for (auto& slot : offscreenSlots_) {
             if (slot.fence) { vkDestroyFence(device_, slot.fence, nullptr); slot.fence = VK_NULL_HANDLE; }
@@ -1447,6 +1449,11 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
             presentFallbackSoftware(rgba, width, height);
             return;
         }
+    }
+
+    if (swapchainExtent_.width == 0 || swapchainExtent_.height == 0) {
+        surfaceDirty_ = true;
+        return;
     }
 
     const bool useOffscreen = offscreenHasContent_ && offscreenColorImage_ != VK_NULL_HANDLE &&
@@ -1595,12 +1602,16 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     i32 dstW = static_cast<i32>(swapchainExtent_.width);
     i32 dstH = static_cast<i32>(swapchainExtent_.height);
     if (dstAspect > srcAspect) {
-        dstW = std::max(1, static_cast<i32>(swapchainExtent_.height * srcAspect));
+        dstW = std::clamp(static_cast<i32>(swapchainExtent_.height * srcAspect), 1, static_cast<i32>(swapchainExtent_.width));
         dstX = (static_cast<i32>(swapchainExtent_.width) - dstW) / 2;
     } else {
-        dstH = std::max(1, static_cast<i32>(swapchainExtent_.width / srcAspect));
+        dstH = std::clamp(static_cast<i32>(swapchainExtent_.width / srcAspect), 1, static_cast<i32>(swapchainExtent_.height));
         dstY = (static_cast<i32>(swapchainExtent_.height) - dstH) / 2;
     }
+    dstX = std::clamp(dstX, 0, static_cast<i32>(swapchainExtent_.width) - 1);
+    dstY = std::clamp(dstY, 0, static_cast<i32>(swapchainExtent_.height) - 1);
+    dstW = std::clamp(dstW, 1, static_cast<i32>(swapchainExtent_.width) - dstX);
+    dstH = std::clamp(dstH, 1, static_cast<i32>(swapchainExtent_.height) - dstY);
 
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1712,6 +1723,7 @@ bool VulkanRenderer::loadPipelineCache(const std::string& path) {
         vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
     }
     pipelineCache_ = nextCache;
+    pipelineCacheDirty_ = false;
     info_.pipelineCacheBytes = static_cast<u64>(bytes.size());
     VLOGI("Loaded VkPipelineCache (%zu bytes) from %s", bytes.size(), path.c_str());
     return true;
@@ -1728,10 +1740,41 @@ bool VulkanRenderer::savePipelineCache(const std::string& path) const {
     if (vkGetPipelineCacheData(device_, pipelineCache_, &sz, bytes.data()) != VK_SUCCESS) {
         return false;
     }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
-    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(sz));
-    return ofs.good();
+    const std::string tmpPath = path + ".tmp";
+    {
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(sz));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmpPath, path, ec);
+    if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        return false;
+    }
+    pipelineCacheDirty_ = false;
+    return true;
+}
+
+bool VulkanRenderer::savePipelineCacheIfDirty(const std::string& path) const {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!pipelineCacheDirty_) return true;
+    }
+    return savePipelineCache(path);
+}
+
+bool VulkanRenderer::isPipelineCacheDirty() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pipelineCacheDirty_;
 }
 
 void VulkanRenderer::clearPipelines() {
@@ -1746,6 +1789,8 @@ void VulkanRenderer::clearPipelines() {
             slot.fenceUnsignaled = false;
         }
         inFlightFenceUnsignaled_ = false;
+        completedSerial_ = nextBatchSerial_;
+        reapRetiredResourcesLocked();
         for (auto& [_, p] : graphicsPipelineMap_) {
             if (p != VK_NULL_HANDLE) vkDestroyPipeline(device_, p, nullptr);
         }
@@ -1762,6 +1807,7 @@ void VulkanRenderer::clearPipelines() {
     }
     graphicsPipelineMap_.clear();
     computePipelineMap_.clear();
+    pipelineCacheDirty_ = false;
     offscreenClearedThisFrame_ = false;
     offscreenHasContent_ = false;
     info_.offscreenActive = false;
@@ -1930,6 +1976,7 @@ bool VulkanRenderer::compileGraphicsPipelineKeyed(u64 keyHash, u32 blendMode, u3
         return false;
     }
     graphicsPipelineMap_[keyHash] = pipeline;
+    pipelineCacheDirty_ = true;
     info_.compiledPipelines = static_cast<u32>(graphicsPipelineMap_.size());
     VLOGI("Compiled native VkPipeline #%u (blend=%u cull=%u depth=%u prim=%u)",
           info_.compiledPipelines, blendMode, cullMode, depthControl, primitiveType);
@@ -1971,6 +2018,7 @@ bool VulkanRenderer::compileComputePipeline(u64 csHash, const std::vector<u32>& 
         return false;
     }
     computePipelineMap_[csHash] = pipeline;
+    pipelineCacheDirty_ = true;
     info_.computePipelines = static_cast<u32>(computePipelineMap_.size());
     VLOGI("Compiled native VkComputePipeline #%u", info_.computePipelines);
     return true;

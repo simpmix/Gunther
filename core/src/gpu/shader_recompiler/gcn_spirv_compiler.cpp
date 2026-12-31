@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 
 namespace gunther::shader {
@@ -22,6 +23,8 @@ constexpr u16 OpFSub                 = 131;
 constexpr u16 OpIMul                 = 132;
 constexpr u16 OpFMul                 = 133;
 constexpr u16 OpFDiv                 = 136;
+constexpr u16 OpUMulExtended         = 151;
+constexpr u16 OpSMulExtended         = 152;
 constexpr u16 OpIEqual               = 170;
 constexpr u16 OpINotEqual            = 171;
 constexpr u16 OpUGreaterThan         = 172;
@@ -48,6 +51,7 @@ constexpr u16 OpNot                  = 200;
 constexpr u16 OpBitFieldSExtract     = 202;
 constexpr u16 OpBitFieldUExtract     = 203;
 constexpr u16 OpBitReverse           = 204;
+constexpr u16 OpBitCount             = 205;
 
 // GLSL.std.450 ext opcodes (verified against Khronos GLSL.std.450.h)
 constexpr u32 GlslRoundEven   = 2;
@@ -70,6 +74,7 @@ constexpr u32 GlslUMax        = 41;
 constexpr u32 GlslSMax        = 42;
 constexpr u32 GlslFClamp      = 43;
 constexpr u32 GlslFma         = 50;
+constexpr u32 GlslLdexp       = 53;
 constexpr u16 OpFNegate       = 127;
 
 constexpr std::size_t kRegFileSize = 16;
@@ -359,6 +364,47 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
     SpvId v4fTy = spv.typeVector(f32Ty, 4);
     SpvId cZero = lctx.makeConstF32(spv, 0.0f);
     SpvId cOne  = lctx.makeConstF32(spv, 1.0f);
+    SpvId scc   = spv.constBool(false);
+    SpvId uMulPairTy = 0;
+    SpvId iMulPairTy = 0;
+
+    auto emitBitCountAdd = [&](SpvId a, SpvId b) -> SpvId {
+        SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+        SpvId bu = lctx.bitcastF2U(spv, u32Ty, b);
+        SpvId cnt = spv.allocId();
+        spv.emitUnary(OpBitCount, u32Ty, cnt, au);
+        SpvId sum = spv.allocId();
+        spv.emitBinary(OpIAdd, u32Ty, sum, cnt, bu);
+        return lctx.bitcastU2F(spv, f32Ty, sum);
+    };
+
+    auto emitLdexp = [&](SpvId x, SpvId expBits) -> SpvId {
+        SpvId expI = lctx.bitcastF2I(spv, i32Ty, expBits);
+        SpvId res = spv.allocId();
+        spv.emitGlslExt(GlslLdexp, f32Ty, res, {x, expI});
+        return res;
+    };
+
+    auto emitMulExtended = [&](bool isSigned, bool takeHigh, SpvId a, SpvId b) -> SpvId {
+        if (isSigned) {
+            if (iMulPairTy == 0) iMulPairTy = spv.typeStruct({i32Ty, i32Ty});
+            SpvId ai = lctx.bitcastF2I(spv, i32Ty, a);
+            SpvId bi = lctx.bitcastF2I(spv, i32Ty, b);
+            SpvId prod = spv.allocId();
+            spv.emitBinary(OpSMulExtended, iMulPairTy, prod, ai, bi);
+            SpvId part = spv.allocId();
+            spv.emitCompositeExtract(i32Ty, part, prod, takeHigh ? 1u : 0u);
+            return lctx.bitcastU2F(spv, f32Ty, part);
+        }
+        if (uMulPairTy == 0) uMulPairTy = spv.typeStruct({u32Ty, u32Ty});
+        SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+        SpvId bu = lctx.bitcastF2U(spv, u32Ty, b);
+        SpvId prod = spv.allocId();
+        spv.emitBinary(OpUMulExtended, uMulPairTy, prod, au, bu);
+        SpvId part = spv.allocId();
+        spv.emitCompositeExtract(u32Ty, part, prod, takeHigh ? 1u : 0u);
+        return lctx.bitcastU2F(spv, f32Ty, part);
+    };
 
     LoweredExports exp{};
     bool hasBranch = false;
@@ -371,6 +417,34 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
             if (op == 3u /*s_mov_b32*/) {
                 sgpr[sdst] = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
             }
+        } else if (ins.encoding == "SOPC") {
+            u32 op = (ins.word0 >> 16) & 0x7Fu;
+            SpvId a = resolveSrcF32(ins.word0 & 0xFFu, ins.word1, vgpr, sgpr, spv, lctx);
+            SpvId b = resolveSrcF32((ins.word0 >> 8) & 0xFFu, ins.word1, vgpr, sgpr, spv, lctx);
+            u16 cmpOp = 0;
+            bool isSigned = true;
+            switch (op) {
+                case 0: cmpOp = OpIEqual; isSigned = true; break;
+                case 1: cmpOp = OpINotEqual; isSigned = true; break;
+                case 2: cmpOp = OpSGreaterThan; isSigned = true; break;
+                case 3: cmpOp = OpSGreaterThanEqual; isSigned = true; break;
+                case 4: cmpOp = OpSLessThan; isSigned = true; break;
+                case 5: cmpOp = OpSLessThanEqual; isSigned = true; break;
+                case 6: cmpOp = OpIEqual; isSigned = false; break;
+                case 7: cmpOp = OpINotEqual; isSigned = false; break;
+                case 8: cmpOp = OpUGreaterThan; isSigned = false; break;
+                case 9: cmpOp = OpUGreaterThanEqual; isSigned = false; break;
+                case 10: cmpOp = OpULessThan; isSigned = false; break;
+                case 11: cmpOp = OpULessThanEqual; isSigned = false; break;
+                default: break;
+            }
+            if (cmpOp != 0) {
+                SpvId av = isSigned ? lctx.bitcastF2I(spv, i32Ty, a) : lctx.bitcastF2U(spv, u32Ty, a);
+                SpvId bv = isSigned ? lctx.bitcastF2I(spv, i32Ty, b) : lctx.bitcastF2U(spv, u32Ty, b);
+                SpvId cmp = spv.allocId();
+                spv.emitBinary(cmpOp, boolTy, cmp, av, bv);
+                scc = cmp;
+            }
         } else if (ins.encoding == "SOP2") {
             u32 op = (ins.word0 >> 23) & 0x7Fu;
             u32 sdst = (ins.word0 >> 16) & 15u;
@@ -378,7 +452,17 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
             SpvId b = resolveSrcF32((ins.word0 >> 8) & 0xFFu, ins.word1, vgpr, sgpr, spv, lctx);
             if (op == 0u || op == 2u) sgpr[sdst] = emitBitwiseF32(spv, lctx, OpIAdd, f32Ty, u32Ty, a, b);
             else if (op == 1u || op == 3u) sgpr[sdst] = emitBitwiseF32(spv, lctx, OpISub, f32Ty, u32Ty, a, b);
-            else if (op == 14u) sgpr[sdst] = emitBitwiseF32(spv, lctx, OpBitwiseAnd, f32Ty, u32Ty, a, b);
+            else if (op == 10u /*s_cselect_b32*/) {
+                if (scc == spv.constBool(true) || a == b) sgpr[sdst] = a;
+                else if (scc == spv.constBool(false)) sgpr[sdst] = b;
+                else {
+                    SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+                    SpvId bu = lctx.bitcastF2U(spv, u32Ty, b);
+                    SpvId sel = spv.allocId();
+                    spv.emitSelect(u32Ty, sel, scc, au, bu);
+                    sgpr[sdst] = lctx.bitcastU2F(spv, f32Ty, sel);
+                }
+            } else if (op == 14u) sgpr[sdst] = emitBitwiseF32(spv, lctx, OpBitwiseAnd, f32Ty, u32Ty, a, b);
             else if (op == 16u) sgpr[sdst] = emitBitwiseF32(spv, lctx, OpBitwiseOr, f32Ty, u32Ty, a, b);
             else if (op == 18u) sgpr[sdst] = emitBitwiseF32(spv, lctx, OpBitwiseXor, f32Ty, u32Ty, a, b);
             else if (op == 30u) sgpr[sdst] = emitShiftF32(spv, lctx, OpShiftLeftLogical, f32Ty, u32Ty, i32Ty, a, b);
@@ -502,9 +586,15 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                     vgpr[vdst] = emitFmaF32(spv, lctx, f32Ty, a, b, lctx.makeConstF32(spv, lit), cZero);
                     break;
                 }
+                case 34: // v_bcnt_u32_b32: popcount(src0) + src1
+                    vgpr[vdst] = emitBitCountAdd(a, b);
+                    break;
                 case 37: vgpr[vdst] = emitBitwiseF32(spv, lctx, OpIAdd, f32Ty, u32Ty, a, b); break;
                 case 38: vgpr[vdst] = emitBitwiseF32(spv, lctx, OpISub, f32Ty, u32Ty, a, b); break;
                 case 39: vgpr[vdst] = emitBitwiseF32(spv, lctx, OpISub, f32Ty, u32Ty, b, a); break;
+                case 43: // v_ldexp_f32: src0 * 2^src1 (keep full FP32 precision)
+                    vgpr[vdst] = emitLdexp(a, b);
+                    break;
                 default: break;
             }
         } else if (ins.encoding == "VOP1") {
@@ -534,6 +624,15 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                 SpvId ri = spv.allocId();
                 spv.emitUnary(OpConvertFToS, i32Ty, ri, a);
                 vgpr[vdst] = lctx.bitcastU2F(spv, f32Ty, ri);
+            } else if (op >= 17u && op <= 20u) { // v_cvt_f32_ubyte0..3
+                u32 byteShift = (op - 17u) * 8u;
+                SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+                SpvId byteVal = spv.allocId();
+                spv.emitTernary(OpBitFieldUExtract, u32Ty, byteVal, au, spv.constU32(byteShift), spv.constU32(8u));
+                SpvId res = spv.allocId();
+                spv.emitUnary(OpConvertUToF, f32Ty, res, byteVal);
+                lctx.markRelaxed(spv, res);
+                vgpr[vdst] = res;
             } else if (op == 45u) { // v_not_b32
                 SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
                 SpvId ru = spv.allocId();
@@ -817,6 +916,38 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                 vgpr[vdst] = emitShiftF32(spv, lctx, OpShiftRightArithmetic, f32Ty, u32Ty, i32Ty, rawB, rawA);
             } else if (vop3Op == 282u /*v_lshlrev_b32*/) {
                 vgpr[vdst] = emitShiftF32(spv, lctx, OpShiftLeftLogical, f32Ty, u32Ty, i32Ty, rawB, rawA);
+            } else if (vop3Op == 290u /*v_bcnt_u32_b32 VOP2 promoted*/ || vop3Op == 360u /*v_bcnt_u32_b32*/) {
+                vgpr[vdst] = emitBitCountAdd(rawA, rawB);
+            } else if (vop3Op == 299u /*v_ldexp_f32 VOP2 promoted*/ || vop3Op == 367u /*v_ldexp_f32*/) {
+                vgpr[vdst] = emitLdexp(rawA, rawB);
+            } else if (vop3Op == 336u /*v_alignbit_b32*/) {
+                SpvId s0u = lctx.bitcastF2U(spv, u32Ty, rawA);
+                SpvId s1u = lctx.bitcastF2U(spv, u32Ty, rawB);
+                SpvId shU = lctx.bitcastF2U(spv, u32Ty, rawC);
+                SpvId mask31 = spv.constU32(31u);
+                SpvId sh = spv.allocId();
+                spv.emitBinary(OpBitwiseAnd, u32Ty, sh, shU, mask31);
+                SpvId lo = spv.allocId();
+                spv.emitBinary(OpShiftRightLogical, u32Ty, lo, s1u, sh);
+                SpvId invRaw = spv.allocId();
+                spv.emitBinary(OpISub, u32Ty, invRaw, spv.constU32(32u), sh);
+                SpvId invSafe = spv.allocId();
+                spv.emitBinary(OpBitwiseAnd, u32Ty, invSafe, invRaw, mask31);
+                SpvId hiSh = spv.allocId();
+                spv.emitBinary(OpShiftLeftLogical, u32Ty, hiSh, s0u, invSafe);
+                SpvId isZero = spv.allocId();
+                spv.emitBinary(OpIEqual, boolTy, isZero, sh, spv.constU32(0u));
+                SpvId hi = spv.allocId();
+                spv.emitSelect(u32Ty, hi, isZero, spv.constU32(0u), hiSh);
+                SpvId res = spv.allocId();
+                spv.emitBinary(OpBitwiseOr, u32Ty, res, lo, hi);
+                vgpr[vdst] = lctx.bitcastU2F(spv, f32Ty, res);
+            } else if (vop3Op == 361u /*v_mul_lo_u32*/ || vop3Op == 363u /*v_mul_lo_i32*/) {
+                vgpr[vdst] = emitBitwiseF32(spv, lctx, OpIMul, f32Ty, u32Ty, rawA, rawB);
+            } else if (vop3Op == 362u /*v_mul_hi_u32*/) {
+                vgpr[vdst] = emitMulExtended(false, true, rawA, rawB);
+            } else if (vop3Op == 364u /*v_mul_hi_i32*/) {
+                vgpr[vdst] = emitMulExtended(true, true, rawA, rawB);
             }
             if (wroteFloat) {
                 vgpr[vdst] = clampOut ? emitClamp01(spv, lctx, f32Ty, floatRes, cZero, cOne) : floatRes;
@@ -1201,41 +1332,66 @@ bool PersistentShaderCache::loadFromFile(const std::string& path) {
         }
     }
     entries_ = std::move(loaded);
+    dirty_ = false;
     return true;
 }
 
 bool PersistentShaderCache::saveToFile(const std::string& path) const {
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
-    u32 magic = 0x43485347u; // "GSHC"
-    u32 version = 2u;
-    u32 count = static_cast<u32>(entries_.size());
-    ofs.write(reinterpret_cast<const char*>(&magic), 4);
-    ofs.write(reinterpret_cast<const char*>(&version), 4);
-    ofs.write(reinterpret_cast<const char*>(&count), 4);
-    for (const auto& [_, sh] : entries_) {
-        u8 st = static_cast<u8>(sh.stage);
-        u32 bindCount = static_cast<u32>(sh.bindings.size());
-        u32 spvWords = static_cast<u32>(sh.spirv.size());
-        ofs.write(reinterpret_cast<const char*>(&sh.contentHash), 8);
-        ofs.write(reinterpret_cast<const char*>(&st), 1);
-        ofs.write(reinterpret_cast<const char*>(&sh.workgroupSizeX), 4);
-        ofs.write(reinterpret_cast<const char*>(&sh.workgroupSizeY), 4);
-        ofs.write(reinterpret_cast<const char*>(&sh.workgroupSizeZ), 4);
-        ofs.write(reinterpret_cast<const char*>(&sh.inputMask), 4);
-        ofs.write(reinterpret_cast<const char*>(&sh.outputMask), 4);
-        ofs.write(reinterpret_cast<const char*>(&sh.sourceInstructions), 4);
-        ofs.write(reinterpret_cast<const char*>(&bindCount), 4);
-        ofs.write(reinterpret_cast<const char*>(&spvWords), 4);
-        for (const auto& bi : sh.bindings) {
-            ofs.write(reinterpret_cast<const char*>(&bi.set), 4);
-            ofs.write(reinterpret_cast<const char*>(&bi.binding), 4);
-            ofs.write(reinterpret_cast<const char*>(&bi.kind), 1);
-            ofs.write(reinterpret_cast<const char*>(&bi.sgprOffset), 4);
+    if (path.empty()) return false;
+    const std::string tmpPath = path + ".tmp";
+    {
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        u32 magic = 0x43485347u; // "GSHC"
+        u32 version = 2u;
+        u32 count = static_cast<u32>(entries_.size());
+        ofs.write(reinterpret_cast<const char*>(&magic), 4);
+        ofs.write(reinterpret_cast<const char*>(&version), 4);
+        ofs.write(reinterpret_cast<const char*>(&count), 4);
+        for (const auto& [_, sh] : entries_) {
+            u8 st = static_cast<u8>(sh.stage);
+            u32 bindCount = static_cast<u32>(sh.bindings.size());
+            u32 spvWords = static_cast<u32>(sh.spirv.size());
+            ofs.write(reinterpret_cast<const char*>(&sh.contentHash), 8);
+            ofs.write(reinterpret_cast<const char*>(&st), 1);
+            ofs.write(reinterpret_cast<const char*>(&sh.workgroupSizeX), 4);
+            ofs.write(reinterpret_cast<const char*>(&sh.workgroupSizeY), 4);
+            ofs.write(reinterpret_cast<const char*>(&sh.workgroupSizeZ), 4);
+            ofs.write(reinterpret_cast<const char*>(&sh.inputMask), 4);
+            ofs.write(reinterpret_cast<const char*>(&sh.outputMask), 4);
+            ofs.write(reinterpret_cast<const char*>(&sh.sourceInstructions), 4);
+            ofs.write(reinterpret_cast<const char*>(&bindCount), 4);
+            ofs.write(reinterpret_cast<const char*>(&spvWords), 4);
+            for (const auto& bi : sh.bindings) {
+                ofs.write(reinterpret_cast<const char*>(&bi.set), 4);
+                ofs.write(reinterpret_cast<const char*>(&bi.binding), 4);
+                ofs.write(reinterpret_cast<const char*>(&bi.kind), 1);
+                ofs.write(reinterpret_cast<const char*>(&bi.sgprOffset), 4);
+            }
+            ofs.write(reinterpret_cast<const char*>(sh.spirv.data()), static_cast<std::streamsize>(spvWords) * 4);
         }
-        ofs.write(reinterpret_cast<const char*>(sh.spirv.data()), static_cast<std::streamsize>(spvWords) * 4);
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            return false;
+        }
     }
-    return ofs.good();
+    std::error_code ec;
+    std::filesystem::rename(tmpPath, path, ec);
+    if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        return false;
+    }
+    dirty_ = false;
+    return true;
+}
+
+bool PersistentShaderCache::saveIfDirty(const std::string& path) const {
+    if (!dirty_ || entries_.empty()) return true;
+    return saveToFile(path);
 }
 
 const CompiledSpirvShader* PersistentShaderCache::find(u64 contentHash, SpvStage stage) const {
@@ -1246,6 +1402,7 @@ const CompiledSpirvShader* PersistentShaderCache::find(u64 contentHash, SpvStage
 void PersistentShaderCache::insert(CompiledSpirvShader shader) {
     if (!shader.valid) return;
     entries_[stageKey(shader.contentHash, shader.stage)] = std::move(shader);
+    dirty_ = true;
 }
 
 } // namespace gunther::shader

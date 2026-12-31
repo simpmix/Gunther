@@ -533,6 +533,18 @@ void registerLibKernel(HleRegistry& reg) {
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "scePthreadAttrSetdetachstate", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrSetinheritsched", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrSetschedparam", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrGetschedparam", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<i32>(700)); // Default normal priority
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadAttrSetschedpolicy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrSetaffinity", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadAttrGetaffinity", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u64>(0x3FULL)); // 6 Jaguar cores
+        cpu.gpr[RAX] = SCE_OK;
+    });
     reg.registerFunc(kMod, "scePthreadCondInit", [](HleContext&, CpuState& cpu) {
         cpu.gpr[RAX] = SCE_OK;
     });
@@ -986,6 +998,52 @@ void registerLibKernel(HleRegistry& reg) {
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "sceKernelBacktrace", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
+    // Event queue field accessors (FreeBSD/Orbis 32-byte kevent layout: +0 ident, +8 filter, +10 flags, +12 fflags, +16 data, +24 udata)
+    reg.registerFunc(kMod, "sceKernelGetEventId", [](HleContext& ctx, CpuState& cpu) {
+        u64 v = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI] + 0, v);
+        cpu.gpr[RAX] = v;
+    });
+    reg.registerFunc(kMod, "sceKernelGetEventFilter", [](HleContext& ctx, CpuState& cpu) {
+        i16 v = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI] + 8, v);
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(v));
+    });
+    reg.registerFunc(kMod, "sceKernelGetEventFflags", [](HleContext& ctx, CpuState& cpu) {
+        u32 v = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI] + 12, v);
+        cpu.gpr[RAX] = v;
+    });
+    reg.registerFunc(kMod, "sceKernelGetEventData", [](HleContext& ctx, CpuState& cpu) {
+        i64 v = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI] + 16, v);
+        cpu.gpr[RAX] = static_cast<u64>(v);
+    });
+    reg.registerFunc(kMod, "sceKernelGetEventUserData", [](HleContext& ctx, CpuState& cpu) {
+        u64 v = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI] + 24, v);
+        cpu.gpr[RAX] = v;
+    });
+    reg.registerFunc(kMod, "sceKernelGetEventError", [](HleContext& ctx, CpuState& cpu) {
+        u16 flags = 0;
+        i64 data = 0;
+        if (cpu.gpr[RDI] != 0 && ctx.mem.read(cpu.gpr[RDI] + 10, flags) && (flags & 0x4000u /*EV_ERROR*/)) {
+            ctx.mem.read(cpu.gpr[RDI] + 16, data);
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(static_cast<i32>(data)));
+            return;
+        }
+        cpu.gpr[RAX] = 0;
+    });
+    reg.registerFunc(kMod, "sceKernelClockGetres", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) {
+            ctx.mem.write(cpu.gpr[RSI] + 0, static_cast<i64>(0));
+            ctx.mem.write(cpu.gpr[RSI] + 8, static_cast<i64>(1)); // 1 ns resolution
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelMlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelMunlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelIsInSandbox", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
 }
 
 } // namespace gunther::modules

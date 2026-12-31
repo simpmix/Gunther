@@ -2662,6 +2662,183 @@ void testProjectValkyrie(const std::string& assetsDir) {
             CHECK(z1 && !z2 && swzOk && usesMovn,
                   "SIMD isAllZero/copyRowForceAlpha and AArch64Emitter MOVN immediate folding work accurately");
         }
+
+        // 4) PersistentShaderCache dirty flag + atomic saveIfDirty + LiverpoolVkBackend::hasUnsavedShaders
+        {
+            const std::string dirtyPath = "test_dirty_cache.gshc";
+            std::error_code ec;
+            std::filesystem::remove(dirtyPath, ec);
+            shader::PersistentShaderCache dc;
+            CHECK(!dc.isDirty() && dc.saveIfDirty(dirtyPath) && !std::filesystem::exists(dirtyPath, ec),
+                  "PersistentShaderCache::saveIfDirty skips disk write when clean/empty");
+            const u32 psOne[] = {0xF800080Fu, 0x00000000u, 0xBF810000u};
+            auto sh = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psOne), sizeof(psOne), shader::SpvStage::Fragment);
+            dc.insert(sh);
+            CHECK(dc.isDirty() && dc.saveIfDirty(dirtyPath) && !dc.isDirty() &&
+                  std::filesystem::exists(dirtyPath, ec) && !std::filesystem::exists(dirtyPath + ".tmp", ec),
+                  "PersistentShaderCache::saveIfDirty writes atomically and clears dirty flag without leaving .tmp");
+            shader::PersistentShaderCache dc2;
+            CHECK(dc2.loadFromFile(dirtyPath) && !dc2.isDirty() && dc2.size() == 1,
+                  "PersistentShaderCache::loadFromFile starts clean");
+            dc.clear();
+            CHECK(!dc.isDirty(), "PersistentShaderCache::clear resets dirty flag");
+
+            mm.mapRegion(0x660000, 0x2000, MemProt::RW, "vk_dirty_test");
+            mm.writeBytes(0x660000, psOne, sizeof(psOne));
+            gpu::LiverpoolVkBackend vkd(mm);
+            CHECK(!vkd.hasUnsavedShaders(), "LiverpoolVkBackend starts with clean shader cache");
+            gpu::DrawCallState dcs{}; dcs.vsPgmAddr = 0x660000; dcs.psPgmAddr = 0x660000;
+            vkd.executeDraw(dcs);
+            CHECK(vkd.hasUnsavedShaders() && vkd.saveShaderCacheIfDirty(dirtyPath) && !vkd.hasUnsavedShaders(),
+                  "LiverpoolVkBackend tracks dirty shader cache and clears it after saveShaderCacheIfDirty");
+            std::filesystem::remove(dirtyPath, ec);
+        }
+
+        // 5) New GCN 1.1 opcodes: SOPC + s_cselect_b32, v_cvt_f32_ubyte0..3, v_bcnt_u32_b32, v_ldexp_f32, v_alignbit_b32, v_mul_lo/hi_u32/i32
+        {
+            const u32 extOpsPs[] = {
+                0xBF0A0100u,                                                  // s_cmp_lt_u32 s0, s1
+                0x85020100u,                                                  // s_cselect_b32 s2, s0, s1
+                0x7E042300u,                                                  // v_cvt_f32_ubyte0 v2, v0
+                0x7E062500u,                                                  // v_cvt_f32_ubyte1 v3, v0
+                0x7E082700u,                                                  // v_cvt_f32_ubyte2 v4, v0
+                0x7E0A2900u,                                                  // v_cvt_f32_ubyte3 v5, v0
+                (34u << 25) | (6u << 17) | (1u << 9) | 256u,                  // v_bcnt_u32_b32 v6, v0, v1
+                (43u << 25) | (7u << 17) | (1u << 9) | 258u,                  // v_ldexp_f32 v7, v2, v1
+                0xD0000000u | (336u << 17) | 8u, (258u << 18) | (257u << 9) | 256u, // v_alignbit_b32 v8, v0, v1, v2
+                0xD0000000u | (361u << 17) | 9u, (257u << 9) | 256u,          // v_mul_lo_u32 v9, v0, v1
+                0xD0000000u | (362u << 17) | 10u, (257u << 9) | 256u,         // v_mul_hi_u32 v10, v0, v1
+                0xD0000000u | (362u << 17) | 13u, (258u << 9) | 257u,         // v_mul_hi_u32 v13, v1, v2 (reuses struct type)
+                0xD0000000u | (363u << 17) | 11u, (257u << 9) | 256u,         // v_mul_lo_i32 v11, v0, v1
+                0xD0000000u | (364u << 17) | 12u, (257u << 9) | 256u,         // v_mul_hi_i32 v12, v0, v1
+                0xF800080Fu, 0x00000007u,                                     // exp mrt0, v7
+                0xBF810000u,                                                  // s_endpgm
+            };
+            auto sum = analyzeGcnShader(reinterpret_cast<const u8*>(extOpsPs), sizeof(extOpsPs));
+            bool decodedNames = sum.instructions.size() == 16 &&
+                                sum.instructions[0].mnemonic == "s_cmp_lt_u32" &&
+                                sum.instructions[1].mnemonic == "s_cselect_b32" &&
+                                sum.instructions[2].mnemonic == "v_cvt_f32_ubyte0" &&
+                                sum.instructions[6].mnemonic == "v_bcnt_u32_b32" &&
+                                sum.instructions[7].mnemonic == "v_ldexp_f32" &&
+                                sum.instructions[8].mnemonic == "v_alignbit_b32" &&
+                                sum.instructions[10].mnemonic == "v_mul_hi_u32" &&
+                                sum.instructions[13].mnemonic == "v_mul_hi_i32";
+            shader::ShaderCompileOptions ro{}; ro.foldConstants = true; ro.relaxedPrecision = true;
+            auto spv = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(extOpsPs), sizeof(extOpsPs),
+                                                 shader::SpvStage::Fragment);
+            auto spvR = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(extOpsPs), sizeof(extOpsPs),
+                                                  shader::SpvStage::Fragment, 512, ro);
+            CHECK(decodedNames && spv.valid && spvR.valid,
+                  "New GCN 1.1 opcodes (SOPC/s_cselect/ubyte/bcnt/ldexp/alignbit/mul_hi) decode & compile to valid SPIR-V 1.3");
+        }
+
+        // 6) x86_lifter memory forms (MOVZX/MOVSX byte & word, MOVSXD [mem], TEST [mem], r) differential parity vs X86_64Cpu
+        {
+            mm.mapRegion(0x410000, 0x2000, MemProt::RWX, "lifter_mem_code");
+            mm.mapRegion(0x414000, 0x2000, MemProt::RW, "lifter_mem_data");
+            mm.write<u8>(0x414000, 0xFEu);       // -2 signed / 254 unsigned
+            mm.write<u16>(0x414002, 0xFF80u);    // -128 signed / 65408 unsigned
+            mm.write<u32>(0x414004, 0xFFFFFFF0u);// -16 signed
+            mm.write<u32>(0x414008, 0x000000A5u);// TEST target
+
+            const u8 memProg[] = {
+                0x0F, 0xB6, 0x06,             // movzx eax, byte ptr [rsi]
+                0x0F, 0xBE, 0x1E,             // movsx ebx, byte ptr [rsi]
+                0x48, 0x0F, 0xB7, 0x4E, 0x02, // movzx rcx, word ptr [rsi+2]
+                0x48, 0x0F, 0xBF, 0x56, 0x02, // movsx rdx, word ptr [rsi+2]
+                0x4C, 0x63, 0x46, 0x04,       // movsxd r8, dword ptr [rsi+4]
+                0x85, 0x7E, 0x08,             // test dword ptr [rsi+8], edi
+                0xF4                          // hlt
+            };
+            mm.writeBytes(0x410000, memProg, sizeof(memProg));
+            X86_64Cpu refCpu(mm);
+            refCpu.reset();
+            refCpu.state().rip = 0x410000;
+            refCpu.state().gpr[RSI] = 0x414000;
+            refCpu.state().gpr[RDI] = 0x0000005Au; // 0xA5 & 0x5A == 0 -> ZF=1
+            refCpu.run(16);
+
+            auto blk = jit::liftX86BlockToIr(mm, 0x410000, 16);
+            CpuState irSt{};
+            irSt.reset();
+            irSt.gpr[RSI] = 0x414000;
+            irSt.gpr[RDI] = 0x0000005Au;
+            jit::executeIrBlock(blk, irSt, mm);
+
+            jit::AArch64JitBackend a64m(mm);
+            a64m.init(1024 * 1024, false);
+            const auto* a64Cb = a64m.compileIrBlock(blk, 1);
+            CHECK(!blk.endsWithFallback && blk.touchesMemory && a64Cb != nullptr &&
+                  irSt.gpr[RAX] == refCpu.state().gpr[RAX] && irSt.gpr[RAX] == 0xFEULL &&
+                  irSt.gpr[RBX] == refCpu.state().gpr[RBX] && irSt.gpr[RBX] == 0xFFFFFFFEULL &&
+                  irSt.gpr[RCX] == refCpu.state().gpr[RCX] && irSt.gpr[RCX] == 0xFF80ULL &&
+                  irSt.gpr[RDX] == refCpu.state().gpr[RDX] && irSt.gpr[RDX] == 0xFFFFFFFFFFFFFF80ULL &&
+                  irSt.gpr[R8] == refCpu.state().gpr[R8] && irSt.gpr[R8] == 0xFFFFFFFFFFFFFFF0ULL &&
+                  irSt.flag(RFlags::ZF) == refCpu.state().flag(RFlags::ZF) &&
+                  irSt.flag(RFlags::CF) == refCpu.state().flag(RFlags::CF) &&
+                  irSt.flag(RFlags::OF) == refCpu.state().flag(RFlags::OF),
+                  "x86_lifter MOVZX/MOVSX/MOVSXD/TEST memory forms match X86_64Cpu and compile cleanly to AArch64");
+        }
+
+        // 7) ir_optimizer defSize accuracy on shift==1 strength reduction + new HLEs (kevent accessors, ClockGetres, PthreadAttr, Gnm)
+        {
+            jit::IrBlock s2{};
+            jit::ValueId x = s2.emit({jit::IrOp::ReadGpr, jit::IrType::U32, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 0, RCX, 4});
+            jit::ValueId two = s2.emit({jit::IrOp::Const64, jit::IrType::U32, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 2, 0, 4});
+            jit::ValueId dbl = s2.emit({jit::IrOp::Mul, jit::IrType::U32, jit::kInvalidValue, x, two, jit::kInvalidValue, 0, 0, 4});
+            s2.emit({jit::IrOp::WriteGpr, jit::IrType::Void, jit::kInvalidValue, dbl, jit::kInvalidValue, jit::kInvalidValue, 0, RAX, 4});
+            jit::ValueId rd = s2.emit({jit::IrOp::ReadGpr, jit::IrType::U32, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 0, RAX, 4});
+            s2.emit({jit::IrOp::WriteGpr, jit::IrType::Void, jit::kInvalidValue, rd, jit::kInvalidValue, jit::kInvalidValue, 0, RBX, 4});
+            auto s2Stats = jit::optimizeIrBlock(s2);
+            CpuState s2St{}; s2St.reset(); s2St.gpr[RCX] = 0x100000021ULL;
+            jit::executeIrBlock(s2, s2St, mm);
+            CHECK(s2Stats.algebraicSimplified >= 2 && s2St.gpr[RAX] == 0x42ULL && s2St.gpr[RBX] == 0x42ULL,
+                  "ir_optimizer Mul*2->Add forwards cleanly through defSize for 32-bit ReadGpr");
+
+            Emulator emu;
+            emu.hle().reset();
+            emu.hle().registerAllOrbisModules();
+            emu.memory().mapRegion(0x780000, 0x2000, MemProt::RW, "hle_ev_test");
+            emu.memory().mapRegion(kDefaultStackTop - 0x4000, 0x4000, MemProt::RW, "hle_ev_stk");
+            emu.cpu().state().gpr[RSP] = kDefaultStackTop - 0x40;
+            emu.memory().write(emu.cpu().state().gpr[RSP], kExitSentinelAddr);
+            auto callH = [&](const char* name, u64 a0, u64 a1 = 0) -> u64 {
+                VAddr th = emu.hle().resolve(name);
+                if (th == 0) return 0xDEADBEEFULL;
+                emu.cpu().state().halted = false;
+                emu.cpu().state().faulted = false;
+                emu.cpu().state().gpr[RDI] = a0;
+                emu.cpu().state().gpr[RSI] = a1;
+                emu.cpu().state().gpr[RSP] = kDefaultStackTop - 0x40;
+                emu.cpu().state().rip = th;
+                emu.cpu().step();
+                return emu.cpu().state().gpr[RAX];
+            };
+            emu.memory().write<u64>(0x780000, 0x1234ULL);   // ident
+            emu.memory().write<i16>(0x780008, -15);         // filter
+            emu.memory().write<u16>(0x78000A, 0x4000u);     // flags (EV_ERROR)
+            emu.memory().write<u32>(0x78000C, 0xCAFEu);     // fflags
+            emu.memory().write<i64>(0x780010, -22);         // data (EINVAL)
+            emu.memory().write<u64>(0x780018, 0xBEEFULL);   // udata
+            bool evOk = callH("sceKernelGetEventId", 0x780000) == 0x1234ULL &&
+                        static_cast<i64>(callH("sceKernelGetEventFilter", 0x780000)) == -15 &&
+                        callH("sceKernelGetEventFflags", 0x780000) == 0xCAFEu &&
+                        static_cast<i64>(callH("sceKernelGetEventData", 0x780000)) == -22 &&
+                        callH("sceKernelGetEventUserData", 0x780000) == 0xBEEFULL &&
+                        static_cast<i32>(callH("sceKernelGetEventError", 0x780000)) == -22;
+            bool clkOk = callH("sceKernelClockGetres", 0, 0x780100) == 0 &&
+                         emu.memory().readOrZero<i64>(0x780108) == 1;
+            bool attrOk = callH("scePthreadAttrGetaffinity", 0, 0x780120) == 0 &&
+                          emu.memory().readOrZero<u64>(0x780120) == 0x3FULL &&
+                          callH("scePthreadAttrGetschedparam", 0, 0x780128) == 0 &&
+                          emu.memory().readOrZero<i32>(0x780128) == 700;
+            bool gnmOk = callH("sceGnmMapComputeQueueWithPriority", 0x780130, 0) == 0 &&
+                         emu.memory().readOrZero<u32>(0x780130) == 1u &&
+                         callH("sceGnmDrawIndexMultiInstanced", 0, 0) == 0;
+            CHECK(evOk && clkOk && attrOk && gnmOk,
+                  "New HLE symbols (kevent accessors, ClockGetres, PthreadAttr, Gnm) execute with exact bounded semantics");
+        }
     }
 }
 
@@ -2690,6 +2867,24 @@ void dumpSpirvForValidation(const std::string& outDir) {
         0xF800080Fu, 0x00000004u,
         0xBF810000u,
     };
+    const u32 psExtOps[] = {
+        0xBF0A0100u,
+        0x85020100u,
+        0x7E042300u,
+        0x7E062500u,
+        0x7E082700u,
+        0x7E0A2900u,
+        (34u << 25) | (6u << 17) | (1u << 9) | 256u,
+        (43u << 25) | (7u << 17) | (1u << 9) | 258u,
+        0xD0000000u | (336u << 17) | 8u, (258u << 18) | (257u << 9) | 256u,
+        0xD0000000u | (361u << 17) | 9u, (257u << 9) | 256u,
+        0xD0000000u | (362u << 17) | 10u, (257u << 9) | 256u,
+        0xD0000000u | (362u << 17) | 13u, (258u << 9) | 257u,
+        0xD0000000u | (363u << 17) | 11u, (257u << 9) | 256u,
+        0xD0000000u | (364u << 17) | 12u, (257u << 9) | 256u,
+        0xF800080Fu, 0x00000007u,
+        0xBF810000u,
+    };
     const u32 csCode[] = { 0xBF8A0000u, 0xBF810000u };
     const u32 csLdsMubuf[] = { 0xD8000000u, 0x00000000u, 0xE0000000u, 0x00000100u, 0xBF8A0000u, 0xBF810000u };
     writeSpv("valkyrie_vs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(vsCode), sizeof(vsCode), shader::SpvStage::Vertex).spirv);
@@ -2698,10 +2893,12 @@ void dumpSpirvForValidation(const std::string& outDir) {
     shader::ShaderCompileOptions relaxedOpts{}; relaxedOpts.foldConstants = true; relaxedOpts.relaxedPrecision = true;
     writeSpv("valkyrie_ps_relaxed.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psCode), sizeof(psCode), shader::SpvStage::Fragment, 512, relaxedOpts).spirv);
     writeSpv("valkyrie_ps_tex.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psTexCode), sizeof(psTexCode), shader::SpvStage::Fragment).spirv);
+    writeSpv("valkyrie_ps_extops.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psExtOps), sizeof(psExtOps), shader::SpvStage::Fragment).spirv);
+    writeSpv("valkyrie_ps_extops_relaxed.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psExtOps), sizeof(psExtOps), shader::SpvStage::Fragment, 512, relaxedOpts).spirv);
     writeSpv("valkyrie_cs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csCode), sizeof(csCode), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_cs_lds_mubuf.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csLdsMubuf), sizeof(csLdsMubuf), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_bcn_compute.spv", gcn::buildBcnDecompressComputeSpirv());
-    std::cout << "[spv] Dumped 8 SPIR-V 1.3 modules to " << outDir << "\n";
+    std::cout << "[spv] Dumped 10 SPIR-V 1.3 modules to " << outDir << "\n";
 }
 
 int main(int argc, char** argv) {

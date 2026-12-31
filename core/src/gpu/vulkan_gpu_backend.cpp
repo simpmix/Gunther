@@ -261,6 +261,16 @@ bool LiverpoolVkBackend::saveShaderCache(const std::string& path) const {
     return shaderCache_.saveToFile(path);
 }
 
+bool LiverpoolVkBackend::saveShaderCacheIfDirty(const std::string& path) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return shaderCache_.saveIfDirty(path);
+}
+
+bool LiverpoolVkBackend::hasUnsavedShaders() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return shaderCache_.isDirty();
+}
+
 std::size_t LiverpoolVkBackend::cachedPipelineCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return pipelineCache_.size();

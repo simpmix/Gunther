@@ -18,6 +18,7 @@ const char* sop2Name(u32 op) {
         case 1: return "s_sub_u32";
         case 2: return "s_add_i32";
         case 3: return "s_sub_i32";
+        case 10: return "s_cselect_b32";
         case 14: return "s_and_b32";
         case 15: return "s_and_b64";
         case 16: return "s_or_b32";
@@ -92,9 +93,11 @@ const char* vop2Name(u32 op) {
         case 31: return "v_mac_f32";
         case 32: return "v_madmk_f32";
         case 33: return "v_madak_f32";
+        case 34: return "v_bcnt_u32_b32";
         case 37: return "v_add_i32";
         case 38: return "v_sub_i32";
         case 39: return "v_subrev_i32";
+        case 43: return "v_ldexp_f32";
         default: return "v_vop2_op";
     }
 }
@@ -107,6 +110,10 @@ const char* vop1Name(u32 op) {
         case 6: return "v_cvt_f32_u32";
         case 7: return "v_cvt_u32_f32";
         case 8: return "v_cvt_i32_f32";
+        case 17: return "v_cvt_f32_ubyte0";
+        case 18: return "v_cvt_f32_ubyte1";
+        case 19: return "v_cvt_f32_ubyte2";
+        case 20: return "v_cvt_f32_ubyte3";
         case 32: return "v_fract_f32";
         case 33: return "v_trunc_f32";
         case 34: return "v_rcp_f32";
@@ -166,6 +173,10 @@ const char* sopcName(u32 op) {
         case 5: return "s_cmp_le_i32";
         case 6: return "s_cmp_eq_u32";
         case 7: return "s_cmp_lg_u32";
+        case 8: return "s_cmp_gt_u32";
+        case 9: return "s_cmp_ge_u32";
+        case 10: return "s_cmp_lt_u32";
+        case 11: return "s_cmp_le_u32";
         default: return "s_sopc_op";
     }
 }
@@ -182,8 +193,15 @@ const char* vop3Name(u32 op) {
         case 331: return "v_max3_f32";
         case 334: return "v_bfe_u32";
         case 335: return "v_bfe_i32";
+        case 336: return "v_alignbit_b32";
         case 340: return "v_med3_f32";
         case 342: return "v_mad_legacy_f32";
+        case 360: return "v_bcnt_u32_b32";
+        case 361: return "v_mul_lo_u32";
+        case 362: return "v_mul_hi_u32";
+        case 363: return "v_mul_lo_i32";
+        case 364: return "v_mul_hi_i32";
+        case 367: return "v_ldexp_f32";
         default: return "v_vop3_op";
     }
 }
