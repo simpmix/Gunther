@@ -1,82 +1,74 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">
   <defs>
-    <pattern id="dots" x="0" y="0" width="28" height="28" patternUnits="userSpaceOnUse">
-      <circle cx="14" cy="14" r="1.1" fill="#1C1C21"/>
+    <clipPath id="plateClip">
+      <rect x="0" y="0" width="800" height="800"/>
+    </clipPath>
+    <linearGradient id="bgTone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#060609"/>
+      <stop offset="100%" stop-color="#020204"/>
+    </linearGradient>
+    <pattern id="microGrid" x="0" y="0" width="40" height="40" patternUnits="userSpaceOnUse">
+      <circle cx="20" cy="20" r="0.8" fill="#18181F"/>
     </pattern>
   </defs>
 
-  <!-- Pure OLED Void Black plate -->
-  <rect width="800" height="800" fill="#000000"/>
-  <rect width="800" height="800" fill="url(#dots)"/>
+  <g clip-path="url(#plateClip)">
+    <!-- Deep matte obsidian base -->
+    <rect width="800" height="800" fill="url(#bgTone)"/>
 
-  <!-- Subtle outer frame + precision corner registration ticks -->
-  <rect x="28" y="28" width="744" height="744" fill="none" stroke="#27272A" stroke-width="1.5"/>
-  <g stroke="#FFFFFF" stroke-width="3" stroke-linecap="square" fill="none">
-    <path d="M28,68 V28 H68"/>
-    <path d="M732,28 H772 V68"/>
-    <path d="M28,732 V772 H68"/>
-    <path d="M732,772 H772 V732"/>
-  </g>
+    <!-- Whisper-subtle lower diagonal tectonic plane -->
+    <polygon points="-120.0,610.7 920.0,169.3 800,800 0,800" fill="#0B0B10"/>
+    <rect width="800" height="800" fill="url(#microGrid)" opacity="0.7"/>
 
-  <!-- Top minimal technical index -->
-  <text x="52" y="64" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" letter-spacing="3.2">GUNTHER // ORBIS OS</text>
-  <text x="748" y="64" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" letter-spacing="3.2" text-anchor="end">v7.2.0</text>
+    <!-- Razor hairline fracture datum spanning edge-to-edge along the crest's exact -23° axis -->
+    <line x1="-120.0" y1="610.7" x2="920.0" y2="169.3" stroke="#23232C" stroke-width="1.2"/>
+    <line x1="28" y1="547.9" x2="152" y2="495.3" stroke="#E60012" stroke-width="1.5" opacity="0.55"/>
+    <line x1="648" y1="284.7" x2="772" y2="232.1" stroke="#FFFFFF" stroke-width="1.2" opacity="0.22"/>
 
-  <!-- Emblem center: (400, 386) -->
-  <g transform="translate(400, 386)">
-    <!-- Outer hairline calibration ring -->
-    <circle r="236" fill="none" stroke="#3F3F46" stroke-width="2"/>
-    <circle r="218" fill="none" stroke="#18181B" stroke-width="1"/>
-
-    <!-- 12 radial calibration ticks -->
-    <g stroke-linecap="square">
-      <line x1="0" y1="-234" x2="0" y2="-188" stroke="#FFFFFF" stroke-width="5"/>
-      <line x1="0" y1="188" x2="0" y2="234" stroke="#FFFFFF" stroke-width="5"/>
-      <line x1="-234" y1="0" x2="-188" y2="0" stroke="#FFFFFF" stroke-width="5"/>
-      <line x1="188" y1="0" x2="234" y2="0" stroke="#FFFFFF" stroke-width="5"/>
-
-      <line x1="102" y1="-176.7" x2="117" y2="-202.6" stroke="#A1A1AA" stroke-width="2.5"/>
-      <line x1="176.7" y1="-102" x2="202.6" y2="-117" stroke="#A1A1AA" stroke-width="2.5"/>
-      <line x1="176.7" y1="102" x2="202.6" y2="117" stroke="#A1A1AA" stroke-width="2.5"/>
-      <line x1="102" y1="176.7" x2="117" y2="202.6" stroke="#A1A1AA" stroke-width="2.5"/>
-      <line x1="-102" y1="176.7" x2="-117" y2="202.6" stroke="#A1A1AA" stroke-width="2.5"/>
-      <line x1="-176.7" y1="102" x2="-202.6" y2="117" stroke="#A1A1AA" stroke-width="2.5"/>
-      <line x1="-176.7" y1="-102" x2="-202.6" y2="-117" stroke="#A1A1AA" stroke-width="2.5"/>
-      <line x1="-102" y1="-176.7" x2="-117" y2="-202.6" stroke="#A1A1AA" stroke-width="2.5"/>
+    <!-- Subtle outer plate border + stark corner registration brackets -->
+    <rect x="28" y="28" width="744" height="744" fill="none" stroke="#1E1E26" stroke-width="1.2"/>
+    <g stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="square" fill="none">
+      <path d="M28,62 V28 H62"/>
+      <path d="M738,28 H772 V62"/>
+      <path d="M28,738 V772 H62"/>
+      <path d="M738,772 H772 V738"/>
     </g>
 
-    <!-- Optical rotor arcs -->
-    <path d="M 118.4,-118.4 A 167.4,167.4 0 0 1 161.7,43.3" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="butt"/>
-    <path d="M -118.4,118.4 A 167.4,167.4 0 0 1 -161.7,-43.3" fill="none" stroke="#52525B" stroke-width="3" stroke-linecap="butt"/>
+    <!-- Minimal top technical plate index -->
+    <text x="54" y="64" fill="#7C7C88" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" letter-spacing="3.2">GUNTHER // ORBIS OS</text>
+    <rect x="676" y="54" width="7" height="7" fill="#E60012"/>
+    <text x="746" y="64" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700" letter-spacing="2.8" text-anchor="end">v7.3.0</text>
 
-    <!-- Subtle axial crosshair hairlines -->
-    <line x1="-180" y1="0" x2="-142" y2="0" stroke="#52525B" stroke-width="1.5"/>
-    <line x1="142" y1="0" x2="180" y2="0" stroke="#52525B" stroke-width="1.5"/>
-    <line x1="0" y1="-180" x2="0" y2="-142" stroke="#52525B" stroke-width="1.5"/>
-    <line x1="0" y1="142" x2="0" y2="180" stroke="#52525B" stroke-width="1.5"/>
+    <!-- Whisper ghost outer orbit arcs -->
+    <path d="M432.10,161.60 A230.64,230.64 0 0,1 542.00,208.25" fill="none" stroke="#2D2D38" stroke-width="1.5" stroke-linecap="butt"/>
+    <path d="M352.05,615.60 A230.64,230.64 0 0,1 239.78,555.91" fill="none" stroke="#2D2D38" stroke-width="1.5" stroke-linecap="butt"/>
 
-    <!-- Chamfered octagonal silicon-die frame -->
-    <polygon points="-86,-132 86,-132 132,-86 132,86 86,132 -86,132 -132,86 -132,-86"
-             fill="#09090B" stroke="#FFFFFF" stroke-width="6"/>
-    <!-- Inner die micro-hairline -->
-    <polygon points="-78,-118 78,-118 118,-78 118,78 78,118 -78,118 -118,78 -118,-78"
-             fill="none" stroke="#27272A" stroke-width="1.5"/>
+    <!-- Primary eccentric broken astrolabe arcs -->
+    <path d="M213.51,343.50 A192.20,192.20 0 0,1 373.25,199.67" fill="none" stroke="#FFFFFF" stroke-width="8.5" stroke-linecap="butt"/>
+    <path d="M582.37,442.29 A189.72,189.72 0 0,1 419.83,578.68" fill="none" stroke="#FFFFFF" stroke-width="8.5" stroke-linecap="butt"/>
 
-    <!-- Corner diagonal micro-glints -->
-    <polygon points="-108,-108 -86,-108 -108,-86" fill="#FFFFFF"/>
-    <polygon points="108,108 86,108 108,86" fill="#FFFFFF"/>
+    <!-- Orphan counterweight beads -->
+    <circle cx="207.80" cy="376.36" r="10.91" fill="#E60012"/>
+    <circle cx="589.72" cy="403.64" r="10.91" fill="#FFFFFF"/>
 
-    <!-- Bold geometric V-Prism core glyph -->
-    <polygon points="-76,-48 -42,-48 0,34 42,-48 76,-48 16,74 -16,74" fill="#FFFFFF"/>
+    <!-- Upper & lower sheared monolith shards (analytical zero-clip paths, exact non-zero winding) -->
+    <path d="M429.74,176.79 L434.59,187.47 L440.01,197.92 L445.94,208.16 L458.95,228.11 L507.87,294.24 L520.03,312.72 L524.44,320.34 L314.08,409.63 L311.09,398.63 L309.54,388.96 L309.01,379.15 L309.54,369.33 L311.09,359.66 L313.57,350.11 L316.90,340.66 L320.98,331.29 L325.75,321.98 L331.11,312.72 L343.27,294.24 L385.26,237.85 L398.85,218.22 L405.19,208.16 L411.12,197.92 L416.55,187.47 L421.39,176.79 L425.57,165.87 Z M425.57,257.63 L420.07,274.60 L414.13,290.05 L394.09,336.19 L389.77,348.26 L386.60,360.36 L385.54,366.50 L384.88,372.75 L384.67,379.67 L461.03,347.26 L457.05,336.19 L434.00,282.49 L428.24,266.32 Z" fill="#FFFFFF" fill-rule="evenodd"/>
+    <path d="M485.92,370.37 L488.91,381.37 L490.46,391.04 L490.99,400.85 L490.46,410.67 L488.91,420.34 L486.43,429.89 L483.10,439.34 L479.02,448.71 L474.25,458.02 L468.89,467.28 L456.73,485.76 L414.74,542.15 L401.15,561.78 L394.81,571.84 L388.88,582.08 L383.45,592.53 L378.61,603.21 L374.43,614.13 L370.26,603.21 L365.41,592.53 L359.99,582.08 L354.06,571.84 L341.05,551.89 L292.13,485.76 L279.97,467.28 L275.56,459.66 Z M338.97,432.74 L342.95,443.81 L359.95,482.71 L368.93,505.40 L374.43,522.37 L379.93,505.40 L385.87,489.95 L405.91,443.81 L410.23,431.74 L413.40,419.64 L414.46,413.50 L415.12,407.25 L415.33,400.33 Z" fill="#FFFFFF" fill-rule="evenodd"/>
 
-    <!-- 3 reactive telemetry bars centered inside the V crown -->
-    <rect x="-24" y="-58" width="10" height="32" fill="#FFFFFF"/>
-    <rect x="-5" y="-68" width="10" height="52" fill="#FFFFFF"/>
-    <rect x="14" y="-52" width="10" height="22" fill="#FFFFFF"/>
+    <!-- Tiny precision fault-seam telemetry ticks -->
+    <polygon points="254.75,447.68 284.43,435.09 287.33,441.93 257.65,454.53" fill="#E60012"/>
+    <polygon points="292.76,431.47 300.98,427.98 303.88,434.83 295.66,438.32" fill="#FFFFFF" opacity="0.72"/>
+    <polygon points="512.67,338.07 542.35,325.47 545.25,332.32 515.57,344.91" fill="#FFFFFF"/>
+    <polygon points="496.12,345.17 504.34,341.68 507.24,348.53 499.02,352.02" fill="#E60012"/>
+
+    <!-- Hypnotic tilted focal diamond-pupil suspended inside the diagonal void kerf -->
+    <path d="M386.89,319.28 L420.97,386.11 L413.11,460.72 L379.03,393.89 Z" fill="#E60012"/>
+    <circle cx="400.00" cy="390.00" r="6.82" fill="#050507"/>
+
+    <!-- Quiet museum caption footer -->
+    <line x1="54" y1="698" x2="746" y2="698" stroke="#22222B" stroke-width="1.2"/>
+    <line x1="54" y1="698" x2="92" y2="698" stroke="#E60012" stroke-width="2.4"/>
+    <text x="54" y="736" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18.5" font-weight="900" letter-spacing="4.6">PROJECT VALKYRIE</text>
+    <text x="746" y="736" fill="#9A9AA8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" letter-spacing="2.6" text-anchor="end">ARM64 JIT // VULKAN 1.1+</text>
   </g>
-
-  <!-- Bottom technical hairline & caption -->
-  <line x1="52" y1="696" x2="748" y2="696" stroke="#27272A" stroke-width="1.5"/>
-  <text x="52" y="734" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="900" letter-spacing="4">PROJECT VALKYRIE</text>
-  <text x="748" y="734" fill="#A1A1AA" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" letter-spacing="2.4" text-anchor="end">ARM64 JIT // VULKAN 1.1+</text>
 </svg>

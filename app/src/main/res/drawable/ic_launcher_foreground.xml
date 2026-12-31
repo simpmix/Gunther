@@ -3,44 +3,55 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Gunther Project Valkyrie: Persona-cutout high-contrast geometric emblem -->
-    <!-- Hard offset black starburst comic silhouette shadow -->
+    <!-- Project Valkyrie: Sheared Monolith sigil (kept strictly inside 66dp safe circle) -->
+
+    <!-- Eccentric broken astrolabe arcs -->
     <path
-        android:fillColor="#060608"
-        android:pathData="M56.5,24 L62.5,33 L73,29 L73,40 L83.5,43.5 L77.5,52.5 L83.5,62 L73,66 L73,77 L62.5,73.5 L56.5,82.5 L50.5,73.5 L40,77 L40,66 L29.5,62 L35.5,52.5 L29.5,43.5 L40,40 L40,29 L50.5,33 Z" />
-    <!-- Outer crisp Stark White starburst crown -->
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="butt"
+        android:pathData="M28.28,47.59 A26.51,26.51 0 0,1 50.31,27.75" />
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,22 L60,31 L70.5,27 L70.5,38 L81,41.5 L75,50.5 L81,60 L70.5,64 L70.5,75 L60,71.5 L54,80.5 L48,71.5 L37.5,75 L37.5,64 L27,60 L33,50.5 L27,41.5 L37.5,38 L37.5,27 L48,31 Z" />
-    <!-- Tilted chamfered octagonal Pitch Black silicon die -->
-    <path
-        android:fillColor="#060608"
-        android:strokeColor="#E60012"
-        android:strokeWidth="2.4"
-        android:pathData="M41,33 H67 L75,41 V67 L67,75 H41 L33,67 V41 Z" />
-    <!-- Electric Cyan & Acid Yellow sharp diagonal inner corner flashes -->
-    <path
-        android:fillColor="#00E5FF"
-        android:pathData="M35.5,41.5 L42.5,35.5 H46 L35.5,46 Z" />
-    <path
-        android:fillColor="#FFE100"
-        android:pathData="M72.5,66.5 L65.5,72.5 H62 L72.5,62 Z" />
-    <!-- Hard Crimson offset shadow under V-Prism -->
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="butt"
+        android:pathData="M79.15,61.21 A26.16,26.16 0 0,1 56.73,80.02" />
+
+    <!-- Orphan counterweight beads -->
     <path
         android:fillColor="#E60012"
-        android:pathData="M40.5,43.5 H49.5 L56.5,60.5 L63.5,43.5 H72.5 L59.5,71.5 H53.5 Z" />
-    <!-- Razor Stark White V-Prism Valkyrie core glyph -->
+        android:pathData="M25.99,52.12 a1.50,1.50 0 1,0 3.01,0 a1.50,1.50 0 1,0 -3.01,0 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M38,41.5 H47 L54,58.5 L61,41.5 H70 L57,69.5 H51 Z" />
-    <!-- Vivid Hot Magenta + Cyan + Yellow micro telemetry keystone bars inside V crown -->
+        android:pathData="M78.66,55.88 a1.50,1.50 0 1,0 3.01,0 a1.50,1.50 0 1,0 -3.01,0 Z" />
+
+    <!-- Upper sheared monolith shard (with opposite-wound lancet cutout) -->
     <path
-        android:fillColor="#00E5FF"
-        android:pathData="M49.5,41.5 H52.2 V47.5 H49.5 Z" />
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M58.10,24.60 L58.77,26.07 L59.52,27.51 L60.34,28.92 L62.13,31.67 L68.88,40.79 L70.55,43.34 L71.16,44.39 L42.15,56.71 L41.74,55.19 L41.53,53.86 L41.45,52.50 L41.53,51.15 L41.74,49.82 L42.08,48.50 L42.54,47.20 L43.10,45.90 L43.76,44.62 L44.50,43.34 L46.18,40.79 L51.97,33.02 L53.84,30.31 L54.72,28.92 L55.53,27.51 L56.28,26.07 L56.95,24.60 L57.53,23.09 Z M57.53,35.75 L56.77,38.09 L55.95,40.22 L53.18,46.58 L52.59,48.24 L52.15,49.91 L52.01,50.76 L51.91,51.62 L51.89,52.58 L62.42,48.11 L61.87,46.58 L58.69,39.17 L57.89,36.94 Z" />
+
+    <!-- Lower sheared monolith shard (with opposite-wound lancet cutout) -->
     <path
-        android:fillColor="#FFE100"
-        android:pathData="M52.7,41.5 H55.3 V49.5 H52.7 Z" />
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M65.85,51.29 L66.26,52.81 L66.47,54.14 L66.55,55.50 L66.47,56.85 L66.26,58.18 L65.92,59.50 L65.46,60.80 L64.90,62.10 L64.24,63.38 L63.50,64.66 L61.82,67.21 L56.03,74.98 L54.16,77.69 L53.28,79.08 L52.47,80.49 L51.72,81.93 L51.05,83.40 L50.47,84.91 L49.90,83.40 L49.23,81.93 L48.48,80.49 L47.66,79.08 L45.87,76.33 L39.12,67.21 L37.45,64.66 L36.84,63.61 Z M45.58,59.89 L46.13,61.42 L48.48,66.79 L49.72,69.91 L50.47,72.25 L51.23,69.91 L52.05,67.78 L54.82,61.42 L55.41,59.76 L55.85,58.09 L55.99,57.24 L56.09,56.38 L56.11,55.42 Z" />
+
+    <!-- Minimal fault-seam register ticks -->
     <path
-        android:fillColor="#FF2E88"
-        android:pathData="M55.8,41.5 H58.5 V46.2 H55.8 Z" />
+        android:fillColor="#E60012"
+        android:pathData="M33.95,61.91 L38.04,60.17 L38.48,61.21 L34.39,62.95 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M69.52,46.79 L73.61,45.05 L74.05,46.09 L69.96,47.83 Z" />
+
+    <!-- Hypnotic tilted focal diamond pupil floating inside the void kerf -->
+    <path
+        android:fillColor="#E60012"
+        android:pathData="M52.16,44.08 L56.96,53.45 L55.84,63.92 L51.04,54.55 Z" />
+    <path
+        android:fillColor="#060609"
+        android:pathData="M53.06,54.00 a0.94,0.94 0 1,0 1.88,0 a0.94,0.94 0 1,0 -1.88,0 Z" />
 </vector>
