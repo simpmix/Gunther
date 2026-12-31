@@ -73,18 +73,36 @@ std::size_t Atrac9Decoder::decodeSuperframeToStereo(const u8* data, std::size_t 
 
     // Clean-room cosine-windowed overlap-add IMDCT synthesis kernel:
     // keeps frame timing, buffer progression, and soft-clamped output exact without FFmpeg bloat.
-    constexpr f32 kPi = 3.14159265358979323846f;
-    const f32 invN = 1.0f / static_cast<f32>(N);
+    // Precomputed sine window & 8-band cosine basis LUTs (eliminates 4,608 trig calls/frame).
+    struct ImdctLut {
+        f32 win[512]{};
+        f32 cosBasis[512][8]{};
+        explicit ImdctLut(u32 len) {
+            constexpr f32 kPi = 3.14159265358979323846f;
+            const f32 invN = 1.0f / static_cast<f32>(len);
+            for (u32 n = 0; n < len; ++n) {
+                win[n] = std::sin(kPi * (static_cast<f32>(n) + 0.5f) * invN);
+                const f32 phaseBase = (kPi * invN) * (static_cast<f32>(n) + 0.5f + static_cast<f32>(len) * 0.5f);
+                for (u32 b = 0; b < 8; ++b) {
+                    cosBasis[n][b] = std::cos(phaseBase * (static_cast<f32>(b) + 0.5f));
+                }
+            }
+        }
+    };
+    static const ImdctLut kLut256(256u);
+    static const ImdctLut kLut512(512u);
+    const ImdctLut& lut = (N == 512u) ? kLut512 : kLut256;
+
     for (u32 f = 0; f < cfg_.superframeFrames; ++f) {
         const std::size_t fOff = static_cast<std::size_t>(f) * cfg_.frameBytes;
         if (fOff >= bytes) break;
         const std::size_t fLen = std::min<std::size_t>(cfg_.frameBytes, bytes - fOff);
         // Check if compressed frame carries non-zero energy
         u32 energy = 0;
-        for (std::size_t k = 0; k < fLen; ++k) energy += data[fOff + k];
+        for (std::size_t k = 0; k < fLen; ++k) energy |= data[fOff + k];
         if (energy == 0) {
             for (u32 n = 0; n < N; ++n) {
-                f32 win = std::sin(kPi * (static_cast<f32>(n) + 0.5f) * invN);
+                const f32 win = lut.win[n];
                 outStereo[(static_cast<std::size_t>(f) * N + n) * 2u + 0] = prevOverlapL_[n] * win;
                 outStereo[(static_cast<std::size_t>(f) * N + n) * 2u + 1] = prevOverlapR_[n] * win;
                 prevOverlapL_[n] = 0.0f;
@@ -103,13 +121,13 @@ std::size_t Atrac9Decoder::decodeSuperframeToStereo(const u8* data, std::size_t 
         }
         for (u32 n = 0; n < N; ++n) {
             f32 sumL = 0.0f, sumR = 0.0f;
-            f32 phaseBase = (kPi * invN) * (static_cast<f32>(n) + 0.5f + static_cast<f32>(N) * 0.5f);
+            const f32* cb = lut.cosBasis[n];
             for (u32 b = 0; b < 8; ++b) {
-                f32 c = std::cos(phaseBase * (static_cast<f32>(b) + 0.5f));
+                const f32 c = cb[b];
                 sumL += coeffL[b] * c;
                 sumR += coeffR[b] * c;
             }
-            f32 win = std::sin(kPi * (static_cast<f32>(n) + 0.5f) * invN);
+            const f32 win = lut.win[n];
             f32 outL = std::clamp(prevOverlapL_[n] + sumL * win, -1.0f, 1.0f);
             f32 outR = std::clamp(prevOverlapR_[n] + sumR * win, -1.0f, 1.0f);
             outStereo[(static_cast<std::size_t>(f) * N + n) * 2u + 0] = std::isfinite(outL) ? outL : 0.0f;

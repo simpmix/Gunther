@@ -47,7 +47,7 @@ void registerLibKernel(HleRegistry& reg) {
     });
 
     reg.registerFunc(kMod, "sceKernelGetDirectMemorySize", [](HleContext& ctx, CpuState& cpu) {
-        cpu.gpr[RAX] = ctx.mem.kDirectMemoryTotal;
+        cpu.gpr[RAX] = ctx.mem.directMemoryBudget();
     });
 
     reg.registerFunc(kMod, "sceKernelAllocateDirectMemory", [](HleContext& ctx, CpuState& cpu) {
@@ -122,12 +122,26 @@ void registerLibKernel(HleRegistry& reg) {
     reg.registerFunc(kMod, "sceKernelRead", [](HleContext& ctx, CpuState& cpu) {
         i32 fd = static_cast<i32>(cpu.gpr[RDI]);
         VAddr dst = cpu.gpr[RSI];
-        u64 size = cpu.gpr[RDX];
-        if (size > 16u * 1024u * 1024u) size = 16u * 1024u * 1024u;
-        std::vector<u8> buf(static_cast<std::size_t>(size));
-        i64 n = ctx.vfs.read(fd, buf.data(), size);
-        if (n > 0) ctx.mem.writeBytes(dst, buf.data(), static_cast<std::size_t>(n));
-        cpu.gpr[RAX] = static_cast<u64>(n);
+        u64 remaining = std::min<u64>(cpu.gpr[RDX], 16u * 1024u * 1024u);
+        i64 totalGot = 0;
+        ctx.ioScratch.resize(65536);
+        while (remaining > 0) {
+            u64 chunk = std::min<u64>(remaining, 65536);
+            i64 got = ctx.vfs.read(fd, ctx.ioScratch.data(), chunk);
+            if (got < 0) {
+                if (totalGot == 0) totalGot = got;
+                break;
+            }
+            if (got == 0) break;
+            if (!ctx.mem.writeBytes(dst + static_cast<u64>(totalGot), ctx.ioScratch.data(), static_cast<std::size_t>(got))) {
+                if (totalGot == 0) totalGot = -1;
+                break;
+            }
+            totalGot += got;
+            remaining -= static_cast<u64>(got);
+            if (static_cast<u64>(got) < chunk) break;
+        }
+        cpu.gpr[RAX] = static_cast<u64>(totalGot);
     });
 
     reg.registerFunc(kMod, "sceKernelWrite", [](HleContext& ctx, CpuState& cpu) {
@@ -583,13 +597,6 @@ void registerLibKernel(HleRegistry& reg) {
         std::string path = ctx.mem.readCString(cpu.gpr[RDI]);
         cpu.gpr[RAX] = ctx.vfs.exists(path) ? SCE_OK : static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ENOENT));
     });
-    reg.registerFunc(kMod, "sceKernelGetModuleList", [](HleContext& ctx, CpuState& cpu) {
-        VAddr listPtr = cpu.gpr[RDI];
-        VAddr outNum = cpu.gpr[RDX];
-        if (listPtr != 0 && cpu.gpr[RSI] >= 1) ctx.mem.write(listPtr, static_cast<i32>(1));
-        if (outNum != 0) ctx.mem.write(outNum, static_cast<u64>(1));
-        cpu.gpr[RAX] = SCE_OK;
-    });
     reg.registerFunc(kMod, "scePthreadMutexattrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadMutexattrSettype", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadMutexattrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
@@ -845,7 +852,12 @@ void registerLibKernel(HleRegistry& reg) {
         u64 len = cpu.gpr[RSI];
         u32 prot = static_cast<u32>(cpu.gpr[RDX]);
         PAddr phys = cpu.gpr[R8];
-        std::string name = (cpu.gpr[RSP] != 0) ? "direct_named" : "direct_mem";
+        VAddr namePtr = 0;
+        std::string name = "direct_mem";
+        if (cpu.gpr[RSP] != 0 && ctx.mem.read(cpu.gpr[RSP] + 8, namePtr) && namePtr != 0) {
+            std::string parsed = ctx.mem.readCString(namePtr, 64);
+            if (!parsed.empty()) name = std::move(parsed);
+        }
         VAddr desired = 0;
         if (addrPtr != 0) ctx.mem.read(addrPtr, desired);
         u32 gProt = MemProt::Read | ((prot & 2) ? MemProt::Write : 0) | ((prot & 4) ? MemProt::Exec : 0);
@@ -917,39 +929,9 @@ void registerLibKernel(HleRegistry& reg) {
         if (saved >= 0) ctx.vfs.lseek(fd, saved, SEEK_SET);
         cpu.gpr[RAX] = static_cast<u64>(wrote);
     });
-    reg.registerFunc(kMod, "sceKernelGettimeofday", [](HleContext& ctx, CpuState& cpu) {
-        auto now = std::chrono::system_clock::now().time_since_epoch();
-        u64 us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
-        if (cpu.gpr[RDI] != 0) {
-            ctx.mem.write(cpu.gpr[RDI] + 0, static_cast<i64>(us / 1000000ULL));
-            ctx.mem.write(cpu.gpr[RDI] + 8, static_cast<i64>(us % 1000000ULL));
-        }
-        cpu.gpr[RAX] = SCE_OK;
-    });
-    reg.registerFunc(kMod, "sceKernelClockGettime", [](HleContext& ctx, CpuState& cpu) {
-        auto now = std::chrono::steady_clock::now().time_since_epoch();
-        u64 ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-        if (cpu.gpr[RSI] != 0) {
-            ctx.mem.write(cpu.gpr[RSI] + 0, static_cast<i64>(ns / 1000000000ULL));
-            ctx.mem.write(cpu.gpr[RSI] + 8, static_cast<i64>(ns % 1000000000ULL));
-        }
-        cpu.gpr[RAX] = SCE_OK;
-    });
     reg.registerFunc(kMod, "sceKernelGetCpuFrequency", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1600000000ULL; });
-    reg.registerFunc(kMod, "scePthreadAttrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadAttrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadAttrSetstacksize", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadAttrGetstacksize", [](HleContext& ctx, CpuState& cpu) {
-        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u64>(512ULL * 1024ULL));
-        cpu.gpr[RAX] = SCE_OK;
-    });
-    reg.registerFunc(kMod, "scePthreadAttrSetdetachstate", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadMutexattrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadMutexattrSettype", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadMutexattrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadCondattrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadCondattrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadSelf", [](HleContext& ctx, CpuState& cpu) { cpu.gpr[RAX] = static_cast<u64>(ctx.activeTid); });
     reg.registerFunc(kMod, "scePthreadSetaffinity", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadGetaffinity", [](HleContext& ctx, CpuState& cpu) {
         if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u64>(0x3FULL)); // 6 Jaguar cores

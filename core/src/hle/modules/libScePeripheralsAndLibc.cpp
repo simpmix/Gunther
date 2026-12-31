@@ -163,12 +163,25 @@ void registerLibSceAudioOut(HleRegistry& reg) {
                 ctx.audio.pushFloatMono(ctx.audioFloatScratch.data(), port.samplesNum);
             }
         } else if (port.param == 4) {
-            // 7.1 float (8 channels) -> clean stereo downmix
+            // 7.1 float (8 channels) -> clean zero-alloc chunked stereo downmix
             ctx.audioFloatScratch.resize(port.samplesNum * 8u);
             if (ctx.mem.readBytes(ptr, ctx.audioFloatScratch.data(), port.samplesNum * 32u)) {
-                std::vector<f32> stereo;
-                audio::downmixToStereo(ctx.audioFloatScratch.data(), 8, port.samplesNum, stereo);
-                ctx.audio.pushFloatStereo(stereo.data(), port.samplesNum);
+                constexpr f32 kCenterMix = 0.70710678f;
+                constexpr f32 kSurroundMix = 0.5f;
+                f32 chunk[512];
+                u32 off = 0;
+                while (off < port.samplesNum) {
+                    u32 n = std::min<u32>(256u, port.samplesNum - off);
+                    for (u32 i = 0; i < n; ++i) {
+                        const f32* s = ctx.audioFloatScratch.data() + (off + i) * 8u;
+                        f32 l = s[0] + s[2] * kCenterMix + (s[4] + s[6]) * kSurroundMix;
+                        f32 rr = s[1] + s[2] * kCenterMix + (s[5] + s[7]) * kSurroundMix;
+                        chunk[i * 2u + 0] = std::clamp(std::isfinite(l) ? l : 0.0f, -1.0f, 1.0f);
+                        chunk[i * 2u + 1] = std::clamp(std::isfinite(rr) ? rr : 0.0f, -1.0f, 1.0f);
+                    }
+                    ctx.audio.pushFloatStereo(chunk, n);
+                    off += n;
+                }
             }
         } else {
             // Float stereo (param == 3)
@@ -568,12 +581,8 @@ void registerLibSceLibcInternal(HleRegistry& reg) {
         u8 val = static_cast<u8>(cpu.gpr[RSI]);
         u64 n = cpu.gpr[RDX];
         if (n <= 16u * 1024u * 1024u) {
-            if (val == 0) {
-                ctx.mem.zeroRange(dst, n);
-            } else {
-                std::vector<u8> buf(static_cast<std::size_t>(n), val);
-                ctx.mem.writeBytes(dst, buf.data(), buf.size());
-            }
+            if (val == 0) ctx.mem.zeroRange(dst, n);
+            else ctx.mem.fillBytes(dst, val, n);
         }
         cpu.gpr[RAX] = dst;
     });
@@ -644,11 +653,21 @@ void registerLibSceLibcInternal(HleRegistry& reg) {
         cpu.halted = true;
     });
     reg.registerFunc(kMod, "memcmp", [](HleContext& ctx, CpuState& cpu) {
-        u64 n = std::min<u64>(cpu.gpr[RDX], 1024 * 1024);
-        std::vector<u8> a(static_cast<std::size_t>(n)), b(static_cast<std::size_t>(n));
-        ctx.mem.readBytes(cpu.gpr[RDI], a.data(), a.size());
-        ctx.mem.readBytes(cpu.gpr[RSI], b.data(), b.size());
-        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(std::memcmp(a.data(), b.data(), a.size())));
+        u64 remaining = std::min<u64>(cpu.gpr[RDX], 1024 * 1024);
+        VAddr pa = cpu.gpr[RDI];
+        VAddr pb = cpu.gpr[RSI];
+        u8 ba[4096], bb[4096];
+        i32 res = 0;
+        while (remaining > 0) {
+            std::size_t chunk = static_cast<std::size_t>(std::min<u64>(remaining, sizeof(ba)));
+            if (!ctx.mem.readBytes(pa, ba, chunk) || !ctx.mem.readBytes(pb, bb, chunk)) break;
+            res = std::memcmp(ba, bb, chunk);
+            if (res != 0) break;
+            pa += chunk;
+            pb += chunk;
+            remaining -= chunk;
+        }
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(res));
     });
     reg.registerFunc(kMod, "strncpy", [](HleContext& ctx, CpuState& cpu) {
         std::string s = ctx.mem.readCString(cpu.gpr[RSI], static_cast<std::size_t>(cpu.gpr[RDX]));

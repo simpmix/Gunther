@@ -405,6 +405,11 @@ bool MemoryManager::fillBytes(VAddr addr, u8 value, u64 size) {
     if (size == 0) return true;
     if (addr + size < addr) return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (isArenaBackedLocked(addr, size)) {
+        std::memset(arena_.guestBase() + addr, value, static_cast<std::size_t>(size));
+        arena_.dirtyTracker().markDirty(addr, size);
+        return true;
+    }
     u64 remaining = size;
     VAddr cur = addr;
     bool hitCode = false;
@@ -442,6 +447,11 @@ bool MemoryManager::zeroRange(VAddr addr, u64 size) {
     if (size == 0) return true;
     if (addr + size < addr) return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (isArenaBackedLocked(addr, size)) {
+        std::memset(arena_.guestBase() + addr, 0, static_cast<std::size_t>(size));
+        arena_.dirtyTracker().markDirty(addr, size);
+        return true;
+    }
     u64 remaining = size;
     VAddr cur = addr;
     bool hitCode = false;
@@ -466,6 +476,12 @@ bool MemoryManager::zeroRange(VAddr addr, u64 size) {
 bool MemoryManager::copyWithin(VAddr dst, VAddr src, u64 size) {
     if (size == 0 || dst == src) return true;
     if (size > 64ULL * 1024ULL * 1024ULL || dst + size < dst || src + size < src) return false;
+    // Fast stack buffer for small/medium copies avoids heap allocation on HLE memcpy/memmove & REP MOVS.
+    if (size <= 4096u) {
+        u8 tmp[4096];
+        if (!readBytes(src, tmp, static_cast<std::size_t>(size))) return false;
+        return writeBytes(dst, tmp, static_cast<std::size_t>(size));
+    }
     std::vector<u8> tmp(static_cast<std::size_t>(size));
     if (!readBytes(src, tmp.data(), tmp.size())) return false;
     return writeBytes(dst, tmp.data(), tmp.size());
@@ -587,10 +603,16 @@ std::string MemoryManager::readCString(VAddr addr, std::size_t maxLen) const {
     while (remaining > 0) {
         if (cur < addr) break;
         u64 pageOff = cur & kPageMask;
-        auto it = pages_.find(cur >> 12);
-        if (it == pages_.end()) break;
-        const u8* p = it->second.data->data() + pageOff;
         std::size_t avail = std::min<std::size_t>(remaining, static_cast<std::size_t>(kPageSize - pageOff));
+        const u8* p = nullptr;
+        auto it = pages_.find(cur >> 12);
+        if (it != pages_.end()) {
+            p = it->second.data->data() + pageOff;
+        } else if (isArenaBackedLocked(cur, avail)) {
+            p = arena_.guestBase() + cur;
+        } else {
+            break;
+        }
         const void* nul = std::memchr(p, 0, avail);
         if (nul) {
             std::size_t len = static_cast<std::size_t>(static_cast<const u8*>(nul) - p);

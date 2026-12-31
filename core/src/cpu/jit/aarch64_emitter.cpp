@@ -28,6 +28,15 @@ void AArch64Emitter::patchCbz(std::size_t idx, u8 rt, bool is64, bool nonZero, s
     code_[idx] = (sf << 31) | 0x34000000u | (op << 24) | ((static_cast<u32>(delta) & 0x7FFFFu) << 5) | (rt & 0x1Fu);
 }
 
+void AArch64Emitter::patchTbz(std::size_t idx, u8 rt, u8 bit, bool nonZero, std::size_t targetIdx) {
+    i32 delta = static_cast<i32>(targetIdx) - static_cast<i32>(idx);
+    u32 b5 = (static_cast<u32>(bit) >> 5) & 1u;
+    u32 b40 = static_cast<u32>(bit) & 0x1Fu;
+    u32 op = nonZero ? 1u : 0u;
+    code_[idx] = (b5 << 31) | 0x36000000u | (op << 24) | (b40 << 19) |
+                 ((static_cast<u32>(delta) & 0x3FFFu) << 5) | (rt & 0x1Fu);
+}
+
 void AArch64Emitter::nop() { emitWord(0xD503201Fu); }
 void AArch64Emitter::brk(u16 imm16) { emitWord(0xD4200000u | (static_cast<u32>(imm16) << 5)); }
 void AArch64Emitter::dmbIsh() { emitWord(0xD5033BBFu); }
@@ -147,6 +156,12 @@ void AArch64Emitter::orrReg(u8 rd, u8 rn, u8 rm, bool is64) {
              ((rm & 0x1Fu) << 16) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
 }
 
+void AArch64Emitter::orrRegLsl(u8 rd, u8 rn, u8 rm, u8 shift, bool is64) {
+    u32 sh = static_cast<u32>(shift) & (is64 ? 63u : 31u);
+    emitWord(((is64 ? 1u : 0u) << 31) | (1u << 29) | 0x0A000000u |
+             ((rm & 0x1Fu) << 16) | (sh << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+}
+
 void AArch64Emitter::eorReg(u8 rd, u8 rn, u8 rm, bool is64) {
     emitWord(((is64 ? 1u : 0u) << 31) | (2u << 29) | 0x0A000000u |
              ((rm & 0x1Fu) << 16) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
@@ -193,6 +208,72 @@ void AArch64Emitter::asrReg(u8 rd, u8 rn, u8 rm, bool is64) {
 
 void AArch64Emitter::rorReg(u8 rd, u8 rn, u8 rm, bool is64) {
     emitWord(((is64 ? 1u : 0u) << 31) | 0x1AC02C00u | ((rm & 0x1Fu) << 16) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+}
+
+void AArch64Emitter::lslImm(u8 rd, u8 rn, u8 shift, bool is64) {
+    u32 s = static_cast<u32>(shift) & (is64 ? 63u : 31u);
+    if (s == 0) { movReg(rd, rn, is64); return; }
+    if (is64) {
+        u32 immr = (64u - s) & 63u;
+        u32 imms = 63u - s;
+        emitWord(0xD3400000u | (immr << 16) | (imms << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    } else {
+        u32 immr = (32u - s) & 31u;
+        u32 imms = 31u - s;
+        emitWord(0x53000000u | (immr << 16) | (imms << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    }
+}
+
+void AArch64Emitter::lsrImm(u8 rd, u8 rn, u8 shift, bool is64) {
+    u32 s = static_cast<u32>(shift) & (is64 ? 63u : 31u);
+    if (s == 0) { movReg(rd, rn, is64); return; }
+    if (is64) {
+        emitWord(0xD3400000u | (s << 16) | (63u << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    } else {
+        emitWord(0x53000000u | (s << 16) | (31u << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    }
+}
+
+void AArch64Emitter::asrImm(u8 rd, u8 rn, u8 shift, bool is64) {
+    u32 s = static_cast<u32>(shift) & (is64 ? 63u : 31u);
+    if (s == 0) { movReg(rd, rn, is64); return; }
+    if (is64) {
+        emitWord(0x93400000u | (s << 16) | (63u << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    } else {
+        emitWord(0x13000000u | (s << 16) | (31u << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    }
+}
+
+void AArch64Emitter::rorImm(u8 rd, u8 rn, u8 shift, bool is64) {
+    u32 s = static_cast<u32>(shift) & (is64 ? 63u : 31u);
+    if (s == 0) { movReg(rd, rn, is64); return; }
+    emitWord((is64 ? 0x93C00000u : 0x13800000u) | ((rn & 0x1Fu) << 16) | (s << 10) | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+}
+
+void AArch64Emitter::sxt(u8 rd, u8 rn, u8 srcBytes, bool is64) {
+    if (srcBytes == 1) {
+        u32 base = is64 ? 0x93401C00u : 0x13001C00u;
+        emitWord(base | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    } else if (srcBytes == 2) {
+        u32 base = is64 ? 0x93403C00u : 0x13003C00u;
+        emitWord(base | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    } else if (srcBytes == 4 && is64) {
+        emitWord(0x93407C00u | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    } else {
+        movReg(rd, rn, is64);
+    }
+}
+
+void AArch64Emitter::uxt(u8 rd, u8 rn, u8 srcBytes) {
+    if (srcBytes == 1) {
+        // UBFM Wd, Wn, #0, #7 (zero-extends upper 32 bits of Xd automatically)
+        emitWord(0x53001C00u | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    } else if (srcBytes == 2) {
+        // UBFM Wd, Wn, #0, #15 (zero-extends upper 32 bits of Xd automatically)
+        emitWord(0x53003C00u | ((rn & 0x1Fu) << 5) | (rd & 0x1Fu));
+    } else {
+        movReg(rd, rn, false);
+    }
 }
 
 void AArch64Emitter::csel(u8 rd, u8 rn, u8 rm, A64Cond cond, bool is64) {

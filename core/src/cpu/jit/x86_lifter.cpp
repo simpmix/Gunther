@@ -67,18 +67,21 @@ ValueId emitConst(IrBlock& blk, u64 imm, u8 sz) {
     return blk.emit(ins);
 }
 
-void emitAluAndFlags(IrBlock& blk, u8 subOp, u8 dstReg, ValueId lhs, ValueId rhs, u8 sz, bool forceNoWriteBack = false) {
+bool isSupportedAluSubOp(u8 subOp) {
+    return subOp == 0 || subOp == 1 || subOp == 4 || subOp == 5 || subOp == 6 || subOp == 7;
+}
+
+ValueId emitAluAndFlagsVal(IrBlock& blk, u8 subOp, ValueId lhs, ValueId rhs, u8 sz) {
     IrOp op = IrOp::Nop;
     IrOp fop = IrOp::ComputeFlagsAdd;
-    bool writeBack = !forceNoWriteBack;
     switch (subOp) {
         case 0: op = IrOp::Add; fop = IrOp::ComputeFlagsAdd; break;
         case 1: op = IrOp::Or;  fop = IrOp::ComputeFlagsLogic; break;
         case 4: op = IrOp::And; fop = IrOp::ComputeFlagsLogic; break;
         case 5: op = IrOp::Sub; fop = IrOp::ComputeFlagsSub; break;
         case 6: op = IrOp::Xor; fop = IrOp::ComputeFlagsLogic; break;
-        case 7: op = IrOp::Sub; fop = IrOp::ComputeFlagsSub; writeBack = false; break; // CMP
-        default: return;
+        case 7: op = IrOp::Sub; fop = IrOp::ComputeFlagsSub; break; // CMP
+        default: return kInvalidValue;
     }
     IrInst alu{};
     alu.op = op;
@@ -97,10 +100,85 @@ void emitAluAndFlags(IrBlock& blk, u8 subOp, u8 dstReg, ValueId lhs, ValueId rhs
     flg.byteSize = sz;
     flg.flagsWritten = IrFlag::All;
     blk.emit(flg);
+    return res;
+}
 
-    if (writeBack) {
+void emitAluAndFlags(IrBlock& blk, u8 subOp, u8 dstReg, ValueId lhs, ValueId rhs, u8 sz, bool forceNoWriteBack = false) {
+    ValueId res = emitAluAndFlagsVal(blk, subOp, lhs, rhs, sz);
+    if (res != kInvalidValue && !forceNoWriteBack && subOp != 7) {
         emitWriteGpr(blk, dstReg, res, sz);
     }
+}
+
+// Decodes a ModRM memory operand (mod = 0/1/2) including SIB [base+index*scale+disp] and [rip+disp32].
+// Returns false if mod==3 or bytes are truncated. Does NOT emit IR if decoding fails!
+bool decodeMemEa(const u8* buf, std::size_t avail, std::size_t& pos, VAddr curRip,
+                 bool rexX, bool rexB, std::size_t immSize, IrBlock& blk, ValueId& outEa) {
+    if (pos >= avail) return false;
+    u8 modrm = buf[pos];
+    u8 mod = (modrm >> 6) & 3u;
+    u8 rmRaw = modrm & 7u;
+    if (mod == 3u) return false;
+
+    std::size_t p = pos + 1;
+    bool hasBase = true;
+    bool hasIndex = false;
+    bool ripRel = false;
+    u8 baseReg = 0;
+    u8 idxReg = 0;
+    u8 scale = 0;
+    if (rmRaw == 4u) {
+        if (p >= avail) return false;
+        u8 sib = buf[p++];
+        scale = static_cast<u8>((sib >> 6) & 3u);
+        idxReg = static_cast<u8>(((sib >> 3) & 7u) | (rexX ? 8 : 0));
+        baseReg = static_cast<u8>((sib & 7u) | (rexB ? 8 : 0));
+        if (idxReg != 4u) hasIndex = true;
+        if ((sib & 7u) == 5u && mod == 0u) hasBase = false;
+    } else if (rmRaw == 5u && mod == 0u) {
+        ripRel = true;
+        hasBase = false;
+    } else {
+        baseReg = static_cast<u8>(rmRaw | (rexB ? 8 : 0));
+    }
+
+    i64 disp = 0;
+    if (mod == 1u) {
+        if (p + 1 > avail) return false;
+        disp = static_cast<i8>(buf[p++]);
+    } else if (mod == 2u || (mod == 0u && !hasBase)) {
+        if (p + 4 > avail) return false;
+        disp = readI32(buf, p);
+    }
+
+    pos = p;
+    if (ripRel) {
+        VAddr ea = static_cast<VAddr>(static_cast<i64>(curRip + pos + immSize) + disp);
+        outEa = emitConst(blk, ea, 8);
+        return true;
+    }
+
+    ValueId ea = kInvalidValue;
+    if (hasBase) {
+        ea = emitReadGpr(blk, baseReg, 8);
+    }
+    if (hasIndex) {
+        ValueId idxVal = emitReadGpr(blk, idxReg, 8);
+        if (scale > 0) {
+            idxVal = blk.emit({IrOp::Shl, IrType::U64, kInvalidValue, idxVal, emitConst(blk, scale, 8), kInvalidValue, 0, 0, 8});
+        }
+        ea = (ea == kInvalidValue)
+                 ? idxVal
+                 : blk.emit({IrOp::Add, IrType::U64, kInvalidValue, ea, idxVal, kInvalidValue, 0, 0, 8});
+    }
+    if (ea == kInvalidValue) {
+        outEa = emitConst(blk, static_cast<u64>(disp), 8);
+    } else if (disp != 0) {
+        outEa = blk.emit({IrOp::Add, IrType::U64, kInvalidValue, ea, emitConst(blk, static_cast<u64>(disp), 8), kInvalidValue, 0, 0, 8});
+    } else {
+        outEa = ea;
+    }
+    return true;
 }
 
 } // namespace
@@ -121,7 +199,7 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             break;
         }
         std::size_t pos = 0;
-        bool rex = false, rexW = false, rexR = false, rexB = false;
+        bool rex = false, rexW = false, rexR = false, rexX = false, rexB = false;
         bool op66 = false, repF3 = false, repF2 = false;
         while (pos < avail && (buf[pos] == 0x66 || buf[pos] == 0xF3 || buf[pos] == 0xF2)) {
             if (buf[pos] == 0x66) op66 = true;
@@ -134,6 +212,7 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             rex = true;
             rexW = (r & 0x8) != 0;
             rexR = (r & 0x4) != 0;
+            rexX = (r & 0x2) != 0;
             rexB = (r & 0x1) != 0;
         }
         // Reject 16-bit operand-size integer overrides cleanly so they never mis-lift as 32-bit
@@ -156,6 +235,12 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 handled = true;
             }
         } else if (op == 0x90) { // NOP
+            handled = true;
+        } else if (op == 0x99) { // CDQ / CQO (does not modify RFLAGS)
+            ValueId rax = emitReadGpr(blk, RAX, sz);
+            ValueId sh = emitConst(blk, sz == 8 ? 63u : 31u, sz);
+            ValueId signMask = blk.emit({IrOp::Sar, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, rax, sh, kInvalidValue, 0, 0, sz});
+            emitWriteGpr(blk, RDX, signMask, sz);
             handled = true;
         } else if (op == 0xC3) { // RET
             blk.endsWithRet = true;
@@ -195,24 +280,27 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             emitWriteGpr(blk, reg, val, 8);
             blk.touchesMemory = true;
             handled = true;
-        } else if ((op == 0xC1 && pos + 2 <= avail) || (op == 0xD1 && pos + 1 <= avail)) { // SHL/SHR/SAR/ROR r, imm8/1
+        } else if ((op == 0xC1 && pos + 2 <= avail) || ((op == 0xD1 || op == 0xD3) && pos + 1 <= avail)) {
+            // SHL/SHR/SAR/ROR r, imm8 / 1 / CL
             u8 modrm = buf[pos];
             if (((modrm >> 6) & 3u) == 3u) {
                 pos++;
                 u8 subOp = static_cast<u8>((modrm >> 3) & 7u);
                 u8 dstReg = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
-                u8 imm = (op == 0xC1) ? buf[pos++] : 1u;
                 IrOp sop = (subOp == 1) ? IrOp::Ror : (subOp == 4) ? IrOp::Shl : (subOp == 5) ? IrOp::Shr : (subOp == 7) ? IrOp::Sar : IrOp::Nop;
                 if (sop != IrOp::Nop) {
                     ValueId lhs = emitReadGpr(blk, dstReg, sz);
-                    ValueId res = blk.emit({sop, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, lhs, emitConst(blk, imm, sz), kInvalidValue, 0, 0, sz});
+                    ValueId cnt = (op == 0xC1) ? emitConst(blk, buf[pos++], sz)
+                                : (op == 0xD1) ? emitConst(blk, 1u, sz)
+                                               : emitReadGpr(blk, RCX, sz);
+                    ValueId res = blk.emit({sop, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, lhs, cnt, kInvalidValue, 0, 0, sz});
                     emitWriteGpr(blk, dstReg, res, sz);
-                    // Shift/rotate RFLAGS side effects are not modeled yet; guard any later Jcc in this block.
+                    // Shift/rotate RFLAGS side effects are not modeled yet; guard any later Jcc/CMOVcc in this block.
                     flagsStale = true;
                     handled = true;
                 }
             }
-        } else if ((op == 0xF7) && pos < avail) { // NOT / NEG r & TEST r, imm32
+        } else if (op == 0xF7 && pos < avail) { // NOT / NEG r & TEST r, imm32
             u8 modrm = buf[pos];
             if (((modrm >> 6) & 3u) == 3u) {
                 u8 subOp = static_cast<u8>((modrm >> 3) & 7u);
@@ -265,9 +353,8 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
                 u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
                 ValueId v = emitReadGpr(blk, src, 4);
-                ValueId shl = blk.emit({IrOp::Shl, IrType::U64, kInvalidValue, v, emitConst(blk, 32, 8), kInvalidValue, 0, 0, 8});
-                ValueId sar = blk.emit({IrOp::Sar, IrType::U64, kInvalidValue, shl, emitConst(blk, 32, 8), kInvalidValue, 0, 0, 8});
-                emitWriteGpr(blk, dst, sar, 8);
+                ValueId sext = blk.emit({IrOp::SExt, IrType::U64, kInvalidValue, v, kInvalidValue, kInvalidValue, 4, 0, 8});
+                emitWriteGpr(blk, dst, sext, 8);
                 handled = true;
             }
         } else if (op == 0xFF && pos < avail) { // INC / DEC r
@@ -278,34 +365,27 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 if (subOp == 0 || subOp == 1) {
                     pos++;
                     emitAluAndFlags(blk, subOp == 0 ? 0 : 5, dstReg, emitReadGpr(blk, dstReg, sz), emitConst(blk, 1, sz), sz);
-                    // INC/DEC preserve CF in x86-64; ComputeFlagsAdd/Sub overwrites CF, so mark CF stale for CF-dependent Jcc.
+                    // INC/DEC preserve CF in x86-64; ComputeFlagsAdd/Sub overwrites CF, so mark CF stale for CF-dependent Jcc/CMOVcc.
                     flagsStale = false;
                     cfStale = true;
                     handled = true;
                 }
             }
-        } else if ((op == 0x89 || op == 0x8B || op == 0x8D) && pos < avail) { // MOV/LEA r, [base+disp8] & MOV [base+disp8], r & MOV r, r
+        } else if ((op == 0x89 || op == 0x8B || op == 0x8D) && pos < avail) {
+            // MOV r, r / MOV r, [mem] / MOV [mem], r / LEA r, [base+index*scale+disp] / [rip+disp32]
             u8 modrm = buf[pos];
             u8 mod = (modrm >> 6) & 3u;
-            u8 rmRaw = modrm & 7u;
+            u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
             if (mod == 3u && op != 0x8D) {
                 pos++;
-                u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
-                u8 rm = static_cast<u8>(rmRaw | (rexB ? 8 : 0));
+                u8 rm = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
                 u8 dst = (op == 0x89) ? rm : r;
                 u8 src = (op == 0x89) ? r : rm;
                 emitWriteGpr(blk, dst, emitReadGpr(blk, src, sz), sz);
                 handled = true;
-            } else if ((mod == 0u || mod == 1u) && rmRaw != 4u && !(mod == 0u && rmRaw == 5u)) {
-                if (mod == 0u || pos + 1 < avail) {
-                    pos++;
-                    i64 disp = (mod == 1u) ? static_cast<i8>(buf[pos++]) : 0;
-                    u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
-                    u8 base = static_cast<u8>(rmRaw | (rexB ? 8 : 0));
-                    ValueId ea = emitReadGpr(blk, base, 8);
-                    if (disp != 0) {
-                        ea = blk.emit({IrOp::Add, IrType::U64, kInvalidValue, ea, emitConst(blk, static_cast<u64>(disp), 8), kInvalidValue, 0, 0, 8});
-                    }
+            } else if (mod != 3u) {
+                ValueId ea = kInvalidValue;
+                if (decodeMemEa(buf, avail, pos, curRip, rexX, rexB, 0, blk, ea)) {
                     if (op == 0x8D) {
                         emitWriteGpr(blk, r, ea, sz);
                     } else if (op == 0x8B) {
@@ -322,44 +402,81 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                     handled = true;
                 }
             }
-        } else if ((op == 0x01 || op == 0x09 || op == 0x21 || op == 0x29 || op == 0x31 || op == 0x39) && pos < avail) {
-            // ADD/OR/AND/SUB/XOR/CMP r, r (reg-reg fast form)
+        } else if ((op == 0x01 || op == 0x09 || op == 0x21 || op == 0x29 || op == 0x31 || op == 0x39 ||
+                    op == 0x03 || op == 0x0B || op == 0x23 || op == 0x2B || op == 0x33 || op == 0x3B) && pos < avail) {
+            // ADD/OR/AND/SUB/XOR/CMP r/m, r AND r, r/m
             u8 modrm = buf[pos];
-            if (((modrm >> 6) & 3u) == 3u) {
+            u8 mod = (modrm >> 6) & 3u;
+            u8 subOp = static_cast<u8>((op >> 3) & 7u);
+            u8 regOp = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+            bool dstIsReg = (op & 2u) != 0;
+            if (mod == 3u) {
                 pos++;
-                u8 subOp = static_cast<u8>((op >> 3) & 7u);
-                u8 srcReg = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
-                u8 dstReg = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
-                ValueId lhs = emitReadGpr(blk, dstReg, sz);
-                ValueId rhs = emitReadGpr(blk, srcReg, sz);
-                emitAluAndFlags(blk, subOp, dstReg, lhs, rhs, sz);
+                u8 rmOp = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                u8 dstReg = dstIsReg ? regOp : rmOp;
+                u8 srcReg = dstIsReg ? rmOp : regOp;
+                emitAluAndFlags(blk, subOp, dstReg, emitReadGpr(blk, dstReg, sz), emitReadGpr(blk, srcReg, sz), sz);
                 flagsStale = false;
                 cfStale = false;
                 handled = true;
+            } else {
+                ValueId ea = kInvalidValue;
+                if (decodeMemEa(buf, avail, pos, curRip, rexX, rexB, 0, blk, ea)) {
+                    IrInst ld{};
+                    ld.op = IrOp::Load; ld.type = sz == 8 ? IrType::U64 : IrType::U32; ld.a = ea; ld.byteSize = sz;
+                    ValueId memVal = blk.emit(ld);
+                    blk.touchesMemory = true;
+                    ValueId regVal = emitReadGpr(blk, regOp, sz);
+                    if (dstIsReg) {
+                        emitAluAndFlags(blk, subOp, regOp, regVal, memVal, sz);
+                    } else {
+                        ValueId res = emitAluAndFlagsVal(blk, subOp, memVal, regVal, sz);
+                        if (subOp != 7) {
+                            IrInst st{};
+                            st.op = IrOp::Store; st.type = IrType::Void; st.a = ea; st.b = res; st.byteSize = sz;
+                            blk.emit(st);
+                        }
+                    }
+                    flagsStale = false;
+                    cfStale = false;
+                    handled = true;
+                }
             }
         } else if ((op == 0x81 || op == 0x83) && pos < avail) {
-            // ALU r, imm8/imm32
+            // ALU r/m, imm8/imm32 (reject ADC/SBB subOp 2/3 cleanly!)
             u8 modrm = buf[pos];
-            if (((modrm >> 6) & 3u) == 3u) {
-                pos++;
-                u8 subOp = static_cast<u8>((modrm >> 3) & 7u);
-                u8 dstReg = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
-                if (op == 0x83 && pos + 1 <= avail) {
-                    i64 simm = static_cast<i8>(buf[pos++]);
-                    ValueId lhs = emitReadGpr(blk, dstReg, sz);
-                    ValueId rhs = emitConst(blk, static_cast<u64>(simm), sz);
-                    emitAluAndFlags(blk, subOp, dstReg, lhs, rhs, sz);
-                    flagsStale = false;
-                    cfStale = false;
-                    handled = true;
-                } else if (op == 0x81 && pos + 4 <= avail) {
-                    i64 simm = readI32(buf, pos);
-                    ValueId lhs = emitReadGpr(blk, dstReg, sz);
-                    ValueId rhs = emitConst(blk, static_cast<u64>(simm), sz);
-                    emitAluAndFlags(blk, subOp, dstReg, lhs, rhs, sz);
-                    flagsStale = false;
-                    cfStale = false;
-                    handled = true;
+            u8 mod = (modrm >> 6) & 3u;
+            u8 subOp = static_cast<u8>((modrm >> 3) & 7u);
+            std::size_t immSz = (op == 0x83) ? 1u : 4u;
+            if (isSupportedAluSubOp(subOp)) {
+                if (mod == 3u) {
+                    pos++;
+                    if (pos + immSz <= avail) {
+                        u8 dstReg = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                        i64 simm = (op == 0x83) ? static_cast<i8>(buf[pos++]) : readI32(buf, pos);
+                        emitAluAndFlags(blk, subOp, dstReg, emitReadGpr(blk, dstReg, sz), emitConst(blk, static_cast<u64>(simm), sz), sz);
+                        flagsStale = false;
+                        cfStale = false;
+                        handled = true;
+                    }
+                } else {
+                    ValueId ea = kInvalidValue;
+                    if (decodeMemEa(buf, avail, pos, curRip, rexX, rexB, immSz, blk, ea) && pos + immSz <= avail) {
+                        i64 simm = (op == 0x83) ? static_cast<i8>(buf[pos++]) : readI32(buf, pos);
+                        IrInst ld{};
+                        ld.op = IrOp::Load; ld.type = sz == 8 ? IrType::U64 : IrType::U32; ld.a = ea; ld.byteSize = sz;
+                        ValueId memVal = blk.emit(ld);
+                        blk.touchesMemory = true;
+                        ValueId res = emitAluAndFlagsVal(blk, subOp, memVal, emitConst(blk, static_cast<u64>(simm), sz), sz);
+                        if (subOp != 7) {
+                            IrInst st{};
+                            st.op = IrOp::Store; st.type = IrType::Void; st.a = ea; st.b = res; st.byteSize = sz;
+                            blk.emit(st);
+                        }
+                        flagsStale = false;
+                        cfStale = false;
+                        handled = true;
+                    }
                 }
             }
         } else if (op == 0x85 && pos < avail) { // TEST r, r
@@ -373,7 +490,7 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 cfStale = false;
                 handled = true;
             }
-        } else if (op == 0x0F && pos + 1 < avail) { // SSE packed FP reg-reg
+        } else if (op == 0x0F && pos + 1 < avail) { // Two-byte opcodes
             u8 op2 = readU8(buf, pos);
             u8 modrm = buf[pos];
             if (((modrm >> 6) & 3u) == 3u) {
@@ -400,6 +517,22 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                     ins.imm = static_cast<u64>(dst) | (static_cast<u64>(src) << 4);
                     blk.emit(ins);
                     handled = true;
+                } else if (bitwisePsPd && (op2 == 0x28 || op2 == 0x29 || (plainPs && (op2 == 0x10 || op2 == 0x11)) ||
+                           (op66 && (op2 == 0x6F || op2 == 0x7F)))) {
+                    // MOVAPS/MOVAPD/MOVUPS/MOVDQA reg-reg -> VecOr dst, src, src (ARM64 MOV Vd.16B, Vs.16B)
+                    pos++;
+                    u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+                    u8 rm = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                    bool isLoad = (op2 == 0x28 || op2 == 0x10 || op2 == 0x6F);
+                    u8 dst = isLoad ? r : rm;
+                    u8 src = isLoad ? rm : r;
+                    IrInst ins{};
+                    ins.op = IrOp::VecOr;
+                    ins.type = IrType::Void;
+                    ins.reg = dst;
+                    ins.imm = static_cast<u64>(src) | (static_cast<u64>(src) << 4);
+                    blk.emit(ins);
+                    handled = true;
                 }
             }
             if (!handled && !op66 && !repF3 && !repF2 && op2 == 0xAF && ((modrm >> 6) & 3u) == 3u) { // IMUL r, r
@@ -412,15 +545,51 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 flagsStale = true;
                 handled = true;
             }
-            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && (op2 == 0xB6 || op2 == 0xB7) && ((modrm >> 6) & 3u) == 3u) { // MOVZX r, r8/r16
+            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && (op2 == 0xB6 || op2 == 0xB7) && ((modrm >> 6) & 3u) == 3u) {
+                // MOVZX r, r8/r16
                 pos++;
                 u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
                 u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
-                u64 mask = (op2 == 0xB6) ? 0xFFULL : 0xFFFFULL;
+                u64 srcBytes = (op2 == 0xB6) ? 1ULL : 2ULL;
                 if (rex || op2 == 0xB7 || src < 4 || src >= 8) {
                     ValueId v = emitReadGpr(blk, src, sz);
-                    ValueId masked = blk.emit({IrOp::And, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, emitConst(blk, mask, sz), kInvalidValue, 0, 0, sz});
-                    emitWriteGpr(blk, dst, masked, sz);
+                    ValueId zext = blk.emit({IrOp::ZExt, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, srcBytes, 0, sz});
+                    emitWriteGpr(blk, dst, zext, sz);
+                    handled = true;
+                }
+            }
+            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && (op2 == 0xBE || op2 == 0xBF) && ((modrm >> 6) & 3u) == 3u) {
+                // MOVSX r, r8/r16
+                pos++;
+                u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+                u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                u64 srcBytes = (op2 == 0xBE) ? 1ULL : 2ULL;
+                if (rex || op2 == 0xBF || src < 4 || src >= 8) {
+                    ValueId v = emitReadGpr(blk, src, sz);
+                    ValueId sext = blk.emit({IrOp::SExt, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue, v, kInvalidValue, kInvalidValue, srcBytes, 0, sz});
+                    emitWriteGpr(blk, dst, sext, sz);
+                    handled = true;
+                }
+            }
+            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && op2 >= 0x40 && op2 <= 0x4F && ((modrm >> 6) & 3u) == 3u) {
+                // CMOVcc r, r (Intel SDM Vol. 2A: 32-bit CMOVcc zero-extends upper 32 bits even when false)
+                u8 cc = static_cast<u8>(op2 & 0xFu);
+                const bool usesCf = (cc == 0x2u || cc == 0x3u || cc == 0x6u || cc == 0x7u);
+                if (cc != 0xAu && cc != 0xBu && !flagsStale && !(cfStale && usesCf)) {
+                    pos++;
+                    u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+                    u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                    ValueId trueVal = emitReadGpr(blk, src, sz);
+                    ValueId falseVal = emitReadGpr(blk, dst, sz);
+                    IrInst sel{};
+                    sel.op = IrOp::Select;
+                    sel.type = (sz == 8) ? IrType::U64 : IrType::U32;
+                    sel.a = trueVal;
+                    sel.b = falseVal;
+                    sel.reg = cc;
+                    sel.byteSize = sz;
+                    sel.flagsRead = IrFlag::All;
+                    emitWriteGpr(blk, dst, blk.emit(sel), sz);
                     handled = true;
                 }
             }

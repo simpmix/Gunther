@@ -77,13 +77,13 @@ public:
     u8* tlbLookup(u64 pageIdx) const {
         const u64 gen = tlbGen_.load(std::memory_order_acquire);
         const auto& e = tlb_[pageIdx & kTlbMask];
-        if (e.gen == gen && e.pageIdx == pageIdx) return e.ptr;
+        if (e.gen == gen && e.pageIdx == pageIdx) [[likely]] return e.ptr;
         return tlbFill(pageIdx);
     }
     // Single-thread relaxed TLB lookup using a slice-cached generation (eliminates per-op ARM64 ldar barriers).
     u8* tlbLookupFast(u64 pageIdx, u64 gen) const {
         const auto& e = tlb_[pageIdx & kTlbMask];
-        if (e.gen == gen && e.pageIdx == pageIdx) return e.ptr;
+        if (e.gen == gen && e.pageIdx == pageIdx) [[likely]] return e.ptr;
         return tlbFill(pageIdx);
     }
     u64 tlbGeneration() const { return tlbGen_.load(std::memory_order_acquire); }
@@ -93,11 +93,11 @@ public:
 
     // Fast single-thread read/write for the CPU interpreter hot path (falls back to locked path across pages)
     bool fastReadBytes(VAddr addr, void* dst, std::size_t size) const {
-        if (size == 0) return true;
+        if (size == 0) [[unlikely]] return true;
         u64 pageOff = addr & kPageMask;
-        if (pageOff + size <= kPageSize) {
+        if (pageOff + size <= kPageSize) [[likely]] {
             u8* p = tlbLookup(addr >> 12);
-            if (p) {
+            if (p) [[likely]] {
                 std::memcpy(dst, p + pageOff, size);
                 return true;
             }
@@ -106,11 +106,11 @@ public:
         return readBytes(addr, dst, size);
     }
     bool fastReadBytesFast(VAddr addr, void* dst, std::size_t size, u64 gen) const {
-        if (size == 0) return true;
+        if (size == 0) [[unlikely]] return true;
         u64 pageOff = addr & kPageMask;
-        if (pageOff + size <= kPageSize) {
+        if (pageOff + size <= kPageSize) [[likely]] {
             u8* p = tlbLookupFast(addr >> 12, gen);
-            if (p) {
+            if (p) [[likely]] {
                 std::memcpy(dst, p + pageOff, size);
                 return true;
             }
@@ -119,16 +119,16 @@ public:
         return readBytes(addr, dst, size);
     }
     bool fastWriteBytes(VAddr addr, const void* src, std::size_t size) {
-        if (size == 0) return true;
+        if (size == 0) [[unlikely]] return true;
         u64 pageOff = addr & kPageMask;
-        if (pageOff + size <= kPageSize) {
+        if (pageOff + size <= kPageSize) [[likely]] {
             u64 pageIdx = addr >> 12;
             const u64 gen = tlbGen_.load(std::memory_order_acquire);
             auto& e = tlb_[pageIdx & kTlbMask];
             u8* p = (e.gen == gen && e.pageIdx == pageIdx) ? e.ptr : tlbFill(pageIdx);
-            if (p) {
+            if (p) [[likely]] {
                 std::memcpy(p + pageOff, src, size);
-                if (tlb_[pageIdx & kTlbMask].isCode) {
+                if (tlb_[pageIdx & kTlbMask].isCode) [[unlikely]] {
                     bumpCodeGeneration();
                 }
                 return true;
@@ -138,15 +138,15 @@ public:
         return writeBytes(addr, src, size);
     }
     bool fastWriteBytesFast(VAddr addr, const void* src, std::size_t size, u64 gen) {
-        if (size == 0) return true;
+        if (size == 0) [[unlikely]] return true;
         u64 pageOff = addr & kPageMask;
-        if (pageOff + size <= kPageSize) {
+        if (pageOff + size <= kPageSize) [[likely]] {
             u64 pageIdx = addr >> 12;
             auto& e = tlb_[pageIdx & kTlbMask];
             u8* p = (e.gen == gen && e.pageIdx == pageIdx) ? e.ptr : tlbFill(pageIdx);
-            if (p) {
+            if (p) [[likely]] {
                 std::memcpy(p + pageOff, src, size);
-                if (tlb_[pageIdx & kTlbMask].isCode) {
+                if (tlb_[pageIdx & kTlbMask].isCode) [[unlikely]] {
                     bumpCodeGeneration();
                 }
                 return true;

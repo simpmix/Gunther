@@ -51,6 +51,7 @@ public:
     void patchB(std::size_t idx, std::size_t targetIdx);
     void patchBCond(std::size_t idx, A64Cond cond, std::size_t targetIdx);
     void patchCbz(std::size_t idx, u8 rt, bool is64, bool nonZero, std::size_t targetIdx);
+    void patchTbz(std::size_t idx, u8 rt, u8 bit, bool nonZero, std::size_t targetIdx);
 
     // Core scalar integer
     void nop();
@@ -79,6 +80,7 @@ public:
     void cmpReg(u8 rn, u8 rm, bool is64 = true);
     void andReg(u8 rd, u8 rn, u8 rm, bool is64 = true, bool setFlags = false);
     void orrReg(u8 rd, u8 rn, u8 rm, bool is64 = true);
+    void orrRegLsl(u8 rd, u8 rn, u8 rm, u8 shift, bool is64 = true);
     void eorReg(u8 rd, u8 rn, u8 rm, bool is64 = true);
     void mvnReg(u8 rd, u8 rm, bool is64 = true);
 
@@ -92,6 +94,12 @@ public:
     void lsrReg(u8 rd, u8 rn, u8 rm, bool is64 = true);
     void asrReg(u8 rd, u8 rn, u8 rm, bool is64 = true);
     void rorReg(u8 rd, u8 rn, u8 rm, bool is64 = true);
+    void lslImm(u8 rd, u8 rn, u8 shift, bool is64 = true);
+    void lsrImm(u8 rd, u8 rn, u8 shift, bool is64 = true);
+    void asrImm(u8 rd, u8 rn, u8 shift, bool is64 = true);
+    void rorImm(u8 rd, u8 rn, u8 shift, bool is64 = true);
+    void sxt(u8 rd, u8 rn, u8 srcBytes, bool is64 = true);
+    void uxt(u8 rd, u8 rn, u8 srcBytes);
 
     void csel(u8 rd, u8 rn, u8 rm, A64Cond cond, bool is64 = true);
     void cset(u8 rd, A64Cond cond, bool is64 = true);
