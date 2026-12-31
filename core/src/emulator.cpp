@@ -640,13 +640,12 @@ bool Emulator::stepScheduler(u64& outMinSleepUs) {
     outMinSleepUs = 0;
     if (!ctx_.hasMultipleThreads()) return !ctx_.exitCalled.load() && !cpu_.state().halted;
 
-    // 1. Save active thread CPU snapshot & handle voluntary thread exit
-    if (GuestThread* cur = ctx_.findThread(ctx_.activeTid)) {
+    // 1. Check active thread exit first (avoid full CpuState copy when no context switch occurs)
+    GuestThread* cur = ctx_.findThread(ctx_.activeTid);
+    if (cur && cpu_.state().halted && cur->status == GuestThreadStatus::Runnable) {
         cur->cpu = cpu_.state();
-        if (cur->cpu.halted && cur->status == GuestThreadStatus::Runnable) {
-            ctx_.finishThread(cur->tid, cur->cpu.gpr[RAX]);
-            cur->cpu.halted = false;
-        }
+        ctx_.finishThread(cur->tid, cur->cpu.gpr[RAX]);
+        cur->cpu.halted = false;
     }
     if (ctx_.exitCalled.load()) return false;
 
@@ -708,12 +707,16 @@ bool Emulator::stepScheduler(u64& outMinSleepUs) {
     for (std::size_t off = 1; off <= n; ++off) {
         auto& cand = ctx_.threads[(startIdx + off) % n];
         if (cand.status == GuestThreadStatus::Runnable) {
-            ctx_.activeTid = cand.tid;
-            cpu_.state() = cand.cpu;
-            cpu_.state().halted = false;
+            if (cand.tid != ctx_.activeTid) {
+                if (cur) cur->cpu = cpu_.state();
+                ctx_.activeTid = cand.tid;
+                cpu_.state() = cand.cpu;
+                cpu_.state().halted = false;
+            }
             return true;
         }
     }
+    if (cur) cur->cpu = cpu_.state();
 
     // All living threads are currently waiting/sleeping
     outMinSleepUs = (earliestWake != ~0ULL) ? std::min<u64>(earliestWake, 4000ULL) : 2000ULL;
@@ -966,13 +969,19 @@ void Emulator::workerLoop() {
                 state_.store(EmulatorRunState::Paused);
             }
         } else if ((sleepUs > 0 || threadSleepUs > 0) && !quitWorker_.load() && !paused_.load()) {
-            const u64 waitUs = sleepUs > 0 ? sleepUs : threadSleepUs;
+            const u64 waitUs = (sleepUs > 0 && threadSleepUs > 0)
+                                   ? std::min(sleepUs, threadSleepUs)
+                                   : (sleepUs > 0 ? sleepUs : threadSleepUs);
+            // Anchor frame-paced wakeups directly to nextFrameDeadlineUs to prevent post-flip drift.
+            const u64 targetUs = (sleepUs > 0 && waitUs == sleepUs)
+                                     ? nextFrameDeadlineUs
+                                     : (steadyNowUs() + waitUs);
             // Hybrid precision frame pacing: OS sleep down to 1.5ms margin, then tight yield tail
             // eliminates 2-8ms Android timer overshoot for butter-smooth 30/60 FPS!
-            const u64 targetUs = steadyNowUs() + waitUs;
-            if (waitUs > 1500ULL) {
+            const u64 nowBeforeWait = steadyNowUs();
+            if (targetUs > nowBeforeWait + 1500ULL) {
                 std::unique_lock<std::mutex> lock(stateMutex_);
-                cv_.wait_for(lock, std::chrono::microseconds(waitUs - 1500ULL), [this] {
+                cv_.wait_for(lock, std::chrono::microseconds(targetUs - nowBeforeWait - 1500ULL), [this] {
                     return quitWorker_.load() || paused_.load();
                 });
             }

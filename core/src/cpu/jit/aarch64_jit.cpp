@@ -47,6 +47,23 @@ A64Cond x86CcToA64(u8 cc, bool isSub) {
     }
 }
 
+bool isShiftOp(IrOp op) {
+    return op == IrOp::Shl || op == IrOp::Shr || op == IrOp::Sar || op == IrOp::Ror;
+}
+
+bool fitsImm12(u64 val) {
+    return val <= 4095ULL;
+}
+
+bool fitsNegImm12(u64 val, u8 byteSize, u16& outPosMag) {
+    i64 s = (byteSize == 4) ? static_cast<i64>(static_cast<i32>(val)) : static_cast<i64>(val);
+    if (s >= -4095 && s < 0) {
+        outPosMag = static_cast<u16>(-s);
+        return true;
+    }
+    return false;
+}
+
 // Last-use linear-scan register allocator over caller-saved AArch64 GPRs X0..X7, X13..X15 (11 regs).
 // Keeps X9..X12 free as internal emitter temporaries and X26..X28 pinned (fuel, memBase, CpuState*).
 class LinearRegAlloc {
@@ -69,6 +86,10 @@ public:
     u8 get(ValueId id) const {
         auto it = assigned_.find(id);
         return it == assigned_.end() ? kRegTmp0 : it->second;
+    }
+
+    bool has(ValueId id) const {
+        return assigned_.find(id) != assigned_.end();
     }
 
     u8 alloc(ValueId id) {
@@ -109,8 +130,7 @@ private:
 };
 
 void emitMaterializeRflags(AArch64Emitter& em, bool isSub) {
-    // Load existing rflags, clear CF|ZF|SF|OF, pack current ARM64 NZCV bits back in!
-    // Uses kRegTmp0 (rflags), kRegTmp1 (bit scratch), kRegTmp2 (mask)
+    // Load existing rflags, clear CF|ZF|SF|OF, pack current ARM64 NZCV bits back in using shifted ORR.
     constexpr u64 kClearMask = ~(RFlags::CF | RFlags::ZF | RFlags::SF | RFlags::OF);
     em.ldrUnsigned(kRegTmp0, kRegCpuState, rflagsByteOffset(), 8);
     em.movImm64(kRegTmp2, kClearMask);
@@ -118,15 +138,11 @@ void emitMaterializeRflags(AArch64Emitter& em, bool isSub) {
 
     // ZF (bit 6) <- EQ
     em.cset(kRegTmp1, A64Cond::EQ, true);
-    em.movz(kRegTmp2, 6, 0, true);
-    em.lslReg(kRegTmp1, kRegTmp1, kRegTmp2, true);
-    em.orrReg(kRegTmp0, kRegTmp0, kRegTmp1, true);
+    em.orrRegLsl(kRegTmp0, kRegTmp0, kRegTmp1, 6, true);
 
     // SF (bit 7) <- MI
     em.cset(kRegTmp1, A64Cond::MI, true);
-    em.movz(kRegTmp2, 7, 0, true);
-    em.lslReg(kRegTmp1, kRegTmp1, kRegTmp2, true);
-    em.orrReg(kRegTmp0, kRegTmp0, kRegTmp1, true);
+    em.orrRegLsl(kRegTmp0, kRegTmp0, kRegTmp1, 7, true);
 
     // CF (bit 0) <- CS (ADD) or CC (SUB, ARM64 inverted borrow!)
     em.cset(kRegTmp1, isSub ? A64Cond::CC : A64Cond::CS, true);
@@ -134,11 +150,17 @@ void emitMaterializeRflags(AArch64Emitter& em, bool isSub) {
 
     // OF (bit 11) <- VS
     em.cset(kRegTmp1, A64Cond::VS, true);
-    em.movz(kRegTmp2, 11, 0, true);
-    em.lslReg(kRegTmp1, kRegTmp1, kRegTmp2, true);
-    em.orrReg(kRegTmp0, kRegTmp0, kRegTmp1, true);
+    em.orrRegLsl(kRegTmp0, kRegTmp0, kRegTmp1, 11, true);
 
     em.strUnsigned(kRegTmp0, kRegCpuState, rflagsByteOffset(), 8);
+}
+
+void emitStoreUsedXmm(AArch64Emitter& em, u16 usedXmmMask) {
+    for (u8 r = 0; r < 16; ++r) {
+        if (usedXmmMask & (1u << r)) {
+            em.strQ(static_cast<u8>(16u + r), kRegCpuState, xmmByteOffset(r));
+        }
+    }
 }
 
 } // namespace
@@ -184,6 +206,7 @@ void AArch64JitBackend::shutdown() {
     blocks_.clear();
     pageToBlocks_.clear();
     writeCursor_ = 0;
+    jitGen_.fetch_add(1, std::memory_order_release);
     vm::freeJitArena(arena_);
 }
 
@@ -192,6 +215,7 @@ void AArch64JitBackend::flushAll() {
     blocks_.clear();
     pageToBlocks_.clear();
     writeCursor_ = 0;
+    jitGen_.fetch_add(1, std::memory_order_release);
     stats_.invalidations++;
 }
 
@@ -199,10 +223,17 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
     em.emitPrologue();
 
     // Load ONLY the specific XMM registers touched by this block into V16..V31
-    // (cuts vector prologue/epilogue memory traffic by up to 8x on scalar/2-reg loops).
     u16 usedXmmMask = 0;
+    std::unordered_map<ValueId, u64> constVals;
+    std::unordered_map<ValueId, bool> constNeedsReg;
+    constVals.reserve(block.insts.size());
+
     for (const auto& ins : block.insts) {
-        if (ins.dead) continue;
+        if (ins.dead || ins.op == IrOp::Nop) continue;
+        if (ins.op == IrOp::Const64) {
+            u64 m = (ins.byteSize == 4) ? 0xFFFFFFFFULL : ~0ULL;
+            constVals[ins.dst] = ins.imm & m;
+        }
         if (ins.op == IrOp::ReadXmm || ins.op == IrOp::WriteXmm) {
             usedXmmMask |= static_cast<u16>(1u << (ins.reg & 15u));
         } else if (ins.op >= IrOp::VecAddF32 && ins.op <= IrOp::VecSubI32) {
@@ -213,11 +244,48 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
             }
         }
     }
+
+    // Determine which Const64 values can stay purely inline as ARM64 immediates (zero register pressure!)
+    for (const auto& ins : block.insts) {
+        if (ins.dead || ins.op == IrOp::Nop) continue;
+        if (ins.a != kInvalidValue && constVals.count(ins.a)) {
+            constNeedsReg[ins.a] = true;
+        }
+        if (ins.c != kInvalidValue && constVals.count(ins.c)) {
+            constNeedsReg[ins.c] = true;
+        }
+        if (ins.b != kInvalidValue) {
+            auto cit = constVals.find(ins.b);
+            if (cit != constVals.end()) {
+                u16 negMag = 0;
+                bool inlineOk = false;
+                if (isShiftOp(ins.op)) {
+                    inlineOk = true;
+                } else if (ins.op == IrOp::Add || ins.op == IrOp::Sub) {
+                    // Only allow negative flip when no adjacent ComputeFlagsAdd/Sub needs exact unsigned carry.
+                    inlineOk = fitsImm12(cit->second);
+                    if (!inlineOk && fitsNegImm12(cit->second, ins.byteSize, negMag)) {
+                        // Safe unless this op is fused with ComputeFlagsAdd/Sub (checked below).
+                        inlineOk = false;
+                    }
+                } else if (ins.op == IrOp::ComputeFlagsAdd || ins.op == IrOp::ComputeFlagsSub) {
+                    inlineOk = fitsImm12(cit->second);
+                }
+                if (!inlineOk) {
+                    constNeedsReg[ins.b] = true;
+                }
+            }
+        }
+    }
+
     for (u8 r = 0; r < 16; ++r) {
         if (usedXmmMask & (1u << r)) {
             em.ldrQ(static_cast<u8>(16u + r), kRegCpuState, xmmByteOffset(r));
         }
     }
+
+    // Safe intra-block loop entry label (after XMM loads so vector state stays resident in V16..V31!)
+    const std::size_t bodyLabel = em.wordOffset();
 
     LinearRegAlloc ra;
     ra.analyze(block);
@@ -226,17 +294,30 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
     bool rflagsDirty = false;
     bool needsFallback = false;
     bool hasLiveBranch = false;
-    std::size_t branchPatchIdx = 0;
     u8 branchCc = 0;
     VAddr branchTaken = 0;
+
+    auto findNextLive = [&](std::size_t idx) -> std::size_t {
+        for (std::size_t j = idx + 1; j < block.insts.size(); ++j) {
+            if (!block.insts[j].dead && block.insts[j].op != IrOp::Nop) return j;
+        }
+        return block.insts.size();
+    };
 
     for (std::size_t i = 0; i < block.insts.size(); ++i) {
         const auto& ins = block.insts[i];
         if (ins.dead || ins.op == IrOp::Nop) continue;
+        if (hasLiveBranch) {
+            // No live instruction may follow BranchIf inside a single compiled block.
+            needsFallback = true;
+            break;
+        }
         bool is64 = (ins.byteSize == 8);
         switch (ins.op) {
             case IrOp::Const64:
-                em.movImm64(ra.alloc(ins.dst), ins.imm);
+                if (constNeedsReg[ins.dst]) {
+                    em.movImm64(ra.alloc(ins.dst), ins.imm);
+                }
                 break;
 
             case IrOp::ReadGpr:
@@ -262,12 +343,46 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 break;
 
             case IrOp::Add:
-                em.addReg(ra.alloc(ins.dst), ra.get(ins.a), ra.get(ins.b), is64, false);
+            case IrOp::Sub: {
+                const bool isSub = (ins.op == IrOp::Sub);
+                const std::size_t nextIdx = findNextLive(i);
+                bool fuseFlags = false;
+                if (nextIdx < block.insts.size()) {
+                    const auto& nx = block.insts[nextIdx];
+                    IrOp expectedFlg = isSub ? IrOp::ComputeFlagsSub : IrOp::ComputeFlagsAdd;
+                    if (nx.op == expectedFlg && nx.a == ins.a && nx.b == ins.b && nx.c == ins.dst &&
+                        nx.byteSize == ins.byteSize) {
+                        fuseFlags = true;
+                    }
+                }
+                u8 dstReg = ra.alloc(ins.dst);
+                u8 lhsReg = ra.get(ins.a);
+                auto cit = constVals.find(ins.b);
+                u16 negMag = 0;
+                if (cit != constVals.end() && fitsImm12(cit->second) && lhsReg != kXzr && !ra.has(ins.b)) {
+                    if (fuseFlags) {
+                        if (isSub) em.subsImm(dstReg, lhsReg, static_cast<u16>(cit->second), is64);
+                        else em.addsImm(dstReg, lhsReg, static_cast<u16>(cit->second), is64);
+                    } else {
+                        if (isSub) em.subImm(dstReg, lhsReg, static_cast<u16>(cit->second), is64);
+                        else em.addImm(dstReg, lhsReg, static_cast<u16>(cit->second), is64);
+                    }
+                } else if (!fuseFlags && cit != constVals.end() && fitsNegImm12(cit->second, ins.byteSize, negMag) && lhsReg != kXzr) {
+                    if (isSub) em.addImm(dstReg, lhsReg, negMag, is64);
+                    else em.subImm(dstReg, lhsReg, negMag, is64);
+                } else {
+                    if (isSub) em.subReg(dstReg, lhsReg, ra.get(ins.b), is64, fuseFlags);
+                    else em.addReg(dstReg, lhsReg, ra.get(ins.b), is64, fuseFlags);
+                }
+                if (fuseFlags) {
+                    lastFlagsSub = isSub;
+                    flagsValid = true;
+                    rflagsDirty = true;
+                    ra.expire(i);
+                    i = nextIdx;
+                }
                 break;
-
-            case IrOp::Sub:
-                em.subReg(ra.alloc(ins.dst), ra.get(ins.a), ra.get(ins.b), is64, false);
-                break;
+            }
 
             case IrOp::Mul:
             case IrOp::IMul:
@@ -294,21 +409,46 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 em.subReg(ra.alloc(ins.dst), kXzr, ra.get(ins.a), is64, false);
                 break;
 
+            case IrOp::ZExt:
+                em.uxt(ra.alloc(ins.dst), ra.get(ins.a), static_cast<u8>(ins.imm));
+                break;
+
+            case IrOp::SExt:
+                em.sxt(ra.alloc(ins.dst), ra.get(ins.a), static_cast<u8>(ins.imm), is64);
+                break;
+
+            case IrOp::Select: {
+                u8 cc = ins.reg & 0xFu;
+                if (!flagsValid || (!lastFlagsSub && (cc == 0x6u || cc == 0x7u))) {
+                    needsFallback = true;
+                    break;
+                }
+                em.csel(ra.alloc(ins.dst), ra.get(ins.a), ra.get(ins.b), x86CcToA64(cc, lastFlagsSub), is64);
+                break;
+            }
+
             case IrOp::Shl:
-                em.lslReg(ra.alloc(ins.dst), ra.get(ins.a), ra.get(ins.b), is64);
-                break;
-
             case IrOp::Shr:
-                em.lsrReg(ra.alloc(ins.dst), ra.get(ins.a), ra.get(ins.b), is64);
-                break;
-
             case IrOp::Sar:
-                em.asrReg(ra.alloc(ins.dst), ra.get(ins.a), ra.get(ins.b), is64);
+            case IrOp::Ror: {
+                u8 dstReg = ra.alloc(ins.dst);
+                u8 lhsReg = ra.get(ins.a);
+                auto cit = constVals.find(ins.b);
+                if (cit != constVals.end() && !ra.has(ins.b)) {
+                    u8 sh = static_cast<u8>(cit->second & (is64 ? 63u : 31u));
+                    if (ins.op == IrOp::Shl) em.lslImm(dstReg, lhsReg, sh, is64);
+                    else if (ins.op == IrOp::Shr) em.lsrImm(dstReg, lhsReg, sh, is64);
+                    else if (ins.op == IrOp::Sar) em.asrImm(dstReg, lhsReg, sh, is64);
+                    else em.rorImm(dstReg, lhsReg, sh, is64);
+                } else {
+                    u8 rhsReg = ra.get(ins.b);
+                    if (ins.op == IrOp::Shl) em.lslReg(dstReg, lhsReg, rhsReg, is64);
+                    else if (ins.op == IrOp::Shr) em.lsrReg(dstReg, lhsReg, rhsReg, is64);
+                    else if (ins.op == IrOp::Sar) em.asrReg(dstReg, lhsReg, rhsReg, is64);
+                    else em.rorReg(dstReg, lhsReg, rhsReg, is64);
+                }
                 break;
-
-            case IrOp::Ror:
-                em.rorReg(ra.alloc(ins.dst), ra.get(ins.a), ra.get(ins.b), is64);
-                break;
+            }
 
             case IrOp::Clz:
                 em.clz(ra.alloc(ins.dst), ra.get(ins.a), is64);
@@ -319,18 +459,22 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 break;
 
             case IrOp::ComputeFlagsAdd:
-                em.addReg(kXzr, ra.get(ins.a), ra.get(ins.b), is64, true);
-                lastFlagsSub = false;
+            case IrOp::ComputeFlagsSub: {
+                const bool isSub = (ins.op == IrOp::ComputeFlagsSub);
+                u8 lhsReg = ra.get(ins.a);
+                auto cit = constVals.find(ins.b);
+                if (cit != constVals.end() && fitsImm12(cit->second) && lhsReg != kXzr && !ra.has(ins.b)) {
+                    if (isSub) em.subsImm(kXzr, lhsReg, static_cast<u16>(cit->second), is64);
+                    else em.addsImm(kXzr, lhsReg, static_cast<u16>(cit->second), is64);
+                } else {
+                    if (isSub) em.subReg(kXzr, lhsReg, ra.get(ins.b), is64, true);
+                    else em.addReg(kXzr, lhsReg, ra.get(ins.b), is64, true);
+                }
+                lastFlagsSub = isSub;
                 flagsValid = true;
                 rflagsDirty = true;
                 break;
-
-            case IrOp::ComputeFlagsSub:
-                em.subReg(kXzr, ra.get(ins.a), ra.get(ins.b), is64, true);
-                lastFlagsSub = true;
-                flagsValid = true;
-                rflagsDirty = true;
-                break;
+            }
 
             case IrOp::ComputeFlagsLogic:
                 // Use ADDS XZR, Xc, #0 so ARM64 NZCV.C and NZCV.V are cleared to 0 (matching x86 TEST/AND/OR/XOR)
@@ -435,7 +579,6 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 hasLiveBranch = true;
                 branchCc = ins.reg;
                 branchTaken = ins.imm;
-                branchPatchIdx = em.emitPlaceholder();
                 break;
 
             default:
@@ -445,36 +588,64 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
         ra.expire(i);
     }
 
-    for (u8 r = 0; r < 16; ++r) {
-        if (usedXmmMask & (1u << r)) {
-            em.strQ(static_cast<u8>(16u + r), kRegCpuState, xmmByteOffset(r));
-        }
-    }
+    const u16 stepCost = static_cast<u16>(std::min<u32>(block.guestInstCount > 0 ? block.guestInstCount : 1u, 4095u));
+    const bool canSelfLoop = hasLiveBranch && !block.touchesMemory &&
+                             branchTaken == block.startRip && stepCost > 0 &&
+                             (em.wordOffset() - bodyLabel) < 4096u;
 
-    // Write back target RIP (fallthrough vs taken) + lazily flush RFLAGS once before subsImm clobbers NZCV!
-    if (hasLiveBranch) {
+    if (canSelfLoop) {
+        // Pure-register self-loop fast path: stays entirely in native ARM64 until branch exits or fuel runs out.
+        // SUB / TBZ do NOT modify NZCV, so flags remain intact for both exits!
+        em.subImm(kRegFuel, kRegFuel, stepCost, true);
+        std::size_t exitFtBr = em.emitPlaceholder();
+        em.subImm(kRegTmp0, kRegFuel, stepCost, true);
+        std::size_t loopBr = em.emitPlaceholder();
+
+        // Exit taken (fuel exhausted while loop still active)
+        em.movImm64(kRegTmp0, branchTaken);
+        em.strUnsigned(kRegTmp0, kRegCpuState, ripByteOffset(), 8);
+        if (rflagsDirty) emitMaterializeRflags(em, lastFlagsSub);
+        emitStoreUsedXmm(em, usedXmmMask);
+        em.emitEpilogue();
+
+        // Exit fallthrough (loop terminated)
+        std::size_t exitFtIdx = em.wordOffset();
+        em.movImm64(kRegTmp0, block.fallthroughTarget);
+        em.strUnsigned(kRegTmp0, kRegCpuState, ripByteOffset(), 8);
+        if (rflagsDirty) emitMaterializeRflags(em, lastFlagsSub);
+        emitStoreUsedXmm(em, usedXmmMask);
+        em.emitEpilogue();
+
+        A64Cond takenCond = x86CcToA64(branchCc, lastFlagsSub);
+        A64Cond invCond = static_cast<A64Cond>(static_cast<u8>(takenCond) ^ 1u);
+        em.patchBCond(exitFtBr, invCond, exitFtIdx);
+        em.patchTbz(loopBr, kRegTmp0, 63, false, bodyLabel);
+    } else if (hasLiveBranch) {
+        std::size_t takenBr = em.emitPlaceholder();
+        emitStoreUsedXmm(em, usedXmmMask);
         em.movImm64(kRegTmp0, block.fallthroughTarget);
         em.strUnsigned(kRegTmp0, kRegCpuState, ripByteOffset(), 8);
         std::size_t skipTaken = em.emitPlaceholder();
         std::size_t takenIdx = em.wordOffset();
+        emitStoreUsedXmm(em, usedXmmMask);
         em.movImm64(kRegTmp0, branchTaken);
         em.strUnsigned(kRegTmp0, kRegCpuState, ripByteOffset(), 8);
         std::size_t exitIdx = em.wordOffset();
-        em.patchBCond(branchPatchIdx, x86CcToA64(branchCc, lastFlagsSub), takenIdx);
+        em.patchBCond(takenBr, x86CcToA64(branchCc, lastFlagsSub), takenIdx);
         em.patchB(skipTaken, exitIdx);
+        if (rflagsDirty) emitMaterializeRflags(em, lastFlagsSub);
+        em.subsImm(kRegFuel, kRegFuel, stepCost, true);
+        em.emitEpilogue();
     } else {
+        emitStoreUsedXmm(em, usedXmmMask);
         VAddr nextRip = block.takenTarget != 0 ? block.takenTarget : block.endRip;
         em.movImm64(kRegTmp0, nextRip);
         em.strUnsigned(kRegTmp0, kRegCpuState, ripByteOffset(), 8);
+        if (rflagsDirty) emitMaterializeRflags(em, lastFlagsSub);
+        em.subsImm(kRegFuel, kRegFuel, stepCost, true);
+        em.emitEpilogue();
     }
 
-    if (rflagsDirty) {
-        emitMaterializeRflags(em, lastFlagsSub);
-    }
-
-    u16 stepCost = static_cast<u16>(std::min<u32>(block.guestInstCount > 0 ? block.guestInstCount : 1u, 4095u));
-    em.subsImm(kRegFuel, kRegFuel, stepCost, true);
-    em.emitEpilogue();
     if (ra.overflowed() || needsFallback) {
         // Signal compileIrBlock() to stay on the safe interpreter path for this block.
         em = AArch64Emitter{};
@@ -496,6 +667,7 @@ const CompiledBlock* AArch64JitBackend::compileIrBlock(IrBlock& block, u64 codeG
             blocks_.clear();
             pageToBlocks_.clear();
             writeCursor_ = 0;
+            jitGen_.fetch_add(1, std::memory_order_release);
             stats_.invalidations++;
         }
         vm::setJitArenaWritable(arena_, writeCursor_, bytes, true);
@@ -526,7 +698,16 @@ const CompiledBlock* AArch64JitBackend::compileIrBlock(IrBlock& block, u64 codeG
 
     auto [it, _] = blocks_.insert_or_assign(cb.startRip, std::move(cb));
     linkBlockLocked(it->second);
-    return &it->second;
+    const auto& stored = it->second;
+    auto& slot = l1Cache_[l1Index(stored.startRip)];
+    slot.rip = stored.startRip;
+    slot.codeGen = stored.codeGen;
+    slot.jitGen = jitGen_.load(std::memory_order_relaxed);
+    slot.arenaOffset = stored.arenaOffset;
+    slot.codeSize = stored.codeSize;
+    slot.guestInstCount = stored.guestInstCount;
+    slot.touchesMemory = stored.touchesMemory;
+    return &stored;
 }
 
 void AArch64JitBackend::linkBlockLocked(CompiledBlock& blk) {
@@ -547,6 +728,50 @@ u64 AArch64JitBackend::execute(const CompiledBlock* blk, CpuState& state, u64 fu
 #endif
 }
 
+u64 AArch64JitBackend::executeRef(const FastBlockRef& blk, CpuState& state, u64 fuel) const {
+#if defined(__aarch64__)
+    if (!arena_.valid() || blk.arenaOffset + blk.codeSize > arena_.size) return fuel;
+    using JitFn = u64 (*)(CpuState*, u8*, u64);
+    auto fn = reinterpret_cast<JitFn>(static_cast<u8*>(arena_.rxBase) + blk.arenaOffset);
+    u8* base = fastmem_ ? mem_.arena().guestBase() : nullptr;
+    return fn(&state, base, fuel);
+#else
+    (void)blk;
+    (void)state;
+    return fuel;
+#endif
+}
+
+bool AArch64JitBackend::lookupFast(VAddr rip, u64 codeGen, FastBlockRef& out) const {
+    const u64 curJitGen = jitGen_.load(std::memory_order_acquire);
+    auto& slot = l1Cache_[l1Index(rip)];
+    if (slot.rip == rip && slot.codeGen == codeGen && slot.jitGen == curJitGen) [[likely]] {
+        out.arenaOffset = slot.arenaOffset;
+        out.codeSize = slot.codeSize;
+        out.guestInstCount = slot.guestInstCount;
+        out.touchesMemory = slot.touchesMemory;
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = blocks_.find(rip);
+    if (it != blocks_.end() && it->second.codeGen == codeGen) {
+        const auto& cb = it->second;
+        slot.rip = cb.startRip;
+        slot.codeGen = cb.codeGen;
+        slot.jitGen = jitGen_.load(std::memory_order_relaxed);
+        slot.arenaOffset = cb.arenaOffset;
+        slot.codeSize = cb.codeSize;
+        slot.guestInstCount = cb.guestInstCount;
+        slot.touchesMemory = cb.touchesMemory;
+        out.arenaOffset = cb.arenaOffset;
+        out.codeSize = cb.codeSize;
+        out.guestInstCount = cb.guestInstCount;
+        out.touchesMemory = cb.touchesMemory;
+        return true;
+    }
+    return false;
+}
+
 const CompiledBlock* AArch64JitBackend::lookup(VAddr rip, u64 codeGen) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = blocks_.find(rip);
@@ -564,6 +789,7 @@ void AArch64JitBackend::invalidatePage(u64 pageIdx) {
         blocks_.erase(rip);
     }
     pageToBlocks_.erase(it);
+    jitGen_.fetch_add(1, std::memory_order_release);
     stats_.invalidations++;
 }
 

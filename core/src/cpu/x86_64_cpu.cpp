@@ -3969,29 +3969,44 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
     u64 lastBackEdgeExec = 0;
     u64 hleCallsSnap = mix_.hleCalls;
     DecodedInst* prevSlot = nullptr;
+#if defined(__aarch64__)
+    bool isBlockEntry = true;
+    auto isBranchOp = [](FastOp k) -> bool {
+        return k == FastOp::JccRel || k == FastOp::JmpRel || k == FastOp::CallRel ||
+               k == FastOp::Ret || k >= FastOp::FusedAluRImmJcc;
+    };
+#endif
 
     while (executed < maxInstructions) {
-        if (decodeCacheEnabled_ && cachePtr && !hasBreakpoints_ && !watchdogEnabled) {
+        if (decodeCacheEnabled_ && cachePtr && !hasBreakpoints_ && !watchdogEnabled) [[likely]] {
             // Ultra-tight burst loop: execute up to 64 cached ops with direct-slot chaining (zero hash on hot edges!)
             u64 burst = std::min<u64>(64, maxInstructions - executed);
             if ((stopFlag && stopFlag->load(std::memory_order_relaxed)) ||
                 (pauseFlag && pauseFlag->load(std::memory_order_relaxed)) ||
-                (yieldFlag && yieldFlag->load(std::memory_order_relaxed))) {
+                (yieldFlag && yieldFlag->load(std::memory_order_relaxed))) [[unlikely]] {
                 break;
             }
-            if (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline) {
+            if (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline) [[unlikely]] {
                 spinSteps = 0;
                 break;
             }
+#if defined(__aarch64__)
+            const bool jitActive = jitEnabled_ && (jitBackend_ || (ensureJitInitialized(), jitBackend_ != nullptr)) &&
+                                   jitBackend_->isNativeHost();
+            const bool fastmem = jitActive && jitBackend_->fastmemActive();
+#endif
             for (u64 b = 0; b < burst; ++b) {
                 const VAddr curRip = state_.rip;
-                if (curRip >= kHleTrampolineBase) {
+                if (curRip >= kHleTrampolineBase) [[unlikely]] {
                     prevSlot = nullptr;
+#if defined(__aarch64__)
+                    isBlockEntry = true;
+#endif
                     last = stepSlow(curRip);
                     ++executed;
-                    if (last == StepOutcome::Halted || last == StepOutcome::Fault || last == StepOutcome::Breakpoint) goto done_batch;
+                    if (last == StepOutcome::Halted || last == StepOutcome::Fault || last == StepOutcome::Breakpoint) [[unlikely]] goto done_batch;
                     if ((yieldFlag && yieldFlag->load(std::memory_order_relaxed)) ||
-                        (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline)) {
+                        (flipCounter && flipCounter->load(std::memory_order_relaxed) != flipBaseline)) [[unlikely]] {
                         spinSteps = 0;
                         goto done_batch;
                     }
@@ -4000,28 +4015,29 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                     continue;
                 }
 #if defined(__aarch64__)
-                // Live Tier-1 Gunther-DynIR AArch64 JIT hot-block execution!
-                if (jitEnabled_) {
-                    if (!jitBackend_) ensureJitInitialized();
-                    if (jitBackend_ && jitBackend_->isNativeHost()) {
-                        const bool fastmem = jitBackend_->stats().fastmemActive;
-                        const u64 fuel = burst - b;
-                        if (const auto* blk = jitBackend_->lookup(curRip, codeGen)) {
-                            if (blk->guestInstCount > 0 && blk->guestInstCount <= fuel &&
-                                (!blk->touchesMemory || fastmem)) {
-                                u64 rem = jitBackend_->execute(blk, state_, fuel);
-                                u64 ran = (rem <= fuel) ? (fuel - rem) : 0;
-                                if (ran > 0) {
-                                    jitBlockHits_++;
-                                    executed += ran;
-                                    state_.instructionsExecuted += ran;
-                                    state_.cycles += ran;
-                                    b += (ran - 1);
-                                    prevSlot = nullptr;
-                                    continue;
-                                }
+                // Live Tier-1 Gunther-DynIR AArch64 JIT hot-block execution (only probed at block boundaries!).
+                if (jitActive && isBlockEntry) {
+                    const u64 fuel = burst - b;
+                    jit::AArch64JitBackend::FastBlockRef blkRef{};
+                    if (jitBackend_->lookupFast(curRip, codeGen, blkRef)) [[likely]] {
+                        if (blkRef.guestInstCount > 0 && blkRef.guestInstCount <= fuel &&
+                            (!blkRef.touchesMemory || fastmem)) {
+                            u64 rem = jitBackend_->executeRef(blkRef, state_, fuel);
+                            u64 ran = (rem <= fuel) ? (fuel - rem) : 0;
+                            if (ran > 0) [[likely]] {
+                                jitBlockHits_++;
+                                executed += ran;
+                                state_.instructionsExecuted += ran;
+                                state_.cycles += ran;
+                                b += (ran - 1);
+                                prevSlot = nullptr;
+                                isBlockEntry = true;
+                                continue;
                             }
-                        } else if (++blockHeat_[curRip] == jitHotThreshold_) {
+                        }
+                    } else {
+                        if (blockHeat_.size() > 65536u) [[unlikely]] blockHeat_.clear();
+                        if (++blockHeat_[curRip] == jitHotThreshold_) [[unlikely]] {
                             auto irBlk = jit::liftX86BlockToIr(mem_, curRip, 64);
                             if (!irBlk.endsWithFallback && !irBlk.endsWithRet && irBlk.guestInstCount >= 2 &&
                                 (!irBlk.touchesMemory || fastmem)) {
@@ -4036,6 +4052,7 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                                         state_.cycles += ran;
                                         b += (ran - 1);
                                         prevSlot = nullptr;
+                                        isBlockEntry = true;
                                         continue;
                                     }
                                 }
@@ -4055,40 +4072,55 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                     prevSlot->nextHint = slotPtr;
                 }
                 u8 retired = 1;
-                if (slot.rip == curRip && slot.codeGen == codeGen) {
+                if (slot.rip == curRip && slot.codeGen == codeGen) [[likely]] {
                     cacheHits_++;
-                    if (slot.kind >= FastOp::FusedAluRImmJcc && (b + 1 >= burst)) {
+                    if (slot.kind >= FastOp::FusedAluRImmJcc && (b + 1 >= burst)) [[unlikely]] {
                         last = stepSlow(curRip);
                         tlbGen = mem_.tlbGeneration();
                         codeGen = mem_.codeGeneration();
                         prevSlot = nullptr;
-                    } else if (slot.kind != FastOp::None) {
+#if defined(__aarch64__)
+                        isBlockEntry = true;
+#endif
+                    } else if (slot.kind != FastOp::None) [[likely]] {
                         retired = execDecoded(slot, tlbGen, codeGen, last);
+#if defined(__aarch64__)
+                        isBlockEntry = isBranchOp(slot.kind);
+#endif
                         prevSlot = slotPtr;
                     } else {
                         last = stepSlow(curRip);
                         tlbGen = mem_.tlbGeneration();
                         codeGen = mem_.codeGeneration();
                         prevSlot = nullptr;
+#if defined(__aarch64__)
+                        isBlockEntry = true;
+#endif
                     }
                 } else {
                     cacheMisses_++;
                     const bool allowFuse = (b + 1 < burst);
                     slot.nextHint = nullptr;
-                    if (tryPopulateCache(curRip, codeGen, tlbGen, slot, allowFuse)) {
+                    if (tryPopulateCache(curRip, codeGen, tlbGen, slot, allowFuse)) [[likely]] {
                         if (prevSlot && prevSlot->rip != curRip) prevSlot->nextHint = slotPtr;
                         retired = execDecoded(slot, tlbGen, codeGen, last);
+#if defined(__aarch64__)
+                        isBlockEntry = isBranchOp(slot.kind);
+#endif
                         prevSlot = slotPtr;
                     } else {
                         last = stepSlow(curRip);
                         tlbGen = mem_.tlbGeneration();
                         codeGen = mem_.codeGeneration();
                         prevSlot = nullptr;
+#if defined(__aarch64__)
+                        isBlockEntry = true;
+#endif
                     }
                 }
                 executed += retired;
                 b += (retired - 1);
-                if (last == StepOutcome::Halted || last == StepOutcome::Fault || last == StepOutcome::Breakpoint) goto done_batch;
+                if (last == StepOutcome::Halted || last == StepOutcome::Fault || last == StepOutcome::Breakpoint) [[unlikely]] goto done_batch;
             }
             continue;
         }
