@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.gunther.ps4emu.ui.theme.P
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -34,7 +35,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Operational state of the Project Valkyrie monochrome hardware emblem.
+ * Operational state of the Project Valkyrie geometric emblem.
  */
 enum class ValkyrieState {
     IDLE,
@@ -46,14 +47,14 @@ enum class ValkyrieState {
 }
 
 /**
- * Crisp hardware-console status readouts (replaces legacy mascot quips).
+ * Crisp hardware-console status readouts.
  */
 object ValkyrieReadouts {
     private val idleLines = listOf(
-        "VALKYRIE CORE // STANDBY",
-        "JIT + VULKAN PIPELINE READY",
-        "MOUNT /APP0 OR BOOT ELF64",
-        "ORBIS ARENA // ONLINE"
+        "VALKYRIE CORE // LOCKED & READY",
+        "A64 JIT + VULKAN PIPE ARMED",
+        "MOUNT /APP0 OR FIRE ELF64",
+        "ORBIS ARENA // ALL SYSTEMS HOT"
     )
     private val faultLines = listOf(
         "EXECUTION HALTED // INSPECT RIP",
@@ -77,9 +78,9 @@ object ValkyrieReadouts {
 }
 
 /**
- * Precision-machined monochrome optical/silicon-die emblem for Gunther Project Valkyrie.
- * Zero cute mascot art: concentric radial ticks, chamfered die frame, inverted V-prism core,
- * and state-reactive live telemetry bars. Tap to emit a calibration ping ring.
+ * Sleek geometric optical/silicon-die Valkyrie emblem reimagined with high-contrast
+ * Persona comic/cutout flair: hard offset drop shadow, jagged starburst tick corona,
+ * theme-reactive dual-tone chamfered die, bold V-prism core, and cyan/magenta/yellow telemetry bars.
  */
 @Composable
 fun ValkyrieEmblem(
@@ -88,6 +89,7 @@ fun ValkyrieEmblem(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null
 ) {
+    val palette = P
     val transition = rememberInfiniteTransition(label = "valkyrie_core")
     val sweep by transition.animateFloat(
         initialValue = 0f,
@@ -95,10 +97,10 @@ fun ValkyrieEmblem(
         animationSpec = infiniteRepeatable(
             animation = tween(
                 durationMillis = when (state) {
-                    ValkyrieState.RUNNING -> 2800
-                    ValkyrieState.SCAN -> 3400
-                    ValkyrieState.FAULT -> 1200
-                    else -> 12000
+                    ValkyrieState.RUNNING -> 2400
+                    ValkyrieState.SCAN -> 3000
+                    ValkyrieState.FAULT -> 1000
+                    else -> 11000
                 },
                 easing = LinearEasing
             )
@@ -109,7 +111,7 @@ fun ValkyrieEmblem(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (state == ValkyrieState.RUNNING) 750 else 1600, easing = LinearEasing),
+            animation = tween(durationMillis = if (state == ValkyrieState.RUNNING) 680 else 1500, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "vk_pulse"
@@ -125,7 +127,7 @@ fun ValkyrieEmblem(
             .clickable(interactionSource = interaction, indication = null) {
                 scope.launch {
                     ping.snapTo(1f)
-                    ping.animateTo(0f, animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow))
+                    ping.animateTo(0f, animationSpec = spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium))
                 }
                 onClick()
             }
@@ -138,141 +140,175 @@ fun ValkyrieEmblem(
         val h = this.size.height
         val cx = w * 0.5f
         val cy = h * 0.5f
-        val r = minOf(w, h) * 0.46f
-        val strokeThin = maxOf(1f, r * 0.032f)
-        val strokeBold = maxOf(1.4f, r * 0.055f)
+        val r = minOf(w, h) * 0.45f
+        val strokeThin = maxOf(1.1f, r * 0.036f)
+        val strokeBold = maxOf(1.8f, r * 0.068f)
 
-        val white = Color.White
-        val dim = Color.White.copy(alpha = 0.24f)
-        val mid = Color.White.copy(alpha = 0.55f)
+        val primary = if (state == ValkyrieState.FAULT) palette.danger else palette.primary
+        val ink = palette.ink
+        val dark = palette.inkDark
+        val barColors = listOf(palette.cyan, palette.yellow, palette.magenta)
 
-        // Subtle tap calibration ring
+        // Tap calibration starburst flash
         val pVal = ping.value
         if (pVal > 0.01f) {
-            val expand = 1f + (1f - pVal) * 0.14f
-            drawCircle(
-                color = white.copy(alpha = pVal * 0.7f),
-                radius = r * expand,
-                center = Offset(cx, cy),
-                style = Stroke(strokeThin * 1.4f)
-            )
+            val expand = 1f + (1f - pVal) * 0.16f
+            val flashPath = buildStarPath(cx, cy, r * expand, r * expand * 0.78f, 12)
+            drawPath(flashPath, palette.yellow.copy(alpha = pVal * 0.85f), style = Stroke(strokeBold))
         }
 
-        // Outer static hairline ring
-        drawCircle(color = dim, radius = r, center = Offset(cx, cy), style = Stroke(strokeThin))
-
-        // 12 precision radial calibration ticks
-        val tickAngleOffset = when (state) {
-            ValkyrieState.RUNNING, ValkyrieState.SCAN -> sweep * 0.25f
+        // Solid offset comic shadow starburst behind emblem
+        val starAngle = when (state) {
+            ValkyrieState.RUNNING, ValkyrieState.SCAN -> sweep * 0.18f
+            ValkyrieState.FAULT -> -sweep * 0.25f
             ValkyrieState.PAUSED -> 0f
-            else -> sweep * 0.08f
+            else -> sweep * 0.05f
         }
-        rotate(degrees = tickAngleOffset, pivot = Offset(cx, cy)) {
-            for (i in 0 until 12) {
-                val a = (i * 30.0) * PI / 180.0
-                val major = (i % 3 == 0)
-                val inner = r * if (major) 0.80f else 0.87f
-                val outer = r * 0.98f
-                drawLine(
-                    color = if (major) white else mid,
-                    start = Offset(cx + cos(a).toFloat() * inner, cy + sin(a).toFloat() * inner),
-                    end = Offset(cx + cos(a).toFloat() * outer, cy + sin(a).toFloat() * outer),
-                    strokeWidth = if (major) strokeBold else strokeThin,
-                    cap = StrokeCap.Square
-                )
-            }
+        val off = maxOf(2f, r * 0.085f)
+        rotate(degrees = starAngle, pivot = Offset(cx, cy)) {
+            drawPath(buildStarPath(cx + off, cy + off, r * 0.98f, r * 0.77f, 12), primary)
+            val crown = buildStarPath(cx, cy, r * 0.98f, r * 0.77f, 12)
+            drawPath(crown, dark)
+            drawPath(crown, ink, style = Stroke(strokeThin * 1.45f))
         }
 
-        // Rotating optical arc segment (scanner / active rotor)
+        // Rotating high-contrast slash arcs around the die
         if (state != ValkyrieState.PAUSED) {
             rotate(degrees = if (state == ValkyrieState.FAULT) -sweep else sweep, pivot = Offset(cx, cy)) {
-                val arcR = r * 0.73f
+                val arcR = r * 0.72f
                 drawArc(
-                    color = if (state == ValkyrieState.FAULT) white else white.copy(alpha = 0.88f),
-                    startAngle = 0f,
-                    sweepAngle = if (state == ValkyrieState.FAULT) 62f else 84f,
+                    color = primary,
+                    startAngle = -10f,
+                    sweepAngle = if (state == ValkyrieState.FAULT) 72f else 96f,
                     useCenter = false,
                     topLeft = Offset(cx - arcR, cy - arcR),
                     size = Size(arcR * 2f, arcR * 2f),
                     style = Stroke(width = strokeBold, cap = StrokeCap.Square)
                 )
                 drawArc(
-                    color = dim,
-                    startAngle = 180f,
-                    sweepAngle = 70f,
+                    color = palette.cyan,
+                    startAngle = 175f,
+                    sweepAngle = 56f,
                     useCenter = false,
                     topLeft = Offset(cx - arcR, cy - arcR),
                     size = Size(arcR * 2f, arcR * 2f),
-                    style = Stroke(width = strokeThin, cap = StrokeCap.Square)
+                    style = Stroke(width = strokeThin * 1.5f, cap = StrokeCap.Square)
                 )
             }
         }
 
-        // Chamfered octagonal silicon-die inner frame
+        // Chamfered octagonal silicon-die inner frame with hard offset accent shadow
         val d = r * 0.56f
         val cut = d * 0.34f
-        val diePath = Path().apply {
-            moveTo(cx - d + cut, cy - d)
-            lineTo(cx + d - cut, cy - d)
-            lineTo(cx + d, cy - d + cut)
-            lineTo(cx + d, cy + d - cut)
-            lineTo(cx + d - cut, cy + d)
-            lineTo(cx - d + cut, cy + d)
-            lineTo(cx - d, cy + d - cut)
-            lineTo(cx - d, cy - d + cut)
+        fun diePathAt(ox: Float, oy: Float) = Path().apply {
+            val mx = cx + ox
+            val my = cy + oy
+            moveTo(mx - d + cut, my - d)
+            lineTo(mx + d - cut, my - d)
+            lineTo(mx + d, my - d + cut)
+            lineTo(mx + d, my + d - cut)
+            lineTo(mx + d - cut, my + d)
+            lineTo(mx - d + cut, my + d)
+            lineTo(mx - d, my + d - cut)
+            lineTo(mx - d, my - d + cut)
             close()
         }
-        if (state == ValkyrieState.FAULT) {
-            // Solid inverted die block signals fault cleanly in monochrome
-            drawPath(diePath, white)
-        } else {
-            drawPath(diePath, Color(0xFF0A0A0D))
-            drawPath(diePath, white, style = Stroke(strokeBold * 0.9f))
-        }
 
-        // Precision geometric V-Prism core glyph or fault cross
+        drawPath(diePathAt(off * 0.65f, off * 0.65f), primary)
+        val diePath = diePathAt(0f, 0f)
         if (state == ValkyrieState.FAULT) {
-            val s = d * 0.44f
-            drawLine(Color.Black, Offset(cx - s, cy - s), Offset(cx + s, cy + s), strokeBold * 1.45f, StrokeCap.Square)
-            drawLine(Color.Black, Offset(cx + s, cy - s), Offset(cx - s, cy + s), strokeBold * 1.45f, StrokeCap.Square)
+            drawPath(diePath, palette.danger)
+            drawPath(diePath, ink, style = Stroke(strokeBold * 0.9f))
         } else {
-            val vw = d * 0.56f
-            val vh = d * 0.44f
-            val vPath = Path().apply {
-                moveTo(cx - vw, cy - vh * 0.72f)
-                lineTo(cx, cy + vh * 0.96f)
-                lineTo(cx + vw, cy - vh * 0.72f)
-                lineTo(cx + vw * 0.56f, cy - vh * 0.72f)
-                lineTo(cx, cy + vh * 0.28f)
-                lineTo(cx - vw * 0.56f, cy - vh * 0.72f)
+            drawPath(diePath, dark)
+            drawPath(diePath, ink, style = Stroke(strokeBold * 0.85f))
+            // Corner diagonal color glints (Cyan TL, Yellow BR)
+            val gl = d * 0.36f
+            val tlGlint = Path().apply {
+                moveTo(cx - d + cut * 0.25f, cy - d + cut * 0.95f)
+                lineTo(cx - d + cut * 0.95f, cy - d + cut * 0.25f)
+                lineTo(cx - d + cut * 0.95f + gl * 0.45f, cy - d + cut * 0.25f)
+                lineTo(cx - d + cut * 0.25f, cy - d + cut * 0.95f + gl * 0.45f)
                 close()
             }
-            drawPath(vPath, white)
+            val brGlint = Path().apply {
+                moveTo(cx + d - cut * 0.25f, cy + d - cut * 0.95f)
+                lineTo(cx + d - cut * 0.95f, cy + d - cut * 0.25f)
+                lineTo(cx + d - cut * 0.95f - gl * 0.45f, cy + d - cut * 0.25f)
+                lineTo(cx + d - cut * 0.25f, cy + d - cut * 0.95f - gl * 0.45f)
+                close()
+            }
+            drawPath(tlGlint, palette.cyan)
+            drawPath(brGlint, palette.yellow)
+        }
 
-            // Reactive micro-telemetry bar inside V crown
-            val barCount = 3
-            val barW = maxOf(1.2f, d * 0.085f)
-            val gap = barW * 1.35f
-            val baseY = cy - vh * 0.36f
-            for (i in 0 until barCount) {
+        // Precision comic-inked V-Prism core glyph or fault X
+        if (state == ValkyrieState.FAULT) {
+            val s = d * 0.42f
+            drawLine(dark, Offset(cx - s + off * 0.4f, cy - s + off * 0.4f), Offset(cx + s + off * 0.4f, cy + s + off * 0.4f), strokeBold * 1.6f, StrokeCap.Square)
+            drawLine(dark, Offset(cx + s + off * 0.4f, cy - s + off * 0.4f), Offset(cx - s + off * 0.4f, cy + s + off * 0.4f), strokeBold * 1.6f, StrokeCap.Square)
+            drawLine(ink, Offset(cx - s, cy - s), Offset(cx + s, cy + s), strokeBold * 1.45f, StrokeCap.Square)
+            drawLine(ink, Offset(cx + s, cy - s), Offset(cx - s, cy + s), strokeBold * 1.45f, StrokeCap.Square)
+        } else {
+            val vw = d * 0.58f
+            val vh = d * 0.46f
+            fun vPathAt(ox: Float, oy: Float) = Path().apply {
+                val mx = cx + ox
+                val my = cy + oy
+                moveTo(mx - vw, my - vh * 0.72f)
+                lineTo(mx, my + vh * 0.96f)
+                lineTo(mx + vw, my - vh * 0.72f)
+                lineTo(mx + vw * 0.54f, my - vh * 0.72f)
+                lineTo(mx, my + vh * 0.26f)
+                lineTo(mx - vw * 0.54f, my - vh * 0.72f)
+                close()
+            }
+            drawPath(vPathAt(off * 0.48f, off * 0.48f), primary)
+            drawPath(vPathAt(0f, 0f), ink)
+
+            // Reactive 3-bar vivid telemetry crown inside V (Cyan / Yellow / Magenta)
+            val barW = maxOf(1.6f, d * 0.11f)
+            val gap = barW * 1.28f
+            val baseY = cy - vh * 0.34f
+            for (i in 0 until 3) {
                 val frac = when (state) {
                     ValkyrieState.RUNNING -> {
-                        val phase = (pulse + i * 0.37f) % 1f
-                        0.32f + sin(phase * PI.toFloat()).coerceAtLeast(0f) * 0.68f
+                        val phase = (pulse + i * 0.33f) % 1f
+                        0.38f + sin(phase * PI.toFloat()).coerceAtLeast(0f) * 0.62f
                     }
-                    ValkyrieState.SCAN -> if (i == ((pulse * 3f).toInt() % 3)) 0.95f else 0.3f
-                    ValkyrieState.PAUSED -> 0.22f
-                    ValkyrieState.NOMINAL -> 0.85f
-                    else -> 0.35f + 0.30f * if (i == 1) 1f else pulse
+                    ValkyrieState.SCAN -> if (i == ((pulse * 3f).toInt() % 3)) 1f else 0.36f
+                    ValkyrieState.PAUSED -> 0.28f
+                    ValkyrieState.NOMINAL -> 0.92f
+                    else -> 0.44f + 0.44f * if (i == 1) 1f else pulse
                 }
-                val bh = maxOf(1.2f, d * 0.30f * frac)
+                val bh = maxOf(1.6f, d * 0.34f * frac)
                 val bx = cx + (i - 1) * gap - barW * 0.5f
                 drawRect(
-                    color = white,
+                    color = barColors[i],
                     topLeft = Offset(bx, baseY - bh * 0.5f),
                     size = Size(barW, bh)
                 )
             }
         }
+    }
+}
+
+private fun buildStarPath(
+    cx: Float,
+    cy: Float,
+    rOuter: Float,
+    rInner: Float,
+    points: Int
+): Path {
+    val total = points * 2
+    return Path().apply {
+        for (i in 0 until total) {
+            val a = -PI / 2.0 + i * 2.0 * PI / total
+            val rr = if (i % 2 == 0) rOuter else rInner
+            val x = cx + cos(a).toFloat() * rr
+            val y = cy + sin(a).toFloat() * rr
+            if (i == 0) moveTo(x, y) else lineTo(x, y)
+        }
+        close()
     }
 }
