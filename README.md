@@ -1,18 +1,17 @@
 <p align="center">
-  <img src="docs/images/gunther_mascot.png" alt="Günther — UNIT // 0x4F monochrome manga mascot" width="240" />
+  <img src="docs/images/gunther_emblem.png" alt="Gunther — Project Valkyrie monochrome emblem" width="240" />
 </p>
 
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
 ![Version](https://img.shields.io/badge/release-v7.2.0-000000)
-![APK Size](https://img.shields.io/badge/APK%20size-3.77%20MiB-18181B)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
-**Gunther** is a clean-room C++20 PlayStation 4 (Orbis OS) emulator core and OLED black-and-white Android app fronted by **Günther (`UNIT // 0x4F`)** — an avant-garde monochrome anime mascot with an asymmetric choppy bob, oscilloscope ahoge, barcode hairclip, and live reactive CRT monocle. Built with Kotlin / Jetpack Compose, a hardened Vulkan 1.1+ presenter, AAudio 48 kHz output, an 8K pre-decoded, peephole-fused & direct-slot-chained x86-64/SSE4.1/BMI1 interpreter with an ARM64 NEON/CRC32C compatibility layer, deterministic cooperative `pthread` multi-threading, **`/app0` game-folder mounting**, **16 Orbis HLE modules + `FILE*` stdio**, and a Liverpool PM4 GPU pipeline with alpha/additive blending and textured sprites.
+**Gunther** (**Project Valkyrie**) is a clean-room C++20 PlayStation 4 (Orbis OS) emulator core and OLED black-and-white Android app. Built with Kotlin / Jetpack Compose, a hardened Vulkan 1.1+ backend (`LiverpoolVkBackend` + persistent `VkPipelineCache`), AAudio 48 kHz + ATRAC9 IMDCT audio, an 8K pre-decoded fused x86-64/AVX1/SSE4.1/BMI1 interpreter paired with a live **Tier-1 AArch64 hot-loop JIT** (`Gunther-DynIR`), deterministic cooperative `pthread` multi-threading, multi-module PRX `DynamicLinker`, `OrbisArena`, **`/app0` game-folder mounting**, **30+ Orbis HLE modules (300+ symbols)**, and a GCN 1.1 → SPIR-V 1.3 (`DS` LDS + `MUBUF` SSBO) + Sea Islands detiler/BCn GPU pipeline.
 
-> **Honest Scope:** Gunther executes **unencrypted/extracted x86-64 Orbis game folders (`/app0` + `eboot.bin` + `sce_sys/param.sfo`), ELF64/fSELF binaries, and unencrypted fake/homebrew PKGs**. It does **not** ship Sony DRM keys or decrypt/run encrypted commercial retail PS4 AAA games. Its ARM64 compatibility layer uses runtime-guarded NEON/CRC32C kernels and a pre-decoded fused IR interpreter — not yet a raw AArch64 dynamic binary recompiler (JIT) or a full GCN 1.1 ISA → SPIR-V shader compiler. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+> **Honest Scope:** Gunther executes **unencrypted/extracted x86-64 Orbis game folders (`/app0` + `eboot.bin` + `sce_sys/param.sfo`), ELF64/fSELF binaries, and unencrypted fake/homebrew PKGs**. It does **not** ship Sony DRM keys or decrypt/run encrypted commercial retail PS4 AAA games. While Project Valkyrie includes a live Tier-1 AArch64 hot-loop JIT, `VkPipeline` compiler, and GCN 1.1 → SPIR-V 1.3 translator, full commercial retail AAA game compatibility remains work-in-progress. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ---
 
@@ -34,18 +33,16 @@ Rendered directly by Gunther's emulated x86-64 Orbis binaries through the CPU in
 
 ```mermaid
 flowchart LR
-    ELF["Orbis ELF64 / fSELF / PKG / SFO"] --> Loader["Loader + SHA-1 NID Linker"]
-    Loader --> Mem["Sparse 4 KiB 64-bit MemoryManager + TLB"]
-    Mem --> CPU["8K Pre-Decoded Fused x86-64 Interpreter"]
-    CPU --> Compat["ARM64 Compat Layer (NEON / CRC32C)"]
-    CPU --> HLE["16 Orbis HLE Modules + stdio + Pthreads"]
-    HLE --> GPU["Liverpool PM4 GPU + Analytic Scanline Rasterizer"]
-    HLE --> Audio["Lock-free 48 kHz AudioMixer"]
-    HLE --> Pad["DualShock 4 Input + LightBar"]
-    Compat --> GPU
-    GPU --> VK["Zero-Wait Vulkan 1.1+ Swapchain Presenter"]
+    ELF["Orbis ELF64 / fSELF / PRX / PKG"] --> Loader["PRX DynamicLinker + SHA-1 NIDs"]
+    Loader --> Mem["OrbisArena + Sparse 64-bit Memory / TLB"]
+    Mem --> CPU["Fused x86-64/AVX1 + Tier-1 AArch64 JIT"]
+    CPU --> HLE["30+ Orbis HLE Modules + stdio + Pthreads"]
+    HLE --> GPU["Liverpool PM4 + Detiler / BCn / SPIR-V 1.3"]
+    HLE --> Audio["ATRAC9 IMDCT + 48 kHz AudioMixer"]
+    HLE --> Pad["DS4 Input + 6-Axis Motion + Rumble"]
+    GPU --> VK["LiverpoolVkBackend (Vulkan 1.1+)"]
     Audio --> AA["Android AAudio Low-Latency Sink"]
-    UI["Monochrome Compose UI + Smart Landscape"] --> VK
+    UI["Monochrome Compose UI + ADPF Governor"] --> VK
     UI --> Pad
 ```
 
@@ -91,14 +88,14 @@ Verified with **109/109** passing host C++20 tests (`gunther_tests`). Latest `v6
 | `orbis_selftest.elf` | Pixel-by-pixel x86-64 framebuffer (5M instrs) | `227.48 ms` (`21.98 MIPS` / `39.6 FPS`) | `124.63 ms` (`40.12 MIPS` / `72.2 FPS`) | **`113.95 ms` (`43.88 MIPS` / `79.0 FPS`)** | **`2.00×` faster** *(`3.37×` vs OFF)* |
 
 ### UI, Orientation & Gameplay
-- **Günther Mascot Identity (`UNIT // 0x4F`):** Live animated Compose vector mascot (`GuntherMascot.kt`) with spring-hop tap physics, deadpan `GuntherQuips`, reactive moods (`IDLE`, `RUNNING`, `PAUSED`, `FAULT`, `INSPECT`, `HAPPY`, `GLUM`), monochrome adaptive launcher icon, and poster art ([`gunther_mascot.svg`](docs/images/gunther_mascot.svg) / [`gunther_mascot.png`](docs/images/gunther_mascot.png)).
-- **Brutalist Monochrome Hardware UI:** Sharp `2.dp–4.dp` corners, `1.dp` hairlines, dot-matrix canvas, tabular monospace counters (`tnum`), `150 ms` tab crossfade, and a 4-tab inverted bottom deck:
-  - **`01 DECK`:** 2-column cartridge grid with procedural monochrome artwork (`CartridgeArt.kt`), live search, relative last-played timestamps, `SORT: IDX / RECENT / PLAYS / A-Z`, Quick-Resume auto-save strip, host arch badge, persistent imported `.elf`/`.self` library (`LibraryStore`), and per-title overrides (`TitleConfigStore`).
-  - **`02 LAB`:** Header matrix + preservation checksums (`BIN`), live as-you-type SHA-1 NID calculator (`NID`), line-numbered `DISASM` / `GLSL 450` toggle (`GCN`), proportional address-space map + live 128-byte Hex/ASCII viewer (`MEM`), and `A+`–`F` Stability Grade Stamp + on-device Cache OFF vs ON & `PM4 720p HD` micro-benchmark (`DOC`).
+- **Valkyrie Hardware Emblem (`ValkyrieEmblem.kt`):** Sleek geometric monochrome silicon-die + inverted V-prism emblem with rotating radial calibration ticks, state-reactive pulse bars (`IDLE`, `RUNNING`, `PAUSED`, `FAULT`, `SCAN`, `NOMINAL`), tap-to-ping calibration ring, matching adaptive launcher icon, and hero artwork ([`gunther_emblem.svg`](docs/images/gunther_emblem.svg) / [`gunther_emblem.png`](docs/images/gunther_emblem.png)).
+- **Brutalist Monochrome Hardware UI:** Sharp `2.dp–4.dp` corners, `1.dp` hairlines, dot-matrix canvas, tabular monospace counters (`tnum`), `150 ms` tab crossfade, live Valkyrie telemetry strips (`JIT`, `VK PIPE`, `HLE SYM`, `PRX`, `ARENA`), and a 4-tab inverted bottom deck:
+  - **`01 DECK`:** 2-column cartridge grid with procedural monochrome artwork (`CartridgeArt.kt`), live search, relative last-played timestamps, `SORT: IDX / RECENT / PLAYS / A-Z`, Quick-Resume auto-save strip, live 4-cell Project Valkyrie status strip, persistent imported `.elf`/`.self` library (`LibraryStore`), and per-title overrides (`TitleConfigStore`).
+  - **`02 LAB`:** Header matrix + preservation checksums (`BIN`), live as-you-type SHA-1 NID calculator (`NID`), line-numbered `DISASM` / `GLSL 450` toggle (`GCN`), proportional address-space map + live 128-byte Hex/ASCII viewer (`MEM`), and `A+`–`F` Stability Grade Stamp + **Valkyrie 7.2 Runtime Subsystems** matrix + on-device micro-benchmark (`DOC`).
   - **`03 LOGS`:** Live filterable console (`ALL` | `HLE` | `WARN/ERR` | `STDOUT` via `nativeGetStdoutText()`), substring search, follow toggle, Copy All, and Clear.
-  - **`04 SYS`:** Performance presets (`BATTERY 30Hz | BALANCED 60Hz | MAX TURBO`), `540p`/`720p`/`1080p` resolution options, compat-layer telemetry card, connected Bluetooth/USB gamepad readout, haptic test, and settings reset.
+  - **`04 SYS`:** Performance presets (`BATTERY 30Hz | BALANCED 60Hz | MAX TURBO`), Vulkan resolution scale (`0.50x–1.00x`), Tier-1 AArch64 hot-loop JIT toggle, Adaptive Thermal Governor (ADPF, `BALANCED | AGGRESSIVE`), 6-axis gyro/motion toggle (`scePad`), connected Bluetooth/USB gamepad readout, haptic test, and settings reset.
 - **Smart Vertical-to-Horizontal Orientation:** `AUTO_LANDSCAPE` (default) keeps menus portrait/natural and automatically switches to `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` on game launch, restoring on exit. Includes `LOCK_PORTRAIT`, `SYSTEM_FREE`, and a mid-game `ROT: L/P` drawer toggle.
-- **Gameplay HUD & Controls:** Sleek `38.dp` landscape top bar, hold-to-turbo (`FF▸`), optional CRT micro-scanlines, `320 ms` boot splash, slide-down Quick Control Drawer (`S0`–`S3` + `AUTO` slots, speed, scaling filter, screenshot, step, reset), Frame Budget Bar, `1% Low FPS`, Cache Hit %, Fused Ops counter, Audio Peak VU bar, rolling 60-sample sparklines with dashed `60Hz`/`30Hz` target line, Compact Corner Pill, native `ACTION_SEND` crash report sharing, and Canvas-drawn DualShock 4 touch overlay with live `scePadSetLightBar` RGB strip + Bluetooth/USB gamepad passthrough.
+- **Gameplay HUD & Controls:** Sleek `38.dp` landscape top bar, hold-to-turbo (`FF▸`), optional CRT micro-scanlines, `320 ms` boot splash, slide-down Quick Control Drawer (`S0`–`S3` + `AUTO` slots, speed, **live `JIT` / `SCL` / `GYRO` / `ADPF` toggles**, scaling filter, step, reset), Frame Budget Bar, `1% Low FPS`, live `JIT`/`VK PIPE`/`BCn`/`HLE SYM`/`PRX` telemetry, Audio Peak VU bar, rolling 60-sample sparklines, Compact Corner Pill, native `ACTION_SEND` crash report sharing, and Canvas-drawn DualShock 4 touch overlay with live `scePadSetLightBar` RGB strip, dual-motor rumble (`vibL`/`vibS`), and Bluetooth/USB gamepad passthrough.
 
 ### Emulation Core & Preservation
 - **x86-64 / SSE4.1 / BMI1 CPU Interpreter (`core/src/cpu/`):** 64-bit GPRs, `RFLAGS`, `FS`/`GS` bases (Orbis TLS `fs:[0]`), `XMM0`–`XMM15`, `CPUID` (AMD Jaguar), `RDTSC`, `SYSCALL`, `DIV`/`IDIV` `#DE` guards, `CMPXCHG`/`XADD`/`MOVBE`/`CRC32C`/`TZCNT`/`LZCNT`/`POPCNT`/`BSWAP`/`CMOVcc`/`SETcc`/`REP` string ops, SSE/SSE2/SSE4.1 scalar & packed FP/int ops, breakpoints, and disassembler.
@@ -124,10 +121,10 @@ Verified with **109/109** passing host C++20 tests (`gunther_tests`). Latest `v6
 
 ## Installing on Android
 
-1. Download **`Gunther-PS4-Android-v6.1.0.apk`** (`3.65 MiB`) from [GitHub Releases](https://github.com/simpmix/Gunther/releases/latest), or build from source below.
+1. Download the latest APK from [GitHub Releases](https://github.com/simpmix/Gunther/releases/latest), or build `v7.2.0` from source below.
 2. Install on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`) via your file manager or ADB:
    ```bash
-   adb install -r Gunther-PS4-Android-v6.1.0.apk
+   adb install -r app-release.apk
    ```
 3. Launch **`ZERO-VECTOR`** (`BREW00005`) or any bundled demo immediately, tap **`+ /APP0 DIR`** to mount an extracted unencrypted Orbis game folder (`eboot.bin` + `sce_sys/param.sfo`), or tap **`LOAD BIN / PKG`** to launch an `.elf`/`.self` or extract/inspect an unencrypted fake `.pkg`.
 

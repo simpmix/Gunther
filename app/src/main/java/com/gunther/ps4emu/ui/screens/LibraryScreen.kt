@@ -43,10 +43,11 @@ import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.TitleConfigStore
 import com.gunther.ps4emu.native.TitleMeta
 import com.gunther.ps4emu.native.TitleOverride
+import com.gunther.ps4emu.native.ValkyrieCaps
 import com.gunther.ps4emu.ui.components.CartridgeArt
-import com.gunther.ps4emu.ui.components.GuntherMascot
-import com.gunther.ps4emu.ui.components.GuntherMood
-import com.gunther.ps4emu.ui.components.GuntherQuips
+import com.gunther.ps4emu.ui.components.ValkyrieEmblem
+import com.gunther.ps4emu.ui.components.ValkyrieReadouts
+import com.gunther.ps4emu.ui.components.ValkyrieState
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -63,6 +64,7 @@ private enum class DeckSort(val label: String) {
 fun LibraryScreen(
     titles: List<HomebrewTitle>,
     titleMeta: Map<String, TitleMeta>,
+    caps: ValkyrieCaps,
     connectedGamepads: Int,
     resumeVersion: Int,
     onLaunchTitle: (HomebrewTitle, Boolean) -> Unit,
@@ -163,7 +165,7 @@ fun LibraryScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp)
         ) {
-            // Editorial masthead featuring Günther
+            // Project Valkyrie monochrome hardware masthead
             item {
                 Column(
                     modifier = Modifier
@@ -198,7 +200,7 @@ fun LibraryScreen(
                                     )
                                 }
                                 Text(
-                                    text = "ORBIS // 05",
+                                    text = "VALKYRIE // 7.2",
                                     style = MonoTabularStyle,
                                     color = ZincDim,
                                     fontSize = 9.5.sp,
@@ -223,11 +225,11 @@ fun LibraryScreen(
                             )
                             Spacer(Modifier.height(3.dp))
                             Text(
-                                text = "CLEAN-ROOM PS4 HOMEBREW CONSOLE",
+                                text = "ORBIS OS ENGINE // ARM64 JIT + VULKAN",
                                 style = MonoTabularStyle,
                                 color = TextMuted,
-                                fontSize = 8.5.sp,
-                                letterSpacing = 1.1.sp
+                                fontSize = 8.2.sp,
+                                letterSpacing = 0.9.sp
                             )
                             Spacer(Modifier.height(8.dp))
                             Box(
@@ -242,13 +244,12 @@ fun LibraryScreen(
                                     .padding(horizontal = 8.dp, vertical = 5.dp)
                             ) {
                                 Text(
-                                    text = "> \"${GuntherQuips.pick(GuntherMood.IDLE, quipIndex)}\"",
+                                    text = "> ${ValkyrieReadouts.pick(ValkyrieState.IDLE, quipIndex)}",
                                     style = MonoTabularStyle,
                                     color = OffWhite,
-                                    fontSize = 9.5.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    lineHeight = 13.sp
+                                    fontSize = 9.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -263,15 +264,47 @@ fun LibraryScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             CornerRegistrationTicks(color = HairlineStrong, armDp = 6f, strokeDp = 1f)
-                            GuntherMascot(
-                                mood = GuntherMood.IDLE,
-                                size = 90.dp,
+                            ValkyrieEmblem(
+                                state = ValkyrieState.IDLE,
+                                size = 86.dp,
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     quipIndex++
                                 }
                             )
                         }
+                    }
+
+                    // Live 4-cell Valkyrie subsystem status strip
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(CarbonBg)
+                    ) {
+                        StatusCell(
+                            label = "JIT",
+                            value = if (caps.jitNative) "A64:${caps.jitBlocks}" else "IR:${caps.jitBlocks}",
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
+                        StatusCell(
+                            label = "VK PIPE",
+                            value = "${caps.vkPipelines} // ${caps.bcnNative}",
+                            modifier = Modifier.weight(1.15f)
+                        )
+                        Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
+                        StatusCell(
+                            label = "HLE SYM",
+                            value = if (caps.hleSymbols > 0) "${caps.hleSymbols}" else "READY",
+                            modifier = Modifier.weight(0.85f)
+                        )
+                        Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
+                        StatusCell(
+                            label = "ARENA",
+                            value = caps.directBudgetLabel,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
 
                     Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
@@ -284,7 +317,7 @@ fun LibraryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "%02d READY  //  %s  //  12 HLE".format(titles.size, archBadge),
+                            text = "%02d READY  //  %s  //  PRX %d".format(titles.size, archBadge, caps.prxLoaded),
                             style = MonoTabularStyle,
                             color = TextMuted,
                             fontSize = 8.sp,
@@ -294,7 +327,7 @@ fun LibraryScreen(
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v5.1",
+                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v7.2.0",
                             style = MonoTabularStyle,
                             color = PureWhite,
                             fontSize = 8.5.sp,
@@ -542,7 +575,7 @@ fun LibraryScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        GuntherMascot(mood = GuntherMood.INSPECT, size = 76.dp)
+                        ValkyrieEmblem(state = ValkyrieState.SCAN, size = 72.dp)
                         Text(
                             text = "NO IMPORTED BINARIES YET",
                             style = MonoTabularStyle,
@@ -766,6 +799,35 @@ private fun TitleOverrideDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StatusCell(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp)
+    ) {
+        Text(
+            text = label,
+            style = MonoTabularStyle,
+            color = ZincDim,
+            fontSize = 7.sp,
+            letterSpacing = 0.9.sp
+        )
+        Text(
+            text = value,
+            style = MonoTabularStyle,
+            color = PureWhite,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

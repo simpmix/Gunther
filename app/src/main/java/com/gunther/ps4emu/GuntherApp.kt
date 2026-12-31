@@ -35,6 +35,9 @@ import com.gunther.ps4emu.native.HomebrewTitle
 import com.gunther.ps4emu.native.LibraryStore
 import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.TitleConfigStore
+import com.gunther.ps4emu.native.ValkyrieCaps
+import com.gunther.ps4emu.platform.ControllerManager
+import com.gunther.ps4emu.platform.ThermalGovernor
 import com.gunther.ps4emu.ui.screens.EmulatorScreen
 import com.gunther.ps4emu.ui.screens.InspectorScreen
 import com.gunther.ps4emu.ui.screens.LibraryScreen
@@ -54,11 +57,17 @@ private enum class AppTab(val code: String, val label: String) {
 }
 
 @Composable
-fun GuntherApp() {
+fun GuntherApp(
+    thermalGovernor: ThermalGovernor? = null,
+    controllerManager: ControllerManager? = null,
+    onMotionToggle: (Boolean) -> Unit = {}
+) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     var tab by remember { mutableStateOf(AppTab.LIBRARY) }
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
+    var caps by remember { mutableStateOf(ValkyrieCaps()) }
+    var thermalScale by remember { mutableFloatStateOf(settings.resolutionScale) }
     var userTitles by remember { mutableStateOf(LibraryStore.loadUserTitles(context)) }
     var titleMeta by remember { mutableStateOf(LibraryStore.loadMeta(context)) }
     var activeTitle by remember { mutableStateOf("") }
@@ -67,11 +76,38 @@ fun GuntherApp() {
     var resumeVersion by remember { mutableIntStateOf(0) }
     var connectedGamepads by remember { mutableStateOf(detectConnectedGamepads()) }
 
-    // Periodically refresh connected Bluetooth/USB gamepad list
-    LaunchedEffect(Unit) {
+    fun refreshCaps() {
+        try {
+            caps = ValkyrieCaps.fromJson(EmulatorBridge.nativeGetCapsJson())
+        } catch (_: Exception) {
+        }
+    }
+
+    // Periodically refresh connected Bluetooth/USB gamepad list & native Valkyrie caps
+    LaunchedEffect(tab) {
+        refreshCaps()
         while (true) {
             connectedGamepads = detectConnectedGamepads()
+            if (tab != AppTab.PLAYING) refreshCaps()
             delay(2500)
+        }
+    }
+
+    // Adaptive predictive thermal scaling while actively playing
+    LaunchedEffect(tab, settings.thermalGovernorEnabled, settings.thermalAggressive, settings.resolutionScale) {
+        if (tab != AppTab.PLAYING || !settings.thermalGovernorEnabled || thermalGovernor == null) {
+            thermalScale = settings.resolutionScale
+            EmulatorBridge.nativeSetResolutionScale(settings.resolutionScale)
+            return@LaunchedEffect
+        }
+        while (true) {
+            val recommended = thermalGovernor.sampleRecommendedScale(aggressive = settings.thermalAggressive)
+            val target = minOf(settings.resolutionScale, recommended)
+            if (kotlin.math.abs(target - thermalScale) > 0.01f) {
+                thermalScale = target
+                EmulatorBridge.nativeSetResolutionScale(target)
+            }
+            delay(3000)
         }
     }
 
@@ -136,6 +172,9 @@ fun GuntherApp() {
         EmulatorBridge.nativeSetRewindConfig(cfg.rewindEnabled, cfg.rewindIntervalMs)
         EmulatorBridge.nativeSetWatchdogEnabled(cfg.watchdogEnabled)
         EmulatorBridge.nativeSetDecodeCacheEnabled(cfg.decodeCacheEnabled)
+        EmulatorBridge.nativeSetJitEnabled(cfg.jitEnabled)
+        EmulatorBridge.nativeSetResolutionScale(cfg.resolutionScale)
+        onMotionToggle(cfg.motionEnabled)
         EmulatorBridge.nativeConfigure(
             width = cfg.renderWidth,
             height = cfg.renderHeight,
@@ -328,13 +367,17 @@ fun GuntherApp() {
     if (tab == AppTab.PLAYING) {
         EmulatorScreen(
             settings = settings,
+            caps = caps,
+            effectiveResScale = thermalScale,
             activeTitle = activeTitle,
             connectedGamepads = connectedGamepads.size,
             errorBanner = errorBanner,
+            controllerManager = controllerManager,
             onBackToLibrary = {
                 EmulatorBridge.nativeStop()
                 errorBanner = null
                 resumeVersion++
+                refreshCaps()
                 tab = AppTab.LIBRARY
             },
             onUpdateSettings = { applySettings(it) }
@@ -371,6 +414,7 @@ fun GuntherApp() {
                     AppTab.LIBRARY -> LibraryScreen(
                         titles = allTitles,
                         titleMeta = titleMeta,
+                        caps = caps,
                         connectedGamepads = connectedGamepads.size,
                         resumeVersion = resumeVersion,
                         onLaunchTitle = { item, resume ->
@@ -406,6 +450,7 @@ fun GuntherApp() {
                         onInspectSamplePkg = { inspectSamplePkg() }
                     )
                     AppTab.INSPECTOR -> InspectorScreen(
+                        caps = caps,
                         inspectionReport = inspectionReport,
                         onPickFileToInspect = { openForInspect.launch(arrayOf("*/*")) },
                         onInspectSamplePkg = { inspectSamplePkg() }
@@ -413,6 +458,8 @@ fun GuntherApp() {
                     AppTab.LOGS -> LogsScreen()
                     AppTab.SETTINGS -> SettingsScreen(
                         settings = settings,
+                        caps = caps,
+                        thermalScale = thermalScale,
                         connectedGamepadNames = connectedGamepads,
                         onUpdateSettings = { applySettings(it) }
                     )

@@ -22,8 +22,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
-import com.gunther.ps4emu.ui.components.GuntherMascot
-import com.gunther.ps4emu.ui.components.GuntherMood
+import com.gunther.ps4emu.ui.components.ValkyrieEmblem
+import com.gunther.ps4emu.ui.components.ValkyrieState
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.delay
 
@@ -255,16 +255,16 @@ fun LogsScreen() {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        GuntherMascot(
-                            mood = if (filter == LogFilter.WARN_ERR) GuntherMood.HAPPY else GuntherMood.PAUSED,
-                            size = 92.dp
+                        ValkyrieEmblem(
+                            state = if (filter == LogFilter.WARN_ERR) ValkyrieState.NOMINAL else ValkyrieState.PAUSED,
+                            size = 76.dp
                         )
                         Text(
                             text = when (filter) {
-                                LogFilter.STDOUT -> "NO STDOUT YET. BOOT SOMETHING."
-                                LogFilter.WARN_ERR -> "ZERO WARNINGS OR FAULTS. SUSPICIOUS."
-                                LogFilter.HLE -> "NO HLE CALLS RECORDED."
-                                LogFilter.ALL -> "LOG BUFFER EMPTY."
+                                LogFilter.STDOUT -> "NO STDOUT STREAM YET"
+                                LogFilter.WARN_ERR -> "CLEAN BUFFER // 0 FAULTS"
+                                LogFilter.HLE -> "NO HLE CALLS RECORDED"
+                                LogFilter.ALL -> "LOG BUFFER EMPTY"
                             },
                             style = MonoTabularStyle,
                             color = TextMuted,

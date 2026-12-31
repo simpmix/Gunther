@@ -48,11 +48,18 @@ data class Telemetry(
     val lbR: Int = 255,
     val lbG: Int = 255,
     val lbB: Int = 255,
+    val vibL: Int = 0,
+    val vibS: Int = 0,
     val fault: String = "",
     val disasm: String = "",
     val vkDevice: String = "Pending Surface",
     val vkApi: String = "Vulkan 1.1+",
-    val vkFallback: Boolean = false
+    val vkFallback: Boolean = false,
+    val vkPipelines: Int = 0,
+    val bcnNative: String = "SPIRV+CPU",
+    val jitBlocks: Int = 0,
+    val jitHits: Long = 0L,
+    val jitNative: Boolean = false
 ) {
     val stateLabel: String
         get() = when (state) {
@@ -111,14 +118,61 @@ data class Telemetry(
                     lbR = o.optInt("lbR", 255),
                     lbG = o.optInt("lbG", 255),
                     lbB = o.optInt("lbB", 255),
+                    vibL = o.optInt("vibL", 0),
+                    vibS = o.optInt("vibS", 0),
                     fault = o.optString("fault", ""),
                     disasm = o.optString("disasm", ""),
                     vkDevice = o.optString("vkDevice", "Pending Surface"),
                     vkApi = o.optString("vkApi", "Vulkan 1.1+"),
-                    vkFallback = o.optBoolean("vkFallback", false)
+                    vkFallback = o.optBoolean("vkFallback", false),
+                    vkPipelines = o.optInt("vkPipelines", 0),
+                    bcnNative = o.optString("bcnNative", "SPIRV+CPU"),
+                    jitBlocks = o.optInt("jitBlocks", 0),
+                    jitHits = o.optLong("jitHits", 0L),
+                    jitNative = o.optBoolean("jitNative", false)
                 )
             } catch (_: Exception) {
                 Telemetry()
+            }
+        }
+    }
+}
+
+data class ValkyrieCaps(
+    val hleSymbols: Int = 0,
+    val prxLoaded: Int = 0,
+    val arenaActive: Boolean = false,
+    val directBudgetBytes: Long = 0L,
+    val bcnNative: String = "SPIRV+CPU",
+    val vkPipelines: Int = 0,
+    val jitBlocks: Int = 0,
+    val jitHits: Long = 0L,
+    val jitNative: Boolean = false
+) {
+    val directBudgetLabel: String
+        get() = when {
+            directBudgetBytes >= 1024L * 1024L * 1024L -> "%.2f GiB".format(directBudgetBytes / (1024.0 * 1024.0 * 1024.0))
+            directBudgetBytes > 0L -> "${directBudgetBytes / (1024L * 1024L)} MiB"
+            else -> "SPARSE"
+        }
+
+    companion object {
+        fun fromJson(raw: String): ValkyrieCaps {
+            return try {
+                val o = JSONObject(raw)
+                ValkyrieCaps(
+                    hleSymbols = o.optInt("hleSymbols", 0),
+                    prxLoaded = o.optInt("prxLoaded", 0),
+                    arenaActive = o.optBoolean("arenaActive", false),
+                    directBudgetBytes = o.optLong("directBudgetBytes", 0L),
+                    bcnNative = o.optString("bcnNative", "SPIRV+CPU"),
+                    vkPipelines = o.optInt("vkPipelines", 0),
+                    jitBlocks = o.optInt("jitBlocks", 0),
+                    jitHits = o.optLong("jitHits", 0L),
+                    jitNative = o.optBoolean("jitNative", false)
+                )
+            } catch (_: Exception) {
+                ValkyrieCaps()
             }
         }
     }
@@ -357,6 +411,11 @@ data class EmulatorSettings(
     val autoSaveOnExit: Boolean = true,
     val watchdogEnabled: Boolean = true,
     val decodeCacheEnabled: Boolean = true,
+    val jitEnabled: Boolean = true,
+    val resolutionScale: Float = 1.0f,
+    val motionEnabled: Boolean = true,
+    val thermalGovernorEnabled: Boolean = true,
+    val thermalAggressive: Boolean = false,
     val compactHud: Boolean = false,
     val crtScanlines: Boolean = false,
     val orientationMode: Int = 0, // 0=AUTO_LANDSCAPE, 1=LOCK_PORTRAIT, 2=SYSTEM_FREE
@@ -453,6 +512,11 @@ object SettingsStore {
             autoSaveOnExit = p.getBoolean("autoSaveOnExit", true),
             watchdogEnabled = p.getBoolean("watchdogEnabled", true),
             decodeCacheEnabled = p.getBoolean("decodeCacheEnabled", true),
+            jitEnabled = p.getBoolean("jitEnabled", true),
+            resolutionScale = p.getFloat("resolutionScale", 1.0f),
+            motionEnabled = p.getBoolean("motionEnabled", true),
+            thermalGovernorEnabled = p.getBoolean("thermalGovernorEnabled", true),
+            thermalAggressive = p.getBoolean("thermalAggressive", false),
             compactHud = p.getBoolean("compactHud", false),
             crtScanlines = p.getBoolean("crtScanlines", false),
             orientationMode = p.getInt("orientationMode", 0),
@@ -477,6 +541,11 @@ object SettingsStore {
             .putBoolean("autoSaveOnExit", s.autoSaveOnExit)
             .putBoolean("watchdogEnabled", s.watchdogEnabled)
             .putBoolean("decodeCacheEnabled", s.decodeCacheEnabled)
+            .putBoolean("jitEnabled", s.jitEnabled)
+            .putFloat("resolutionScale", s.resolutionScale)
+            .putBoolean("motionEnabled", s.motionEnabled)
+            .putBoolean("thermalGovernorEnabled", s.thermalGovernorEnabled)
+            .putBoolean("thermalAggressive", s.thermalAggressive)
             .putBoolean("compactHud", s.compactHud)
             .putBoolean("crtScanlines", s.crtScanlines)
             .putInt("orientationMode", s.orientationMode)

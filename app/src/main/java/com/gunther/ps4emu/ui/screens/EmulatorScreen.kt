@@ -57,11 +57,13 @@ import com.gunther.ps4emu.native.ProfilerData
 import com.gunther.ps4emu.native.SaveSlotInfo
 import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.Telemetry
+import com.gunther.ps4emu.native.ValkyrieCaps
+import com.gunther.ps4emu.platform.ControllerManager
 import com.gunther.ps4emu.ui.components.DualShockOverlay
-import com.gunther.ps4emu.ui.components.GuntherMascot
-import com.gunther.ps4emu.ui.components.GuntherMood
-import com.gunther.ps4emu.ui.components.GuntherQuips
 import com.gunther.ps4emu.ui.components.SparklineChart
+import com.gunther.ps4emu.ui.components.ValkyrieEmblem
+import com.gunther.ps4emu.ui.components.ValkyrieReadouts
+import com.gunther.ps4emu.ui.components.ValkyrieState
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -73,9 +75,12 @@ import java.io.FileOutputStream
 @Composable
 fun EmulatorScreen(
     settings: EmulatorSettings,
+    caps: ValkyrieCaps,
+    effectiveResScale: Float,
     activeTitle: String,
     connectedGamepads: Int,
     errorBanner: String?,
+    controllerManager: ControllerManager?,
     onBackToLibrary: () -> Unit,
     onUpdateSettings: (EmulatorSettings) -> Unit
 ) {
@@ -189,10 +194,19 @@ fun EmulatorScreen(
         }
     }
 
-    LaunchedEffect(showDebugger) {
+    LaunchedEffect(showDebugger, settings.hapticsEnabled) {
+        var lastVibAt = 0L
         while (true) {
-            telemetry = Telemetry.fromJson(EmulatorBridge.nativeGetTelemetryJson())
-            paused = (telemetry.state == 2)
+            val next = Telemetry.fromJson(EmulatorBridge.nativeGetTelemetryJson())
+            telemetry = next
+            paused = (next.state == 2)
+            if (settings.hapticsEnabled && controllerManager != null && (next.vibL >= 8 || next.vibS >= 8)) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastVibAt >= 120L) {
+                    controllerManager.applyRumble(next.vibL, next.vibS, durationMs = 110L)
+                    lastVibAt = now
+                }
+            }
             if (showDebugger) {
                 profiler = ProfilerData.fromJson(EmulatorBridge.nativeGetProfilerJson())
                 hleTrace = EmulatorBridge.nativeGetHleTraceText(8)
@@ -277,8 +291,14 @@ fun EmulatorScreen(
                     .padding(horizontal = 7.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
+                val jitTag = when {
+                    !settings.jitEnabled -> "IR"
+                    telemetry.jitNative || caps.jitNative -> "A64"
+                    else -> "JIT"
+                }
+                val scaleTag = "%.2fx".format(effectiveResScale)
                 Text(
-                    text = "${"%.0f".format(telemetry.fps)} FPS  1%L ${"%.0f".format(telemetry.onePctLowFps)}  HIT ${"%.0f".format(telemetry.cacheHitPct)}%",
+                    text = "${"%.0f".format(telemetry.fps)} FPS  $jitTag $scaleTag  1%L ${"%.0f".format(telemetry.onePctLowFps)}",
                     style = MonoTabularStyle,
                     color = PureWhite,
                     fontSize = 8.sp,
@@ -581,7 +601,49 @@ fun EmulatorScreen(
                         }
                     }
 
-                    // Row 4: Reset + Quit
+                    // Row 4: Valkyrie Engine Controls (JIT, Vulkan Scale, Motion, ADPF Thermal)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        DrawerBtn(
+                            label = if (settings.jitEnabled) "JIT: ON" else "JIT: OFF",
+                            active = settings.jitEnabled,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            val next = !settings.jitEnabled
+                            onUpdateSettings(settings.copy(jitEnabled = next))
+                            statusPill = if (next) "TIER-1 JIT ON" else "INTERPRETER ONLY"
+                        }
+                        DrawerBtn(
+                            label = "SCL ${"%.2f".format(effectiveResScale)}x",
+                            active = effectiveResScale < 0.99f,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            val stops = listOf(0.50f, 0.75f, 0.85f, 1.00f)
+                            val curIdx = stops.indexOfFirst { kotlin.math.abs(it - settings.resolutionScale) < 0.02f }
+                            val nextScale = stops[(curIdx + 1) % stops.size]
+                            onUpdateSettings(settings.copy(resolutionScale = nextScale))
+                            statusPill = "RES SCALE ${"%.2f".format(nextScale)}x"
+                        }
+                        DrawerBtn(
+                            label = if (settings.motionEnabled) "GYRO: ON" else "GYRO: OFF",
+                            active = settings.motionEnabled,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            val next = !settings.motionEnabled
+                            onUpdateSettings(settings.copy(motionEnabled = next))
+                            statusPill = if (next) "6-AXIS GYRO ON" else "6-AXIS GYRO OFF"
+                        }
+                        DrawerBtn(
+                            label = if (settings.thermalGovernorEnabled) "ADPF: ON" else "ADPF: OFF",
+                            active = settings.thermalGovernorEnabled,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            val next = !settings.thermalGovernorEnabled
+                            onUpdateSettings(settings.copy(thermalGovernorEnabled = next))
+                            statusPill = if (next) "THERMAL GOV ON" else "THERMAL GOV OFF"
+                        }
+                    }
+
+                    // Row 5: Reset + Quit
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Box(
                             modifier = Modifier
@@ -639,7 +701,7 @@ fun EmulatorScreen(
             }
         }
 
-        // Fault Recovery Sheet featuring Günther in FAULT mode + Share Report!
+        // Fault Recovery Sheet featuring Valkyrie FAULT emblem + Share Report
         val errMsg = errorBanner ?: telemetry.fault.ifEmpty { null }
         if (errMsg != null) {
             Column(
@@ -663,7 +725,7 @@ fun EmulatorScreen(
                             .border(1.dp, HairlineStrong),
                         contentAlignment = Alignment.Center
                     ) {
-                        GuntherMascot(mood = GuntherMood.FAULT, size = 60.dp)
+                        ValkyrieEmblem(state = ValkyrieState.FAULT, size = 56.dp)
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -676,7 +738,7 @@ fun EmulatorScreen(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "\"${GuntherQuips.pick(GuntherMood.FAULT, telemetry.rip.hashCode())}\"",
+                            text = ValkyrieReadouts.pick(ValkyrieState.FAULT, telemetry.rip.hashCode()),
                             style = MonoTabularStyle,
                             color = TextMuted,
                             fontSize = 9.5.sp
@@ -768,15 +830,15 @@ fun EmulatorScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        GuntherMascot(
-                            mood = when {
-                                telemetry.fault.isNotEmpty() -> GuntherMood.FAULT
-                                paused -> GuntherMood.PAUSED
-                                else -> GuntherMood.RUNNING
+                        ValkyrieEmblem(
+                            state = when {
+                                telemetry.fault.isNotEmpty() -> ValkyrieState.FAULT
+                                paused -> ValkyrieState.PAUSED
+                                else -> ValkyrieState.RUNNING
                             },
                             size = 22.dp
                         )
-                        Text("TELEMETRY // LIVE", style = MonoTabularStyle, color = PureWhite, fontSize = 9.5.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Black)
+                        Text("VALKYRIE // LIVE", style = MonoTabularStyle, color = PureWhite, fontSize = 9.5.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Black)
                     }
                     Text("STAB ${telemetry.stability}% [$gradeLetter]", style = MonoTabularStyle, color = OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }
@@ -815,11 +877,19 @@ fun EmulatorScreen(
                     Text("${(peak * 100).toInt()}%", style = MonoTabularStyle, color = OffWhite, fontSize = 8.sp)
                 }
 
+                val jitMode = when {
+                    !settings.jitEnabled -> "OFF"
+                    telemetry.jitNative || caps.jitNative -> "AARCH64"
+                    else -> "DYNIR"
+                }
+                val hleSymCount = if (caps.hleSymbols > 0) " (${caps.hleSymbols} SYM)" else ""
+                val vibTag = if (telemetry.vibL >= 8 || telemetry.vibS >= 8) " | VIB ${telemetry.vibL}/${telemetry.vibS}" else ""
                 Text(
-                    text = "CACHE ${if (telemetry.decodeCacheOn) "ON" else "OFF"} (${"%.1f".format(telemetry.cacheHitPct)}% HIT | FUSED ${telemetry.fusedOps})\n" +
+                    text = "JIT   $jitMode | ${telemetry.jitBlocks} BLK | ${telemetry.jitHits} HIT | CACHE ${if (telemetry.decodeCacheOn) "${"%.1f".format(telemetry.cacheHitPct)}%" else "OFF"}\n" +
                         "GPU   ${telemetry.vkDevice} (${telemetry.vkApi}${if (telemetry.vkFallback) " SW" else ""})\n" +
-                        "PM4   ${telemetry.pm4Packets} | DRW ${telemetry.drawCalls} | PRM ${telemetry.primitives}\n" +
-                        "HLE   ${telemetry.hleCalls} | STUB ${telemetry.stubHits} | THR ${telemetry.threads} | RWND ${telemetry.rewindCount}",
+                        "VK    PIPE ${telemetry.vkPipelines} | BCn ${telemetry.bcnNative} | SCL ${"%.2f".format(effectiveResScale)}x | FUSED ${telemetry.fusedOps}\n" +
+                        "PM4   ${telemetry.pm4Packets} | DRW ${telemetry.drawCalls} | PRM ${telemetry.primitives}$vibTag\n" +
+                        "HLE   ${telemetry.hleCalls}$hleSymCount | PRX ${caps.prxLoaded} | THR ${telemetry.threads} | RWND ${telemetry.rewindCount}",
                     style = MonoTabularStyle,
                     color = OffWhite,
                     fontSize = 8.4.sp,
@@ -885,9 +955,9 @@ fun EmulatorScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    GuntherMascot(mood = GuntherMood.RUNNING, size = 100.dp)
+                    ValkyrieEmblem(state = ValkyrieState.SCAN, size = 96.dp)
                     Text(
-                        text = "0x4F // BOOTING",
+                        text = "VALKYRIE 7.2 // BOOTING",
                         style = MonoTabularStyle,
                         color = ZincDim,
                         fontSize = 10.sp,

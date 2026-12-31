@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800">
+  <defs>
+    <pattern id="dots" x="0" y="0" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="14" cy="14" r="1.1" fill="#1C1C21"/>
+    </pattern>
+  </defs>
+
+  <!-- Pure OLED Void Black plate -->
+  <rect width="800" height="800" fill="#000000"/>
+  <rect width="800" height="800" fill="url(#dots)"/>
+
+  <!-- Subtle outer frame + precision corner registration ticks -->
+  <rect x="28" y="28" width="744" height="744" fill="none" stroke="#27272A" stroke-width="1.5"/>
+  <g stroke="#FFFFFF" stroke-width="3" stroke-linecap="square" fill="none">
+    <path d="M28,68 V28 H68"/>
+    <path d="M732,28 H772 V68"/>
+    <path d="M28,732 V772 H68"/>
+    <path d="M732,772 H772 V732"/>
+  </g>
+
+  <!-- Top minimal technical index -->
+  <text x="52" y="64" fill="#71717A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" letter-spacing="3.2">GUNTHER // ORBIS OS</text>
+  <text x="748" y="64" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" letter-spacing="3.2" text-anchor="end">v7.2.0</text>
+
+  <!-- Emblem center: (400, 386) -->
+  <g transform="translate(400, 386)">
+    <!-- Outer hairline calibration ring -->
+    <circle r="236" fill="none" stroke="#3F3F46" stroke-width="2"/>
+    <circle r="218" fill="none" stroke="#18181B" stroke-width="1"/>
+
+    <!-- 12 radial calibration ticks -->
+    <g stroke-linecap="square">
+      <line x1="0" y1="-234" x2="0" y2="-188" stroke="#FFFFFF" stroke-width="5"/>
+      <line x1="0" y1="188" x2="0" y2="234" stroke="#FFFFFF" stroke-width="5"/>
+      <line x1="-234" y1="0" x2="-188" y2="0" stroke="#FFFFFF" stroke-width="5"/>
+      <line x1="188" y1="0" x2="234" y2="0" stroke="#FFFFFF" stroke-width="5"/>
+
+      <line x1="102" y1="-176.7" x2="117" y2="-202.6" stroke="#A1A1AA" stroke-width="2.5"/>
+      <line x1="176.7" y1="-102" x2="202.6" y2="-117" stroke="#A1A1AA" stroke-width="2.5"/>
+      <line x1="176.7" y1="102" x2="202.6" y2="117" stroke="#A1A1AA" stroke-width="2.5"/>
+      <line x1="102" y1="176.7" x2="117" y2="202.6" stroke="#A1A1AA" stroke-width="2.5"/>
+      <line x1="-102" y1="176.7" x2="-117" y2="202.6" stroke="#A1A1AA" stroke-width="2.5"/>
+      <line x1="-176.7" y1="102" x2="-202.6" y2="117" stroke="#A1A1AA" stroke-width="2.5"/>
+      <line x1="-176.7" y1="-102" x2="-202.6" y2="-117" stroke="#A1A1AA" stroke-width="2.5"/>
+      <line x1="-102" y1="-176.7" x2="-117" y2="-202.6" stroke="#A1A1AA" stroke-width="2.5"/>
+    </g>
+
+    <!-- Optical rotor arcs -->
+    <path d="M 118.4,-118.4 A 167.4,167.4 0 0 1 161.7,43.3" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="butt"/>
+    <path d="M -118.4,118.4 A 167.4,167.4 0 0 1 -161.7,-43.3" fill="none" stroke="#52525B" stroke-width="3" stroke-linecap="butt"/>
+
+    <!-- Subtle axial crosshair hairlines -->
+    <line x1="-180" y1="0" x2="-142" y2="0" stroke="#52525B" stroke-width="1.5"/>
+    <line x1="142" y1="0" x2="180" y2="0" stroke="#52525B" stroke-width="1.5"/>
+    <line x1="0" y1="-180" x2="0" y2="-142" stroke="#52525B" stroke-width="1.5"/>
+    <line x1="0" y1="142" x2="0" y2="180" stroke="#52525B" stroke-width="1.5"/>
+
+    <!-- Chamfered octagonal silicon-die frame -->
+    <polygon points="-86,-132 86,-132 132,-86 132,86 86,132 -86,132 -132,86 -132,-86"
+             fill="#09090B" stroke="#FFFFFF" stroke-width="6"/>
+    <!-- Inner die micro-hairline -->
+    <polygon points="-78,-118 78,-118 118,-78 118,78 78,118 -78,118 -118,78 -118,-78"
+             fill="none" stroke="#27272A" stroke-width="1.5"/>
+
+    <!-- Corner diagonal micro-glints -->
+    <polygon points="-108,-108 -86,-108 -108,-86" fill="#FFFFFF"/>
+    <polygon points="108,108 86,108 108,86" fill="#FFFFFF"/>
+
+    <!-- Bold geometric V-Prism core glyph -->
+    <polygon points="-76,-48 -42,-48 0,34 42,-48 76,-48 16,74 -16,74" fill="#FFFFFF"/>
+
+    <!-- 3 reactive telemetry bars centered inside the V crown -->
+    <rect x="-24" y="-58" width="10" height="32" fill="#FFFFFF"/>
+    <rect x="-5" y="-68" width="10" height="52" fill="#FFFFFF"/>
+    <rect x="14" y="-52" width="10" height="22" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Bottom technical hairline & caption -->
+  <line x1="52" y1="696" x2="748" y2="696" stroke="#27272A" stroke-width="1.5"/>
+  <text x="52" y="734" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="900" letter-spacing="4">PROJECT VALKYRIE</text>
+  <text x="748" y="734" fill="#A1A1AA" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" letter-spacing="2.4" text-anchor="end">ARM64 JIT // VULKAN 1.1+</text>
+</svg>

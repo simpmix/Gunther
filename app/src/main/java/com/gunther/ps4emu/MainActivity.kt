@@ -17,24 +17,35 @@ class MainActivity : ComponentActivity() {
 
     private var thermalGovernor: ThermalGovernor? = null
     private var controllerManager: ControllerManager? = null
+    private var motionActive: Boolean = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         thermalGovernor = ThermalGovernor(this)
         controllerManager = ControllerManager(this) { ax, ay, az, gx, gy, gz ->
-            EmulatorBridge.nativeSetMotion(ax, ay, az, gx, gy, gz)
+            if (motionActive) {
+                EmulatorBridge.nativeSetMotion(ax, ay, az, gx, gy, gz)
+            }
         }
         setContent {
             GuntherTheme {
-                GuntherApp()
+                GuntherApp(
+                    thermalGovernor = thermalGovernor,
+                    controllerManager = controllerManager,
+                    onMotionToggle = { enabled ->
+                        motionActive = enabled
+                        if (enabled) controllerManager?.startSensors()
+                        else controllerManager?.stopSensors()
+                    }
+                )
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        controllerManager?.startSensors()
+        if (motionActive) controllerManager?.startSensors()
     }
 
     override fun onPause() {

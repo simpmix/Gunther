@@ -26,9 +26,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.Telemetry
-import com.gunther.ps4emu.ui.components.GuntherMascot
-import com.gunther.ps4emu.ui.components.GuntherMood
-import com.gunther.ps4emu.ui.components.GuntherQuips
+import com.gunther.ps4emu.native.ValkyrieCaps
+import com.gunther.ps4emu.ui.components.ValkyrieEmblem
+import com.gunther.ps4emu.ui.components.ValkyrieReadouts
+import com.gunther.ps4emu.ui.components.ValkyrieState
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -61,6 +62,7 @@ private val PRESET_ORBIS_SYMBOLS = listOf(
 
 @Composable
 fun InspectorScreen(
+    caps: ValkyrieCaps,
     inspectionReport: String,
     onPickFileToInspect: () -> Unit,
     onInspectSamplePkg: () -> Unit
@@ -142,11 +144,11 @@ fun InspectorScreen(
         stabilityScore >= 30 -> "D"
         else -> "F"
     }
-    val docMood = when {
-        stabilityScore >= 85 -> GuntherMood.HAPPY
-        stabilityScore >= 70 -> GuntherMood.IDLE
-        stabilityScore >= 40 -> GuntherMood.GLUM
-        else -> GuntherMood.FAULT
+    val docState = when {
+        stabilityScore >= 85 -> ValkyrieState.NOMINAL
+        stabilityScore >= 70 -> ValkyrieState.IDLE
+        stabilityScore >= 40 -> ValkyrieState.PAUSED
+        else -> ValkyrieState.FAULT
     }
 
     Box(modifier = Modifier.fillMaxSize().background(VoidBlack)) {
@@ -288,7 +290,7 @@ fun InspectorScreen(
                         }
 
                         if (inspectionReport.isEmpty()) {
-                            EmptyLabCard(GuntherMood.INSPECT, "DROP AN ELF64, fSELF, SFO OR \\x7FCNT PKG TO INSPECT.")
+                            EmptyLabCard(ValkyrieState.SCAN, "SELECT AN ELF64, fSELF, PARAM.SFO OR \\x7FCNT PKG.")
                         } else {
                             NumberedCodeBox(
                                 title = "RAW PARSER OUTPUT",
@@ -370,7 +372,7 @@ fun InspectorScreen(
                     }
 
                     InspectorTab.SHADER -> {
-                        LabPanel("AMD GCN 1.1 DISASSEMBLER & GLSL 450 LIFTER") {
+                        LabPanel("AMD GCN 1.1 -> GLSL 450 / SPIR-V 1.3") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -442,7 +444,7 @@ fun InspectorScreen(
                                     memMapReport = EmulatorBridge.nativeGetMemoryMapText()
                                 }
                                 if (parsedMemRegions.isEmpty()) {
-                                    EmptyLabCard(GuntherMood.PAUSED, memMapReport.ifEmpty { "BOOT A HOMEBREW BINARY TO INSPECT MAPPED PAGES." })
+                                    EmptyLabCard(ValkyrieState.PAUSED, memMapReport.ifEmpty { "BOOT A TITLE TO INSPECT MAPPED PAGES." })
                                 } else {
                                     val maxSize = parsedMemRegions.maxOf { it.sizeKiB }.coerceAtLeast(1L)
                                     parsedMemRegions.forEach { reg ->
@@ -523,7 +525,7 @@ fun InspectorScreen(
                     }
 
                     InspectorTab.DOCTOR -> {
-                        // Brutalist monochrome Stability Grade Stamp + reactive Günther!
+                        // Brutalist monochrome Stability Grade Stamp + reactive Valkyrie emblem
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -547,14 +549,38 @@ fun InspectorScreen(
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text("STABILITY DOCTOR", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp, letterSpacing = 1.4.sp)
                                 Text(
-                                    text = "\"${GuntherQuips.pick(docMood, stabilityScore)}\"",
+                                    text = ValkyrieReadouts.pick(docState, stabilityScore),
                                     style = MonoTabularStyle,
                                     color = PureWhite,
                                     fontSize = 10.sp,
                                     lineHeight = 14.sp
                                 )
                             }
-                            GuntherMascot(mood = docMood, size = 64.dp)
+                            ValkyrieEmblem(state = docState, size = 60.dp)
+                        }
+
+                        // Live Project Valkyrie Subsystem Capabilities Matrix
+                        LabPanel("VALKYRIE 7.2 RUNTIME SUBSYSTEMS") {
+                            val rows = listOf(
+                                Triple("HLE SYMBOLS", "${caps.hleSymbols}", "PRX LOADED: ${caps.prxLoaded}"),
+                                Triple("ORBIS ARENA", if (caps.arenaActive) "ACTIVE" else "SPARSE", caps.directBudgetLabel),
+                                Triple("TIER-1 JIT", if (caps.jitNative) "AARCH64" else "DYNIR", "${caps.jitBlocks} BLK / ${caps.jitHits} HIT"),
+                                Triple("VK PIPELINES", "${caps.vkPipelines}", "BCn: ${caps.bcnNative}")
+                            )
+                            rows.forEachIndexed { idx, (k, v, extra) ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(k, style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(extra, style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
+                                        Text(v, style = MonoTabularStyle, color = PureWhite, fontSize = 9.5.sp, fontWeight = FontWeight.Black)
+                                    }
+                                }
+                                if (idx < rows.lastIndex) Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+                            }
                         }
 
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -662,7 +688,7 @@ private fun LabActionBtn(
 }
 
 @Composable
-private fun EmptyLabCard(mood: GuntherMood, message: String) {
+private fun EmptyLabCard(state: ValkyrieState, message: String) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -670,9 +696,9 @@ private fun EmptyLabCard(mood: GuntherMood, message: String) {
             .border(1.dp, Hairline, RoundedCornerShape(RadiusControl))
             .padding(20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        GuntherMascot(mood = mood, size = 78.dp)
+        ValkyrieEmblem(state = state, size = 68.dp)
         Text(message, style = MonoTabularStyle, color = TextMuted, fontSize = 9.5.sp, letterSpacing = 0.8.sp)
     }
 }

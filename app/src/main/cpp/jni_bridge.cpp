@@ -314,6 +314,8 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env
        << "\"lbR\":" << static_cast<int>(t.lightBar.r) << ","
        << "\"lbG\":" << static_cast<int>(t.lightBar.g) << ","
        << "\"lbB\":" << static_cast<int>(t.lightBar.b) << ","
+       << "\"vibL\":" << static_cast<int>(t.vibration.largeMotor) << ","
+       << "\"vibS\":" << static_cast<int>(t.vibration.smallMotor) << ","
        << "\"fault\":\"" << escapeJson(t.faultReason) << "\","
        << "\"disasm\":\"" << escapeJson(t.currentDisasm) << "\","
        << "\"speed\":" << finiteF(t.speedMultiplier) << ","

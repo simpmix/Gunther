@@ -29,8 +29,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.EmulatorSettings
-import com.gunther.ps4emu.ui.components.GuntherMascot
-import com.gunther.ps4emu.ui.components.GuntherMood
+import com.gunther.ps4emu.native.ValkyrieCaps
+import com.gunther.ps4emu.ui.components.ValkyrieEmblem
+import com.gunther.ps4emu.ui.components.ValkyrieState
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -40,6 +41,8 @@ import kotlinx.coroutines.withContext
 @Composable
 fun SettingsScreen(
     settings: EmulatorSettings,
+    caps: ValkyrieCaps,
+    thermalScale: Float,
     connectedGamepadNames: List<String>,
     onUpdateSettings: (EmulatorSettings) -> Unit
 ) {
@@ -100,7 +103,7 @@ fun SettingsScreen(
 
             Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
 
-            // Hardware compat tier banner (detected runtime ISA / cores / layer)
+            // Hardware compat tier banner (live Valkyrie backend status)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -110,7 +113,7 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("COMPAT LAYER // ACTIVE", style = MonoTabularStyle, color = VoidBlack.copy(alpha = 0.6f), fontSize = 7.5.sp, fontWeight = FontWeight.Bold)
+                    Text("VALKYRIE 7.2 // ACTIVE", style = MonoTabularStyle, color = VoidBlack.copy(alpha = 0.6f), fontSize = 7.5.sp, fontWeight = FontWeight.Bold)
                     Text(
                         text = archInfo.lineSequence().firstOrNull().orEmpty(),
                         style = MonoTabularStyle,
@@ -119,7 +122,13 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Black
                     )
                 }
-                Text("NEON+IR", style = MonoTabularStyle, color = VoidBlack, fontSize = 8.5.sp, fontWeight = FontWeight.Black)
+                Text(
+                    text = if (caps.jitNative) "JIT+VK" else "IR+VK",
+                    style = MonoTabularStyle,
+                    color = VoidBlack,
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Black
+                )
             }
 
             // One-tap performance presets
@@ -174,6 +183,14 @@ fun SettingsScreen(
                     listOf(0.5f to "0.5x", 1.0f to "1x", 2.0f to "2x", 0.0f to "MAX").forEach { (spd, lbl) ->
                         MonoSegment(lbl, settings.speedMultiplier == spd, Modifier.weight(1f)) {
                             onUpdateSettings(settings.copy(speedMultiplier = spd))
+                        }
+                    }
+                }
+                Text("VULKAN RESOLUTION SCALE", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(0.5f to "0.50x", 0.75f to "0.75x", 0.85f to "0.85x", 1.0f to "1.00x").forEach { (sc, lbl) ->
+                        MonoSegment(lbl, kotlin.math.abs(settings.resolutionScale - sc) < 0.02f, Modifier.weight(1f)) {
+                            onUpdateSettings(settings.copy(resolutionScale = sc))
                         }
                     }
                 }
@@ -256,6 +273,9 @@ fun SettingsScreen(
                 SettingToggleRow("On-Screen Touch Overlay", settings.showTouchControls) {
                     onUpdateSettings(settings.copy(showTouchControls = it))
                 }
+                SettingToggleRow("6-Axis Gyro / Motion (scePad)", settings.motionEnabled) {
+                    onUpdateSettings(settings.copy(motionEnabled = it))
+                }
                 SettingToggleRow("Haptic Feedback", settings.hapticsEnabled) {
                     onUpdateSettings(settings.copy(hapticsEnabled = it))
                 }
@@ -289,9 +309,29 @@ fun SettingsScreen(
                 }
             }
 
-            HardwareSection("04", "ENGINE & STABILITY") {
+            HardwareSection("04", "VALKYRIE ENGINE & STABILITY") {
+                SettingToggleRow("Tier-1 AArch64 Hot-Loop JIT", settings.jitEnabled) {
+                    onUpdateSettings(settings.copy(jitEnabled = it))
+                    notice = if (it) "JIT ENABLED" else "INTERPRETER ONLY"
+                }
                 SettingToggleRow("Pre-Decode Super-Cache (8K)", settings.decodeCacheEnabled) {
                     onUpdateSettings(settings.copy(decodeCacheEnabled = it))
+                }
+                SettingToggleRow("Adaptive Thermal Governor (ADPF)", settings.thermalGovernorEnabled) {
+                    onUpdateSettings(settings.copy(thermalGovernorEnabled = it))
+                }
+                if (settings.thermalGovernorEnabled) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("GOVERNOR PROFILE (NOW ${"%.2fx".format(thermalScale)})", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                        MonoSegment("BALANCED", !settings.thermalAggressive, Modifier.weight(1f)) {
+                            onUpdateSettings(settings.copy(thermalAggressive = false))
+                        }
+                        MonoSegment("AGGRESSIVE", settings.thermalAggressive, Modifier.weight(1f)) {
+                            onUpdateSettings(settings.copy(thermalAggressive = true))
+                        }
+                    }
                 }
                 SettingToggleRow("Time-Travel Rewind Buffer", settings.rewindEnabled) {
                     onUpdateSettings(settings.copy(rewindEnabled = it))
@@ -393,7 +433,7 @@ fun SettingsScreen(
                 )
             }
 
-            // 06 ABOUT GUNTHER card featuring mascot identity!
+            // 06 ABOUT GUNTHER card featuring Project Valkyrie emblem
             HardwareSection("06", "ABOUT GUNTHER") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -408,15 +448,15 @@ fun SettingsScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         CornerRegistrationTicks(color = HairlineStrong, armDp = 5f, strokeDp = 1f)
-                        GuntherMascot(mood = GuntherMood.IDLE, size = 74.dp)
+                        ValkyrieEmblem(state = ValkyrieState.NOMINAL, size = 70.dp)
                     }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("GUNTHER v5.1.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                        Text("GUNTHER v7.2.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                         Text(
-                            text = "UNIT // 0x4F — weird monochrome PS4 homebrew mascot. Clean-room C++20 Orbis OS emulator core + Vulkan/AAudio Android shell.",
+                            text = "PROJECT VALKYRIE — clean-room C++20 Orbis OS engine with Tier-1 AArch64 JIT, GCN 1.1 → SPIR-V 1.3 Vulkan pipeline, OrbisArena, BCn/ATRAC9, and ${if (caps.hleSymbols > 0) "${caps.hleSymbols} HLE symbols" else "30+ HLE modules"}.",
                             color = TextMuted,
-                            fontSize = 10.5.sp,
-                            lineHeight = 14.5.sp
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp
                         )
                     }
                 }
