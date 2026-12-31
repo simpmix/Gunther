@@ -31,9 +31,15 @@ struct CompiledSpirvShader {
     std::string error;
 };
 
+struct ShaderCompileOptions {
+    bool foldConstants = true;     // Constant fold + algebraic simplification + bitcast CSE
+    bool relaxedPrecision = false; // Emit RelaxedPrecision (FP16) on Fragment ALU for Adreno/Mali GPUs
+};
+
 // Clean-room GCN 1.1 (GFX7 / Liverpool) -> Binary SPIR-V 1.3 Shader Recompiler + persistent disk cache.
 CompiledSpirvShader compileGcnToSpirv(const u8* code, std::size_t sizeBytes, SpvStage stage,
-                                      std::size_t maxInstructions = 512);
+                                      std::size_t maxInstructions = 512,
+                                      const ShaderCompileOptions& opts = {});
 
 // Persistent per-title shader cache (.gshc) eliminating mobile shader-compile stutter across launches.
 class PersistentShaderCache {

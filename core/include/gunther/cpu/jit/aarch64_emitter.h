@@ -64,6 +64,7 @@ public:
     void bCondImm(A64Cond cond, i32 wordDelta);
 
     void movz(u8 rd, u16 imm16, u8 shift16 = 0, bool is64 = true);
+    void movn(u8 rd, u16 imm16, u8 shift16 = 0, bool is64 = true);
     void movk(u8 rd, u16 imm16, u8 shift16 = 0, bool is64 = true);
     void movImm64(u8 rd, u64 value);
     void movReg(u8 rd, u8 rm, bool is64 = true);

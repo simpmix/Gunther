@@ -20,6 +20,7 @@ void LiverpoolVkBackend::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     pipelineCache_.clear();
     computePipelineCache_.clear();
+    stageL1Cache_.clear();
     stats_.pendingPipelines = 0;
     stats_.drawsSubmitted = 0;
     stats_.offscreenDraws = 0;
@@ -38,6 +39,7 @@ void LiverpoolVkBackend::clearCaches() {
     std::lock_guard<std::mutex> lock(mutex_);
     pipelineCache_.clear();
     computePipelineCache_.clear();
+    stageL1Cache_.clear();
     shaderCache_.clear();
     texCache_.clear();
     f32 keepScale = stats_.resolutionScale;
@@ -72,22 +74,52 @@ void LiverpoolVkBackend::setComputeHook(CompileComputeHook hook, void* userData)
 
 const shader::CompiledSpirvShader* LiverpoolVkBackend::getOrCompileStage(VAddr pgmAddr, shader::SpvStage stage) {
     if (pgmAddr == 0) return nullptr;
+    const u64 curGen = mem_.codeGeneration();
+    u8 head[16]{};
+    const std::size_t headGot = mem_.readUpTo(pgmAddr, head, sizeof(head));
+    if (headGot < 4) return nullptr;
+    u64 h0 = 0, h1 = 0;
+    std::memcpy(&h0, head, 8);
+    std::memcpy(&h1, head + 8, 8);
+
+    // L1 fast path: avoids copying & FNV-1a hashing 4 KiB per draw when shader bytes are unchanged.
+    const StageAddrKey l1Key{pgmAddr, static_cast<u8>(stage)};
+    auto l1It = stageL1Cache_.find(l1Key);
+    if (l1It != stageL1Cache_.end() &&
+        l1It->second.codeGen == curGen &&
+        l1It->second.headWord0 == h0 &&
+        l1It->second.headWord1 == h1) {
+        if (const auto* cached = shaderCache_.find(l1It->second.contentHash, stage)) {
+            stats_.shaderCacheHits++;
+            return cached;
+        }
+    }
+
     u8 code[4096]{};
     std::size_t got = mem_.readUpTo(pgmAddr, code, sizeof(code));
     if (got < 4) return nullptr;
     u64 hash = fnv1a64(code, got);
     if (const auto* cached = shaderCache_.find(hash, stage)) {
         stats_.shaderCacheHits++;
+        stageL1Cache_[l1Key] = StageL1Entry{curGen, h0, h1, hash};
         return cached;
     }
-    auto compiled = shader::compileGcnToSpirv(code, got, stage);
+    shader::ShaderCompileOptions opts;
+    opts.foldConstants = true;
+#if defined(__ANDROID__)
+    // Mobile Adreno/Mali GPUs run RelaxedPrecision FP16 fragment ALU at up to 2x throughput.
+    opts.relaxedPrecision = (stage == shader::SpvStage::Fragment);
+#endif
+    auto compiled = shader::compileGcnToSpirv(code, got, stage, 512, opts);
     if (!compiled.valid) {
         stats_.failedShaders++;
         return nullptr;
     }
     stats_.compiledShaders++;
-    shaderCache_.insert(compiled);
-    return shaderCache_.find(compiled.contentHash, stage);
+    const u64 compiledHash = compiled.contentHash;
+    shaderCache_.insert(std::move(compiled));
+    stageL1Cache_[l1Key] = StageL1Entry{curGen, h0, h1, compiledHash};
+    return shaderCache_.find(compiledHash, stage);
 }
 
 bool LiverpoolVkBackend::executeDraw(const DrawCallState& draw) {
@@ -172,6 +204,7 @@ GpuBackendStats LiverpoolVkBackend::backendStats() const {
 
 bool LiverpoolVkBackend::loadShaderCache(const std::string& path) {
     std::lock_guard<std::mutex> lock(mutex_);
+    stageL1Cache_.clear();
     return shaderCache_.loadFromFile(path);
 }
 

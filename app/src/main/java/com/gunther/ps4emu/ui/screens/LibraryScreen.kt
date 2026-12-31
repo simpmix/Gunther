@@ -424,7 +424,7 @@ fun LibraryScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                             Icon(GuntherIcons.FolderOpen, contentDescription = null, tint = VoidBlack, modifier = Modifier.size(13.dp))
                             Text(
-                                text = "LOAD BIN / PKG",
+                                text = "LOAD PKG / ELF",
                                 style = MonoTabularStyle,
                                 color = VoidBlack,
                                 fontSize = 9.sp,

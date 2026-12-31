@@ -112,6 +112,11 @@ void SpirvEmitter::decorateBuiltIn(SpvId id, SpvBuiltIn builtIn) {
     pushOp(secDecorations_, OpDecorate, {id, 11u /*BuiltIn*/, static_cast<u32>(builtIn)});
 }
 
+void SpirvEmitter::decorateRelaxedPrecision(SpvId id) {
+    if (id == 0 || !relaxedSet_.emplace(id, id).second) return;
+    pushOp(secDecorations_, OpDecorate, {id, 0u /*RelaxedPrecision*/});
+}
+
 void SpirvEmitter::decorateBlock(SpvId structTypeId) {
     pushOp(secDecorations_, OpDecorate, {structTypeId, 2u /*Block*/});
 }
@@ -190,27 +195,43 @@ SpvId SpirvEmitter::typePointer(SpvStorageClass sc, SpvId pointeeType) {
 }
 
 SpvId SpirvEmitter::typeFunction(SpvId retType, const std::vector<SpvId>& params) {
+    std::string key;
+    key.resize(4 + params.size() * 4);
+    std::memcpy(key.data(), &retType, 4);
+    if (!params.empty()) std::memcpy(key.data() + 4, params.data(), params.size() * 4);
+    auto it = fnTypeCache_.find(key);
+    if (it != fnTypeCache_.end()) return it->second;
     SpvId id = allocId();
     std::vector<u32> ops = {id, retType};
     ops.insert(ops.end(), params.begin(), params.end());
     pushOp(secTypesConsts_, OpTypeFunction, ops);
+    fnTypeCache_[std::move(key)] = id;
     return id;
 }
 
 SpvId SpirvEmitter::typeImage2D(SpvId sampledType, bool storage) {
+    u64 key = (static_cast<u64>(sampledType) << 1) | (storage ? 1ULL : 0ULL);
+    auto it = imgTypeCache_.find(key);
+    if (it != imgTypeCache_.end()) return it->second;
     SpvId id = allocId();
     // Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=(2=storage, 1=sampled), Format=Unknown(0)
     pushOp(secTypesConsts_, OpTypeImage, {id, sampledType, 1u, 0u, 0u, 0u, storage ? 2u : 1u, 0u});
+    imgTypeCache_[key] = id;
     return id;
 }
 
 SpvId SpirvEmitter::typeSampledImage(SpvId imageType) {
+    auto it = sampledImgTypeCache_.find(imageType);
+    if (it != sampledImgTypeCache_.end()) return it->second;
     SpvId id = allocId();
     pushOp(secTypesConsts_, OpTypeSampledImage, {id, imageType});
+    sampledImgTypeCache_[imageType] = id;
     return id;
 }
 
 SpvId SpirvEmitter::typeStruct(const std::vector<SpvId>& members) {
+    // Only deduplicate empty/un-decorated or single-member runtime structs by caller convention;
+    // cache caller-identical structs here only if explicitly reused via key (caller handles block offsets).
     SpvId id = allocId();
     std::vector<u32> ops = {id};
     ops.insert(ops.end(), members.begin(), members.end());
@@ -219,14 +240,21 @@ SpvId SpirvEmitter::typeStruct(const std::vector<SpvId>& members) {
 }
 
 SpvId SpirvEmitter::typeArray(SpvId elemType, SpvId lengthConstId) {
+    u64 key = (static_cast<u64>(elemType) << 32) | lengthConstId;
+    auto it = arrayTypeCache_.find(key);
+    if (it != arrayTypeCache_.end()) return it->second;
     SpvId id = allocId();
     pushOp(secTypesConsts_, OpTypeArray, {id, elemType, lengthConstId});
+    arrayTypeCache_[key] = id;
     return id;
 }
 
 SpvId SpirvEmitter::typeRuntimeArray(SpvId elemType) {
+    auto it = rtArrayTypeCache_.find(elemType);
+    if (it != rtArrayTypeCache_.end()) return it->second;
     SpvId id = allocId();
     pushOp(secTypesConsts_, OpTypeRuntimeArray, {id, elemType});
+    rtArrayTypeCache_[elemType] = id;
     return id;
 }
 

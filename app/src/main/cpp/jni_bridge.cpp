@@ -1,5 +1,6 @@
 #include "aaudio_sink.h"
 #include "gunther/common/crc32c.h"
+#include "gunther/common/host_vm.h"
 #include "gunther/common/logger.h"
 #include "gunther/cpu/arm64_compat.h"
 #include "gunther/emulator.h"
@@ -142,6 +143,7 @@ struct EngineHolder {
     void startPresenter() {
         if (presentThreadRunning.exchange(true)) return;
         presentThread = std::thread([this] {
+            gunther::vm::hintThreadCoreClass(gunther::vm::CoreClass::Efficiency);
             std::vector<gunther::u8> frameBuf;
             while (presentThreadRunning.load(std::memory_order_relaxed)) {
                 gunther::u32 w = 0, h = 0;
@@ -246,6 +248,13 @@ JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeLoadGameDir(
     JNIEnv* env, jobject, jstring dirPath) {
     auto res = engine().emulator.loadGameDirectory(jstrToStd(env, dirPath));
+    return env->NewStringUTF(res ? "" : res.error.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeLoadPkgFile(
+    JNIEnv* env, jobject, jstring pkgPath, jstring extractDir) {
+    auto res = engine().emulator.loadPkgFile(jstrToStd(env, pkgPath), jstrToStd(env, extractDir));
     return env->NewStringUTF(res ? "" : res.error.c_str());
 }
 

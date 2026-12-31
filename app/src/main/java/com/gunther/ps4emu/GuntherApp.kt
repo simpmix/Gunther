@@ -311,38 +311,77 @@ fun GuntherApp(
         if (uri != null) {
             val name = queryDisplayName(context, uri)
             scope.launch {
-                val bytes = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                } ?: return@launch
                 if (name.endsWith(".pkg", ignoreCase = true)) {
+                    // Stream large .pkg files directly to disk (avoids JVM heap OOM on multi-100 MiB fake-PKGs)
                     val extRes = withContext(Dispatchers.IO) {
                         val tmpDir = File(context.filesDir, "tmp_pkg").apply { mkdirs() }
                         val pkgFile = File(tmpDir, SettingsStore.safeSlug(name))
-                        pkgFile.writeBytes(bytes)
+                        val copied = copyUriToFile(context, uri, pkgFile)
+                        if (!copied) {
+                            return@withContext Triple("ERR:Failed to stream selected PKG to app storage.", File(context.filesDir, "games"), "pkg")
+                        }
                         val slug = SettingsStore.safeSlug(name.substringBeforeLast('.'))
                         val outDir = File(context.filesDir, "games/$slug")
+                        if (outDir.exists()) outDir.deleteRecursively()
                         val resStr = EmulatorBridge.nativeExtractFakePkg(pkgFile.absolutePath, outDir.absolutePath)
+                        val headBytes = try {
+                            pkgFile.inputStream().use { inp ->
+                                val cap = minOf(pkgFile.length(), 256L * 1024L).toInt()
+                                val b = ByteArray(cap)
+                                val got = inp.read(b)
+                                if (got > 0) b.copyOf(got) else ByteArray(0)
+                            }
+                        } catch (_: Exception) {
+                            ByteArray(0)
+                        }
+                        // Reclaim storage immediately once extracted
+                        if (!resStr.startsWith("ERR:")) {
+                            try { pkgFile.delete() } catch (_: Exception) {}
+                        }
+                        // Cache header report when extraction fails or lacks eboot
+                        val hasBoot = hasBootExecutable(outDir)
+                        if (resStr.startsWith("ERR:") || !hasBoot) {
+                            val base = if (headBytes.isNotEmpty()) EmulatorBridge.nativeInspectBinaryBytes(headBytes, name) else "PKG inspection unavailable."
+                            val hashes = if (headBytes.isNotEmpty()) EmulatorBridge.nativeComputeChecksums(headBytes) else ""
+                            val note = if (resStr.startsWith("ERR:")) {
+                                "\n\nExtract note: ${resStr.removePrefix("ERR:")}"
+                            } else {
+                                "\n\nExtracted $resStr plain entries to ${outDir.name}/ (no eboot.bin / eboot.elf / eboot.self present)."
+                            }
+                            try { pkgFile.delete() } catch (_: Exception) {}
+                            return@withContext Triple("INSPECT:$base$note\n\n--- Header Checksums (first ${headBytes.size / 1024} KiB) ---\n$hashes", outDir, slug)
+                        }
+                        try { pkgFile.delete() } catch (_: Exception) {}
                         Triple(resStr, outDir, slug)
                     }
                     val (resStr, outDir, slug) = extRes
-                    val hasBoot = listOf("eboot.bin", "eboot.elf", "eboot.self", "EBOOT.BIN").any { File(outDir, it).exists() }
-                    if (!resStr.startsWith("ERR:") && hasBoot) {
-                        val imported = LibraryStore.importGameDirTitle(context, slug, "FPKG${(userTitles.size + 1).toString().padStart(5, '0')}", outDir.absolutePath)
+                    if (!resStr.startsWith("ERR:") && !resStr.startsWith("INSPECT:")) {
+                        val sfoInfo = withContext(Dispatchers.IO) { readTitleFromExtractedSfo(outDir, slug) }
+                        val titleName = sfoInfo.first
+                        val titleId = sfoInfo.second.ifEmpty { "FPKG${(userTitles.size + 1).toString().padStart(5, '0')}" }
+                        val imported = LibraryStore.importGameDirTitle(context, titleName, titleId, outDir.absolutePath)
                         userTitles = LibraryStore.loadUserTitles(context)
                         launchGameDir(outDir.absolutePath, imported.title, imported.id)
+                    } else if (resStr.startsWith("INSPECT:")) {
+                        inspectionReport = resStr.removePrefix("INSPECT:")
+                        tab = AppTab.INSPECTOR
                     } else {
-                        val base = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
-                        val hashes = EmulatorBridge.nativeComputeChecksums(bytes)
-                        val note = if (resStr.startsWith("ERR:")) "\n\nExtract note: ${resStr.removePrefix("ERR:")}" else "\n\nExtracted $resStr plain entries to ${outDir.name}/ (no eboot.bin present)."
-                        inspectionReport = "$base$note\n\n--- Preservation Checksums ---\n$hashes"
+                        errorBanner = resStr.removePrefix("ERR:")
+                        inspectionReport = errorBanner ?: ""
                         tab = AppTab.INSPECTOR
                     }
                 } else if (name.endsWith(".sfo", ignoreCase = true)) {
+                    val bytes = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    } ?: return@launch
                     val base = EmulatorBridge.nativeInspectBinaryBytes(bytes, name)
                     val hashes = EmulatorBridge.nativeComputeChecksums(bytes)
                     inspectionReport = "$base\n--- Preservation Checksums ---\n$hashes"
                     tab = AppTab.INSPECTOR
                 } else {
+                    val bytes = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    } ?: return@launch
                     val imported = LibraryStore.importUserTitle(context, name, bytes)
                     userTitles = LibraryStore.loadUserTitles(context)
                     if (imported.storedPath != null) launchElfFile(imported.storedPath, imported.title, imported.id)
@@ -613,5 +652,55 @@ private fun copyDocumentTree(context: Context, treeUri: Uri, parentDocId: String
                 }
             }
         }
+    }
+}
+
+private fun copyUriToFile(context: Context, uri: Uri, dest: File): Boolean {
+    return try {
+        dest.parentFile?.mkdirs()
+        context.contentResolver.openInputStream(uri)?.use { inp ->
+            dest.outputStream().buffered(64 * 1024).use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+            }
+        } ?: return false
+        dest.exists() && dest.length() > 0L
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun hasBootExecutable(dir: File): Boolean {
+    val candidates = listOf("eboot.bin", "eboot.elf", "eboot.self", "EBOOT.BIN")
+    if (candidates.any { File(dir, it).isFile }) return true
+    val subApp = File(dir, "app")
+    return subApp.isDirectory && candidates.any { File(subApp, it).isFile }
+}
+
+private fun readTitleFromExtractedSfo(dir: File, fallbackSlug: String): Pair<String, String> {
+    val sfoFile = listOf(
+        File(dir, "sce_sys/param.sfo"),
+        File(dir, "param.sfo"),
+        File(dir, "app/sce_sys/param.sfo")
+    ).firstOrNull { it.isFile } ?: return fallbackSlug to ""
+    return try {
+        val report = EmulatorBridge.nativeInspectBinaryBytes(sfoFile.readBytes(), "param.sfo")
+        var title = ""
+        var titleId = ""
+        for (line in report.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("TITLE_ID:") || trimmed.startsWith("TITLE_ID =")) {
+                titleId = trimmed.substringAfter(':').substringAfter('=').trim()
+            } else if ((trimmed.startsWith("TITLE:") || trimmed.startsWith("TITLE =")) && !trimmed.startsWith("TITLE_ID")) {
+                title = trimmed.substringAfter(':').substringAfter('=').trim()
+            }
+        }
+        title.ifEmpty { fallbackSlug } to titleId
+    } catch (_: Exception) {
+        fallbackSlug to ""
     }
 }

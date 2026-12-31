@@ -198,16 +198,23 @@ void AArch64JitBackend::flushAll() {
 void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& em) {
     em.emitPrologue();
 
-    // Load XMM0..XMM15 into pinned V16..V31 only if the block touches vector ops!
-    bool usesVec = false;
+    // Load ONLY the specific XMM registers touched by this block into V16..V31
+    // (cuts vector prologue/epilogue memory traffic by up to 8x on scalar/2-reg loops).
+    u16 usedXmmMask = 0;
     for (const auto& ins : block.insts) {
-        if (!ins.dead && ins.op >= IrOp::VecAddF32 && ins.op <= IrOp::VecSubI32) {
-            usesVec = true;
-            break;
+        if (ins.dead) continue;
+        if (ins.op == IrOp::ReadXmm || ins.op == IrOp::WriteXmm) {
+            usedXmmMask |= static_cast<u16>(1u << (ins.reg & 15u));
+        } else if (ins.op >= IrOp::VecAddF32 && ins.op <= IrOp::VecSubI32) {
+            usedXmmMask |= static_cast<u16>(1u << (ins.reg & 15u));
+            usedXmmMask |= static_cast<u16>(1u << ((ins.imm >> 0) & 15u));
+            if (ins.op != IrOp::VecSqrtF32) {
+                usedXmmMask |= static_cast<u16>(1u << ((ins.imm >> 4) & 15u));
+            }
         }
     }
-    if (usesVec) {
-        for (u8 r = 0; r < 16; ++r) {
+    for (u8 r = 0; r < 16; ++r) {
+        if (usedXmmMask & (1u << r)) {
             em.ldrQ(static_cast<u8>(16u + r), kRegCpuState, xmmByteOffset(r));
         }
     }
@@ -216,6 +223,7 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
     ra.analyze(block);
     bool lastFlagsSub = false;
     bool flagsValid = false;
+    bool rflagsDirty = false;
     bool needsFallback = false;
     bool hasLiveBranch = false;
     std::size_t branchPatchIdx = 0;
@@ -314,14 +322,14 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 em.addReg(kXzr, ra.get(ins.a), ra.get(ins.b), is64, true);
                 lastFlagsSub = false;
                 flagsValid = true;
-                emitMaterializeRflags(em, false);
+                rflagsDirty = true;
                 break;
 
             case IrOp::ComputeFlagsSub:
                 em.subReg(kXzr, ra.get(ins.a), ra.get(ins.b), is64, true);
                 lastFlagsSub = true;
                 flagsValid = true;
-                emitMaterializeRflags(em, true);
+                rflagsDirty = true;
                 break;
 
             case IrOp::ComputeFlagsLogic:
@@ -330,7 +338,7 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 em.addsImm(kXzr, ra.get(ins.c), 0, is64);
                 lastFlagsSub = false;
                 flagsValid = true;
-                emitMaterializeRflags(em, false);
+                rflagsDirty = true;
                 break;
 
             case IrOp::Fence:
@@ -437,13 +445,13 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
         ra.expire(i);
     }
 
-    if (usesVec) {
-        for (u8 r = 0; r < 16; ++r) {
+    for (u8 r = 0; r < 16; ++r) {
+        if (usedXmmMask & (1u << r)) {
             em.strQ(static_cast<u8>(16u + r), kRegCpuState, xmmByteOffset(r));
         }
     }
 
-    // Write back target RIP (fallthrough vs taken) + decrement slice fuel
+    // Write back target RIP (fallthrough vs taken) + lazily flush RFLAGS once before subsImm clobbers NZCV!
     if (hasLiveBranch) {
         em.movImm64(kRegTmp0, block.fallthroughTarget);
         em.strUnsigned(kRegTmp0, kRegCpuState, ripByteOffset(), 8);
@@ -458,6 +466,10 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
         VAddr nextRip = block.takenTarget != 0 ? block.takenTarget : block.endRip;
         em.movImm64(kRegTmp0, nextRip);
         em.strUnsigned(kRegTmp0, kRegCpuState, ripByteOffset(), 8);
+    }
+
+    if (rflagsDirty) {
+        emitMaterializeRflags(em, lastFlagsSub);
     }
 
     u16 stepCost = static_cast<u16>(std::min<u32>(block.guestInstCount > 0 ? block.guestInstCount : 1u, 4095u));

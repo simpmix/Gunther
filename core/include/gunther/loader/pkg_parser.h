@@ -30,6 +30,8 @@ struct PkgInfo {
     u64 bodyOffset = 0;
     u64 bodySize = 0;
     u64 totalFileSize = 0;
+    u32 encryptedEntryCount = 0;
+    bool hasBootBinary = false;
     bool isFakePkg = false;
     std::vector<PkgEntry> entries;
     bool hasSfo = false;
@@ -39,6 +41,8 @@ struct PkgInfo {
 Result<PkgInfo> parsePkgHeader(const u8* data, std::size_t size, u64 fullFileSize = 0);
 Result<PkgInfo> parsePkgFile(const std::string& path);
 // Extracts plain/unencrypted entries from a fake/homebrew PKG (\x7FCNT) into outDir.
+// Handles up to 4096 entries, entry_names past 4 MiB, app/ prefix normalization,
+// and case-insensitive eboot.bin / sce_sys/param.sfo layout.
 // Cleanly refuses encrypted retail PKGs (Gunther never embeds Sony decryption keys).
 Result<u32> extractFakePkgToDir(const std::string& pkgPath, const std::string& outDir);
 std::string pkgEntryNameById(u32 id);

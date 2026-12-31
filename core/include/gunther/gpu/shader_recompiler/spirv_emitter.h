@@ -63,6 +63,7 @@ public:
     void decorateLocation(SpvId id, u32 location);
     void decorateBinding(SpvId id, u32 set, u32 binding);
     void decorateBuiltIn(SpvId id, SpvBuiltIn builtIn);
+    void decorateRelaxedPrecision(SpvId id);
     void decorateBlock(SpvId structTypeId);
     void decorateArrayStride(SpvId arrayTypeId, u32 stride);
     void decorateMemberOffset(SpvId structTypeId, u32 member, u32 byteOffset);
@@ -141,9 +142,15 @@ private:
     SpvId falseId_ = 0;
     std::unordered_map<u64, SpvId> vecTypeCache_;
     std::unordered_map<u64, SpvId> ptrTypeCache_;
+    std::unordered_map<u64, SpvId> imgTypeCache_;
+    std::unordered_map<SpvId, SpvId> sampledImgTypeCache_;
+    std::unordered_map<SpvId, SpvId> rtArrayTypeCache_;
+    std::unordered_map<u64, SpvId> arrayTypeCache_;
+    std::unordered_map<std::string, SpvId> fnTypeCache_;
     std::unordered_map<u32, SpvId> u32ConstCache_;
     std::unordered_map<u32, SpvId> i32ConstCache_;
     std::unordered_map<u32, SpvId> f32ConstCache_;
+    std::unordered_map<u64, SpvId> relaxedSet_;
 };
 
 struct SpirvCheckResult {

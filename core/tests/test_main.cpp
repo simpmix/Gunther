@@ -1360,7 +1360,7 @@ static void testV6MultiThreadGpuFolderAndGame(const std::string& assetsDir) {
     }
 }
 
-void testProjectValkyrie() {
+void testProjectValkyrie(const std::string& assetsDir) {
     std::cout << "[test] Project Valkyrie (VM, Arena, DynLD, AVX1, DynIR/AArch64, SPIR-V, Tiling, BCn, ATRAC9, 30 HLE)\n";
 
     // 1. Host VM & DirtyPageTracker & OrbisArena
@@ -2499,6 +2499,169 @@ void testProjectValkyrie() {
         wgpu.submitCommandBuffer(0x550000, sizeof(wdcb));
         CHECK(wgpu.stats().primitivesDrawn == 0,
               "LiverpoolGpu IT_DRAW_INDEX_OFFSET_2 guards 32-bit index+offset overflow");
+
+        // v7.4 checks:
+        // 1) Unencrypted fake-PKG (\x7FCNT) with app/ prefix + entry_names + param.sfo + eboot.bin boots via loadPkgFile()
+        {
+            std::ifstream elfIn(assetsDir + "/orbis_selftest.elf", std::ios::binary | std::ios::ate);
+            std::ifstream sfoIn(assetsDir + "/orbis_selftest.sfo", std::ios::binary | std::ios::ate);
+            if (elfIn && sfoIn) {
+                std::vector<u8> elfBytes(static_cast<std::size_t>(elfIn.tellg()));
+                elfIn.seekg(0); elfIn.read(reinterpret_cast<char*>(elfBytes.data()), static_cast<std::streamsize>(elfBytes.size()));
+                std::vector<u8> sfoBytes(static_cast<std::size_t>(sfoIn.tellg()));
+                sfoIn.seekg(0); sfoIn.read(reinterpret_cast<char*>(sfoBytes.data()), static_cast<std::streamsize>(sfoBytes.size()));
+
+                auto putBE32 = [](std::vector<u8>& buf, std::size_t off, u32 v) {
+                    buf[off + 0] = static_cast<u8>((v >> 24) & 0xFFu);
+                    buf[off + 1] = static_cast<u8>((v >> 16) & 0xFFu);
+                    buf[off + 2] = static_cast<u8>((v >> 8) & 0xFFu);
+                    buf[off + 3] = static_cast<u8>(v & 0xFFu);
+                };
+                // entry_names: offset 0 = "\0", then "app/eboot.bin\0", "sce_sys/param.sfo\0"
+                std::string names;
+                names.push_back('\0');
+                const u32 offEbootName = static_cast<u32>(names.size());
+                names += "app/eboot.bin"; names.push_back('\0');
+                const u32 offSfoName = static_cast<u32>(names.size());
+                names += "sce_sys/param.sfo"; names.push_back('\0');
+
+                const u32 tableOff = 0x200u;
+                const u32 namesOff = 0x300u;
+                const u32 sfoOff = 0x400u;
+                const u32 elfOff = static_cast<u32>(alignUp(sfoOff + sfoBytes.size(), 16));
+                std::vector<u8> pkg(elfOff + elfBytes.size(), 0);
+                putBE32(pkg, 0x00, 0x7F434E54u); // \x7FCNT
+                putBE32(pkg, 0x04, 0x00000000u); // unencrypted fake-PKG flag
+                putBE32(pkg, 0x10, 3u);          // 3 entries
+                putBE32(pkg, 0x18, tableOff);
+                std::memcpy(pkg.data() + namesOff, names.data(), names.size());
+                std::memcpy(pkg.data() + sfoOff, sfoBytes.data(), sfoBytes.size());
+                std::memcpy(pkg.data() + elfOff, elfBytes.data(), elfBytes.size());
+
+                auto writeEnt = [&](u32 idx, u32 id, u32 nameOff, u32 flags1, u32 off, u32 sz) {
+                    std::size_t p = tableOff + idx * 32u;
+                    putBE32(pkg, p + 0, id);
+                    putBE32(pkg, p + 4, nameOff);
+                    putBE32(pkg, p + 8, flags1);
+                    putBE32(pkg, p + 16, off);
+                    putBE32(pkg, p + 20, sz);
+                };
+                writeEnt(0, 0x0200u, 0u, 0u, namesOff, static_cast<u32>(names.size()));
+                writeEnt(1, 0x1000u, offSfoName, 0u, sfoOff, static_cast<u32>(sfoBytes.size()));
+                writeEnt(2, 0x0500u, offEbootName, 0u, elfOff, static_cast<u32>(elfBytes.size()));
+
+                const std::string pkgFile = "test_fake_game.pkg";
+                const std::string outDir = "test_fake_game_out";
+                {
+                    std::ofstream ofs(pkgFile, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char*>(pkg.data()), static_cast<std::streamsize>(pkg.size()));
+                }
+                auto parsed = parsePkgFile(pkgFile);
+                Emulator pkgEmu;
+                auto loadRes = pkgEmu.loadPkgFile(pkgFile, outDir);
+                bool bootedOk = loadRes.ok && pkgEmu.runSync(50000) != StepOutcome::Fault && pkgEmu.telemetry().instructionsExecuted > 0;
+                CHECK(parsed.ok && parsed.value.isFakePkg && parsed.value.hasBootBinary && parsed.value.hasSfo && bootedOk,
+                      "Unencrypted fake-PKG with app/ prefix boots directly via Emulator::loadPkgFile()");
+
+                // Verify encrypted retail flag is cleanly refused
+                putBE32(pkg, 0x04, 0x80000000u);
+                const std::string encPkg = "test_retail_enc.pkg";
+                {
+                    std::ofstream ofs(encPkg, std::ios::binary | std::ios::trunc);
+                    ofs.write(reinterpret_cast<const char*>(pkg.data()), static_cast<std::streamsize>(pkg.size()));
+                }
+                auto encRes = extractFakePkgToDir(encPkg, outDir);
+                CHECK(!encRes.ok && encRes.error.find("Retail encrypted PKG") != std::string::npos,
+                      "Encrypted retail PKG is cleanly refused without decryption keys");
+
+                std::error_code ec;
+                std::filesystem::remove(pkgFile, ec);
+                std::filesystem::remove(encPkg, ec);
+                std::filesystem::remove_all(outDir, ec);
+            }
+        }
+
+        // 2) Shader optimizer: algebraic identity elimination + constant folding + RelaxedPrecision + L1 cache invalidation
+        {
+            // v_add_f32 v2, 0.0, v0  (identity -> v0)
+            // v_mul_f32 v2, 1.0, v2  (identity -> v2)
+            // v_mul_f32 v3, 0.0, v1  (identity -> 0.0)
+            // v_sub_f32 v3, v2, v2   (identity -> 0.0)
+            const u32 redundantPs[] = {
+                (3u << 25) | (2u << 17) | (0u << 9) | 128u, // v_add_f32 v2, 0, v0
+                (8u << 25) | (2u << 17) | (2u << 9) | 242u, // v_mul_f32 v2, 1.0, v2
+                (8u << 25) | (3u << 17) | (1u << 9) | 128u, // v_mul_f32 v3, 0, v1
+                (4u << 25) | (3u << 17) | (2u << 9) | (256u + 2u), // v_sub_f32 v3, v2, v2
+                0xF800080Fu, 0x00000002u,                   // exp mrt0, v2
+                0xBF810000u
+            };
+            shader::ShaderCompileOptions optOff{}; optOff.foldConstants = false; optOff.relaxedPrecision = false;
+            shader::ShaderCompileOptions optOn{};  optOn.foldConstants = true;   optOn.relaxedPrecision = false;
+            shader::ShaderCompileOptions optFp16{}; optFp16.foldConstants = true; optFp16.relaxedPrecision = true;
+            auto spvOff = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(redundantPs), sizeof(redundantPs),
+                                                    shader::SpvStage::Fragment, 512, optOff);
+            auto spvOn  = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(redundantPs), sizeof(redundantPs),
+                                                    shader::SpvStage::Fragment, 512, optOn);
+            auto spv16  = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(redundantPs), sizeof(redundantPs),
+                                                    shader::SpvStage::Fragment, 512, optFp16);
+            bool hasRelaxed = false;
+            for (std::size_t pos = 5; pos < spv16.spirv.size();) {
+                u32 wc = spv16.spirv[pos] >> 16;
+                u16 op = static_cast<u16>(spv16.spirv[pos] & 0xFFFFu);
+                if (op == 71u /*OpDecorate*/ && wc == 3u && spv16.spirv[pos + 2] == 0u /*RelaxedPrecision*/) {
+                    hasRelaxed = true;
+                    break;
+                }
+                if (wc == 0) break;
+                pos += wc;
+            }
+            CHECK(spvOff.valid && spvOn.valid && spv16.valid &&
+                  spvOn.spirv.size() < spvOff.spirv.size() && hasRelaxed,
+                  "GCN-to-SPIR-V optimizer shrinks redundant ALU ops and emits valid RelaxedPrecision");
+
+            // L1 shader cache hits + invalidates when header bytes change
+            mm.mapRegion(0x640000, 0x2000, MemProt::RW, "vk_l1_cache");
+            const u32 vsA[] = {0xBF810000u};
+            const u32 psA[] = {0xF800080Fu, 0x00000000u, 0xBF810000u};
+            const u32 psB[] = {(8u << 25) | (0u << 17) | (0u << 9) | 240u, 0xF800080Fu, 0x00000000u, 0xBF810000u};
+            mm.writeBytes(0x640000, vsA, sizeof(vsA));
+            mm.writeBytes(0x640400, psA, sizeof(psA));
+            gpu::LiverpoolVkBackend vkl1(mm);
+            gpu::DrawCallState d1{}; d1.vsPgmAddr = 0x640000; d1.psPgmAddr = 0x640400;
+            vkl1.executeDraw(d1);
+            vkl1.executeDraw(d1);
+            auto st1 = vkl1.backendStats();
+            mm.writeBytes(0x640400, psB, sizeof(psB));
+            vkl1.executeDraw(d1);
+            auto st2 = vkl1.backendStats();
+            CHECK(st1.compiledShaders == 2 && st1.shaderCacheHits == 2 &&
+                  st2.compiledShaders == 3 && st2.shaderCacheHits == 3,
+                  "LiverpoolVkBackend L1 shader cache skips hashing on hits and invalidates on overwrite");
+        }
+
+        // 3) ARM64 compat helpers (isAllZero, 16-px unrolled copyRowForceAlpha) + MOVN emitter
+        {
+            std::vector<u8> zeros(4096, 0);
+            bool z1 = simd::isAllZero(zeros.data(), zeros.size());
+            zeros[4095] = 1;
+            bool z2 = simd::isAllZero(zeros.data(), zeros.size());
+
+            std::vector<u32> srcPx(23), dstPx(23, 0);
+            for (u32 i = 0; i < 23; ++i) srcPx[i] = 0x00112233u + (i * 0x00010203u);
+            simd::copyRowForceAlpha(dstPx.data(), srcPx.data(), srcPx.size(), true);
+            bool swzOk = true;
+            for (u32 i = 0; i < 23; ++i) {
+                u32 px = srcPx[i];
+                u32 exp = ((px >> 16) & 0xFFu) | (px & 0x0000FF00u) | ((px & 0xFFu) << 16) | 0xFF000000u;
+                if (dstPx[i] != exp) swzOk = false;
+            }
+
+            jit::AArch64Emitter movnEm;
+            movnEm.movImm64(jit::kRegTmp0, ~0x8C1ULL);
+            bool usesMovn = movnEm.code().size() == 1 && (movnEm.code()[0] & 0xFF800000u) == 0x92800000u;
+            CHECK(z1 && !z2 && swzOk && usesMovn,
+                  "SIMD isAllZero/copyRowForceAlpha and AArch64Emitter MOVN immediate folding work accurately");
+        }
     }
 }
 
@@ -2532,11 +2695,13 @@ void dumpSpirvForValidation(const std::string& outDir) {
     writeSpv("valkyrie_vs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(vsCode), sizeof(vsCode), shader::SpvStage::Vertex).spirv);
     writeSpv("valkyrie_vs_math.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(vsMathCode), sizeof(vsMathCode), shader::SpvStage::Vertex).spirv);
     writeSpv("valkyrie_ps.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psCode), sizeof(psCode), shader::SpvStage::Fragment).spirv);
+    shader::ShaderCompileOptions relaxedOpts{}; relaxedOpts.foldConstants = true; relaxedOpts.relaxedPrecision = true;
+    writeSpv("valkyrie_ps_relaxed.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psCode), sizeof(psCode), shader::SpvStage::Fragment, 512, relaxedOpts).spirv);
     writeSpv("valkyrie_ps_tex.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psTexCode), sizeof(psTexCode), shader::SpvStage::Fragment).spirv);
     writeSpv("valkyrie_cs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csCode), sizeof(csCode), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_cs_lds_mubuf.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csLdsMubuf), sizeof(csLdsMubuf), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_bcn_compute.spv", gcn::buildBcnDecompressComputeSpirv());
-    std::cout << "[spv] Dumped 7 SPIR-V 1.3 modules to " << outDir << "\n";
+    std::cout << "[spv] Dumped 8 SPIR-V 1.3 modules to " << outDir << "\n";
 }
 
 int main(int argc, char** argv) {
@@ -2558,7 +2723,7 @@ int main(int argc, char** argv) {
     testConcurrentSaveLoadRewind(assetsDir);
     testReviewRegressionsAndEdgeCases(assetsDir);
     testV6MultiThreadGpuFolderAndGame(assetsDir);
-    testProjectValkyrie();
+    testProjectValkyrie(assetsDir);
     benchmarkBundledHomebrew(assetsDir);
 
     std::cout << "\n=== Summary: " << g_failures << " failure(s) ===\n";

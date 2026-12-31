@@ -46,16 +46,59 @@ void AArch64Emitter::movz(u8 rd, u16 imm16, u8 shift16, bool is64) {
     emitWord((sf << 31) | 0x52800000u | ((shift16 & 3u) << 21) | (static_cast<u32>(imm16) << 5) | (rd & 0x1Fu));
 }
 
+void AArch64Emitter::movn(u8 rd, u16 imm16, u8 shift16, bool is64) {
+    u32 sf = is64 ? 1u : 0u;
+    emitWord((sf << 31) | 0x12800000u | ((shift16 & 3u) << 21) | (static_cast<u32>(imm16) << 5) | (rd & 0x1Fu));
+}
+
 void AArch64Emitter::movk(u8 rd, u16 imm16, u8 shift16, bool is64) {
     u32 sf = is64 ? 1u : 0u;
     emitWord((sf << 31) | 0x72800000u | ((shift16 & 3u) << 21) | (static_cast<u32>(imm16) << 5) | (rd & 0x1Fu));
 }
 
 void AArch64Emitter::movImm64(u8 rd, u64 value) {
-    movz(rd, static_cast<u16>(value & 0xFFFFu), 0, true);
-    for (u8 chunk = 1; chunk < 4; ++chunk) {
+    // Choose MOVN when more 16-bit halfwords are 0xFFFF than 0x0000 (cuts masks & negative immediates).
+    int zeros = 0, ones = 0;
+    for (u8 c = 0; c < 4; ++c) {
+        u16 part = static_cast<u16>((value >> (c * 16)) & 0xFFFFu);
+        if (part == 0x0000u) zeros++;
+        else if (part == 0xFFFFu) ones++;
+    }
+    if (ones > zeros) {
+        bool started = false;
+        for (u8 c = 0; c < 4; ++c) {
+            u16 part = static_cast<u16>((value >> (c * 16)) & 0xFFFFu);
+            if (!started && part != 0xFFFFu) {
+                movn(rd, static_cast<u16>(~part), c, true);
+                started = true;
+            }
+        }
+        if (!started) {
+            movn(rd, 0, 0, true);
+            return;
+        }
+        bool firstEmitted = false;
+        for (u8 c = 0; c < 4; ++c) {
+            u16 part = static_cast<u16>((value >> (c * 16)) & 0xFFFFu);
+            if (part == 0xFFFFu) continue;
+            if (!firstEmitted) { firstEmitted = true; continue; }
+            movk(rd, part, c, true);
+        }
+        return;
+    }
+    bool firstEmitted = false;
+    for (u8 chunk = 0; chunk < 4; ++chunk) {
         u16 part = static_cast<u16>((value >> (chunk * 16)) & 0xFFFFu);
-        if (part != 0) movk(rd, part, chunk, true);
+        if (part == 0) continue;
+        if (!firstEmitted) {
+            movz(rd, part, chunk, true);
+            firstEmitted = true;
+        } else {
+            movk(rd, part, chunk, true);
+        }
+    }
+    if (!firstEmitted) {
+        movz(rd, 0, 0, true);
     }
 }
 

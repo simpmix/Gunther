@@ -90,9 +90,28 @@ public:
 private:
     const shader::CompiledSpirvShader* getOrCompileStage(VAddr pgmAddr, shader::SpvStage stage);
 
+    struct StageAddrKey {
+        VAddr addr = 0;
+        u8 stage = 0;
+        bool operator==(const StageAddrKey& o) const { return addr == o.addr && stage == o.stage; }
+    };
+    struct StageAddrKeyHash {
+        std::size_t operator()(const StageAddrKey& k) const {
+            u64 h = k.addr ^ (static_cast<u64>(k.stage) * 0x9E3779B97F4A7C15ULL);
+            return static_cast<std::size_t>(h ^ (h >> 33));
+        }
+    };
+    struct StageL1Entry {
+        u64 codeGen = 0;
+        u64 headWord0 = 0;
+        u64 headWord1 = 0;
+        u64 contentHash = 0;
+    };
+
     MemoryManager& mem_;
     mutable std::mutex mutex_;
     shader::PersistentShaderCache shaderCache_;
+    std::unordered_map<StageAddrKey, StageL1Entry, StageAddrKeyHash> stageL1Cache_;
     gcn::TextureCache texCache_;
     std::unordered_map<PipelineKey, bool, PipelineKeyHash> pipelineCache_;
     std::unordered_map<u64, bool> computePipelineCache_;

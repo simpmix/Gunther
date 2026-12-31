@@ -22,7 +22,9 @@
 #define MFD_CLOEXEC 0x0001U
 #endif
 #if defined(__linux__) || defined(__ANDROID__)
+#include <fstream>
 #include <sched.h>
+#include <string>
 #include <sys/syscall.h>
 #include <thread>
 #include <vector>
@@ -462,20 +464,115 @@ u64 hostPageSize() {
 #endif
 }
 
+namespace {
+#if defined(__linux__) || defined(__ANDROID__)
+struct ProbedTopology {
+    CpuTopology info;
+    std::vector<int> perfIds;
+    std::vector<int> effIds;
+};
+
+u32 readSysfsU32(const std::string& path) {
+    std::ifstream ifs(path);
+    u32 v = 0;
+    if (ifs >> v) return v;
+    return 0;
+}
+
+const ProbedTopology& probedTopology() {
+    static const ProbedTopology kTopo = []() {
+        ProbedTopology out;
+        unsigned n = std::thread::hardware_concurrency();
+        if (n == 0) n = 1;
+        out.info.totalCores = n;
+
+        std::vector<u32> score(n, 0);
+        u32 maxFreqKHz = 0;
+        u32 maxScore = 0;
+        bool hasFreq = false;
+        for (unsigned i = 0; i < n; ++i) {
+            std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(i);
+            u32 freq = readSysfsU32(base + "/cpufreq/cpuinfo_max_freq");
+            if (freq > 0) {
+                hasFreq = true;
+                score[i] = freq;
+                maxFreqKHz = std::max(maxFreqKHz, freq);
+                maxScore = std::max(maxScore, freq);
+            }
+        }
+        if (!hasFreq) {
+            for (unsigned i = 0; i < n; ++i) {
+                std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(i);
+                u32 cap = readSysfsU32(base + "/cpu_capacity");
+                score[i] = cap;
+                maxScore = std::max(maxScore, cap);
+            }
+        }
+        out.info.maxFreqMHz = maxFreqKHz / 1000u;
+
+        if (maxScore > 0) {
+            for (unsigned i = 0; i < n; ++i) {
+                u32 s = score[i];
+                if (s == 0) {
+                    out.perfIds.push_back(static_cast<int>(i));
+                    out.info.perfCores++;
+                } else if (s * 100u >= maxScore * 92u) {
+                    out.perfIds.push_back(static_cast<int>(i));
+                    out.info.primeCores++;
+                } else if (s * 100u >= maxScore * 72u) {
+                    out.perfIds.push_back(static_cast<int>(i));
+                    out.info.perfCores++;
+                } else {
+                    out.effIds.push_back(static_cast<int>(i));
+                    out.info.effCores++;
+                }
+            }
+        } else if (n >= 4) {
+            // Fallback when sysfs is unavailable inside restricted sandboxes.
+            unsigned split = n >= 8 ? 4 : (n / 2);
+            for (unsigned i = 0; i < n; ++i) {
+                if (i >= split) {
+                    out.perfIds.push_back(static_cast<int>(i));
+                    out.info.perfCores++;
+                } else {
+                    out.effIds.push_back(static_cast<int>(i));
+                    out.info.effCores++;
+                }
+            }
+        }
+        return out;
+    }();
+    return kTopo;
+}
+#endif
+} // namespace
+
+CpuTopology queryCpuTopology() {
+#if defined(__linux__) || defined(__ANDROID__)
+    return probedTopology().info;
+#else
+    CpuTopology t;
+    t.totalCores = 1;
+    return t;
+#endif
+}
+
 void hintThreadCoreClass(CoreClass cls) {
 #if defined(__linux__) || defined(__ANDROID__)
     if (cls == CoreClass::Any) return;
-    unsigned n = std::thread::hardware_concurrency();
-    if (n < 4) return;
+    const auto& topo = probedTopology();
+    if (topo.info.totalCores < 4) return;
+    const std::vector<int>* chosen = nullptr;
+    if (cls == CoreClass::Performance && !topo.perfIds.empty()) {
+        chosen = &topo.perfIds;
+    } else if (cls == CoreClass::Efficiency && topo.effIds.size() >= 2) {
+        chosen = &topo.effIds;
+    }
+    if (!chosen || chosen->empty()) return;
     cpu_set_t set;
     CPU_ZERO(&set);
-    // Standard Android big.LITTLE ordering: high indices carry performance/prime cores.
-    if (cls == CoreClass::Performance) {
-        unsigned start = n >= 8 ? 4 : (n / 2);
-        for (unsigned i = start; i < n; ++i) CPU_SET(static_cast<int>(i), &set);
-    } else {
-        unsigned end = n >= 8 ? 4 : (n / 2);
-        for (unsigned i = 0; i < end; ++i) CPU_SET(static_cast<int>(i), &set);
+    for (int id : *chosen) {
+        if (id >= 0 && id < CPU_SETSIZE) CPU_SET(id, &set);
     }
     sched_setaffinity(0, sizeof(set), &set);
 #else

@@ -1,6 +1,8 @@
 #include "gunther/emulator.h"
 #include "gunther/common/crc32c.h"
+#include "gunther/common/host_vm.h"
 #include "gunther/common/logger.h"
+#include "gunther/cpu/arm64_compat.h"
 
 #include <algorithm>
 #include <chrono>
@@ -543,6 +545,26 @@ Result<void> Emulator::loadGameDirectory(const std::string& dirPath) {
     return Result<void>::success();
 }
 
+Result<void> Emulator::loadPkgFile(const std::string& pkgPath, const std::string& extractDir) {
+    namespace fs = std::filesystem;
+    auto extRes = extractFakePkgToDir(pkgPath, extractDir);
+    if (!extRes) return Result<void>::failure(extRes.error);
+    auto bootRes = loadGameDirectory(extractDir);
+    if (!bootRes) {
+        std::error_code ec;
+        bool hasSubApp = fs::is_directory(fs::path(extractDir) / "app", ec);
+        if (hasSubApp) {
+            bootRes = loadGameDirectory((fs::path(extractDir) / "app").string());
+        }
+    }
+    if (!bootRes) {
+        return Result<void>::failure(
+            "Extracted " + std::to_string(extRes.value) + " unencrypted PKG entry(s), but boot failed: " + bootRes.error);
+    }
+    LOG_INFO("emu", "Booted fake-PKG %s (%u plain entries)", pkgPath.c_str(), extRes.value);
+    return Result<void>::success();
+}
+
 void Emulator::start() {
     if (worker_.joinable()) {
         resume();
@@ -825,6 +847,7 @@ void Emulator::clearRewind() {
 }
 
 void Emulator::workerLoop() {
+    vm::hintThreadCoreClass(vm::CoreClass::Performance);
     u64 baseFrameBudgetUs = 1000000ULL / std::max<u32>(config_.targetFps, 15u);
     u64 nextFrameDeadlineUs = steadyNowUs();
     u64 lastFrameStampUs = steadyNowUs();
@@ -1284,7 +1307,7 @@ Result<std::vector<u8>> Emulator::saveStateUnsafeLocked() const {
     u32 zeroPages = 0;
     for (const auto& [idx, bytes] : memSnap.pages) {
         appendBytes(out, &idx, 8);
-        u8 isZero = isAllZeroPage(bytes.data(), kPageSize) ? 1 : 0;
+        u8 isZero = simd::isAllZero(bytes.data(), kPageSize) ? 1 : 0;
         appendBytes(out, &isZero, 1);
         if (isZero) {
             ++zeroPages;

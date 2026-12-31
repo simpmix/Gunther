@@ -16,10 +16,19 @@ struct HostArchProfile {
     bool hasCrc32 = false;
     bool hasLseAtomics = false;
     bool hasAes = false;
+    bool hasPmull = false;
+    bool hasLrcpc = false;
     bool hasFp16 = false;
     bool hasDotProd = false;
+    bool hasBf16 = false;
+    bool hasI8mm = false;
     bool hasSve = false;
+    bool hasSve2 = false;
     u32 cpuCores = 1;
+    u32 primeCores = 0;
+    u32 perfCores = 0;
+    u32 effCores = 0;
+    u32 maxFreqMHz = 0;
     std::string archLabel;     // e.g. "ARM64 (NEON+CRC32+LSE)" or "x86-64"
     std::string tierLabel;     // e.g. "FLAGSHIP", "HIGH", "STD", "HOST"
     std::string layerSummary;  // Honest compatibility layer description
@@ -41,6 +50,9 @@ void copyRowForceAlpha(u32* __restrict dst, const u32* __restrict src, std::size
 
 // Hardware-accelerated Castagnoli CRC32C when ARMv8 CRC32 feature is detected at runtime.
 u32 crc32cFast(u32 seed, const u8* data, std::size_t size);
+
+// 128-bit NEON-accelerated zero-page detector (used by .gstate save-state compression).
+bool isAllZero(const u8* data, std::size_t size);
 
 } // namespace simd
 

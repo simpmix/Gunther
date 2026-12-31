@@ -92,6 +92,16 @@ u64 queryHostRamBytes();
 u64 recommendedDirectMemoryBudget(u64 hostRamBytes);
 u64 hostPageSize();
 
+struct CpuTopology {
+    u32 totalCores = 1;
+    u32 primeCores = 0;
+    u32 perfCores = 0;
+    u32 effCores = 0;
+    u32 maxFreqMHz = 0;
+};
+
+CpuTopology queryCpuTopology();
+
 // Pin current host thread to performance ("big"/prime) or efficiency ("little") cores on Android/Linux.
 enum class CoreClass : u8 {
     Any = 0,

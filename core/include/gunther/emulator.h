@@ -118,6 +118,8 @@ public:
     Result<void> loadElfFile(const std::string& path);
     // Load an extracted unencrypted PS4 game/homebrew directory (mounts /app0, reads sce_sys/param.sfo, boots eboot.bin)
     Result<void> loadGameDirectory(const std::string& dirPath);
+    // Extract and boot an unencrypted fake/homebrew PKG (\x7FCNT) directly (refuses encrypted retail PKGs).
+    Result<void> loadPkgFile(const std::string& pkgPath, const std::string& extractDir);
     const std::string& loadedApp0Dir() const { return loadedApp0Dir_; }
 
     // Register extra file into VFS /app0 (e.g., PARAM.SFO or asset bundled alongside homebrew)
