@@ -3,28 +3,21 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Pitch Black base -->
+    <!-- Deep matte obsidian base -->
     <path
-        android:fillColor="#060608"
-        android:pathData="M0,0h108v108h-108z" />
-    <!-- Vivid Phantom Crimson diagonal graphic split -->
+        android:fillColor="#060609"
+        android:pathData="M0,0 H108 V108 H0 Z" />
+    <!-- Subtle diagonal tectonic plane matched to the crest's exact -23° fault angle -->
+    <path
+        android:fillColor="#11090C"
+        android:pathData="M0,76.9 L108,31.1 L108,108 L0,108 Z" />
+    <!-- Whisper Phantom Crimson edge-to-edge fracture datum peeking cleanly past the crest -->
     <path
         android:fillColor="#E60012"
-        android:pathData="M56,0 L108,0 L108,68 L28,108 L0,108 L0,82 Z" />
-    <!-- Sharp secondary ink slash slicing through the crimson -->
+        android:fillAlpha="0.42"
+        android:pathData="M0,76.3 L108,30.5 L108,31.5 L0,77.3 Z" />
+    <!-- Restraint corner hairline accent (echoing museum plate brackets) -->
     <path
-        android:fillColor="#060608"
-        android:pathData="M78,0 L91,0 L21,108 L8,108 Z" />
-    <!-- Stark White razor speed-line -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M94,0 L96.5,0 L26.5,108 L24,108 Z" />
-    <!-- Acid Yellow diagonal corner glint -->
-    <path
-        android:fillColor="#FFE100"
-        android:pathData="M0,0 L22,0 L0,22 Z M108,108 L86,108 L108,86 Z" />
-    <!-- Subtle comic halftone dots in upper-left black field -->
-    <path
-        android:fillColor="#FF1A2E"
-        android:pathData="M18,28 a2,2 0 1,0 0.1,0 Z M26,20 a1.8,1.8 0 1,0 0.1,0 Z M34,12 a1.5,1.5 0 1,0 0.1,0 Z M12,38 a1.5,1.5 0 1,0 0.1,0 Z M24,34 a1.5,1.5 0 1,0 0.1,0 Z M34,26 a1.6,1.6 0 1,0 0.1,0 Z" />
+        android:fillColor="#262630"
+        android:pathData="M0,77.4 L108,31.6 L108,32.2 L0,78.0 Z" />
 </vector>
