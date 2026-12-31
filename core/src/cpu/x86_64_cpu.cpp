@@ -610,8 +610,12 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         bool ok = false;
         u64 src = readRm(m.mod, m.rm | (rexB ? 8 : 0), m.ea, opSize, ok);
         if (!ok) { fault("CMOVcc read fault"); return StepOutcome::Fault; }
+        int dstIdx = m.reg | (rexR ? 8 : 0);
         if (evalCondition(op2 & 0xF)) {
-            writeReg(m.reg | (rexR ? 8 : 0), opSize, src);
+            writeReg(dstIdx, opSize, src);
+        } else if (opSize == 4) {
+            // Intel SDM Vol. 2A: 32-bit CMOVcc zero-extends dst even when condition is false.
+            state_.gpr[dstIdx] &= 0xFFFFFFFFULL;
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -2617,6 +2621,7 @@ GUNTHER_ALWAYS_INLINE u8 X86_64Cpu::execDecoded(const DecodedInst& d, u64 tlbGen
             return 1;
         case FastOp::CmovccRR:
             if (evalCondition(d.subOp)) writeReg(d.rIdx, sz, readReg(d.rmIdx, sz));
+            else if (sz == 4) state_.gpr[d.rIdx] &= 0xFFFFFFFFULL;
             state_.rip = nextRip;
             return 1;
         case FastOp::CdqCqo:

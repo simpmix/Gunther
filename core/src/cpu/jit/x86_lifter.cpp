@@ -519,7 +519,7 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                     handled = true;
                 } else if (bitwisePsPd && (op2 == 0x28 || op2 == 0x29 || (plainPs && (op2 == 0x10 || op2 == 0x11)) ||
                            (op66 && (op2 == 0x6F || op2 == 0x7F)))) {
-                    // MOVAPS/MOVAPD/MOVUPS/MOVDQA/MOVDQU reg-reg -> VecOr dst, src, src (ARM64 MOV Vd.16B, Vs.16B)
+                    // MOVAPS/MOVAPD/MOVUPS/MOVDQA reg-reg -> VecOr dst, src, src (ARM64 MOV Vd.16B, Vs.16B)
                     pos++;
                     u8 r = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
                     u8 rm = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
@@ -572,24 +572,24 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 }
             }
             if (!handled && (!op66 || rexW) && !repF3 && !repF2 && op2 >= 0x40 && op2 <= 0x4F && ((modrm >> 6) & 3u) == 3u) {
-                // CMOVcc r, r (matches X86_64Cpu: dst is preserved intact when cond is false)
+                // CMOVcc r, r (Intel SDM Vol. 2A: 32-bit CMOVcc zero-extends upper 32 bits even when false)
                 u8 cc = static_cast<u8>(op2 & 0xFu);
                 const bool usesCf = (cc == 0x2u || cc == 0x3u || cc == 0x6u || cc == 0x7u);
                 if (cc != 0xAu && cc != 0xBu && !flagsStale && !(cfStale && usesCf)) {
                     pos++;
                     u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
                     u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
-                    ValueId trueVal = emitReadGpr(blk, src, sz); // ReadGpr(4) zero-extends in both IR interp and AArch64
-                    ValueId falseVal = emitReadGpr(blk, dst, 8);
+                    ValueId trueVal = emitReadGpr(blk, src, sz);
+                    ValueId falseVal = emitReadGpr(blk, dst, sz);
                     IrInst sel{};
                     sel.op = IrOp::Select;
-                    sel.type = IrType::U64;
+                    sel.type = (sz == 8) ? IrType::U64 : IrType::U32;
                     sel.a = trueVal;
                     sel.b = falseVal;
                     sel.reg = cc;
-                    sel.byteSize = 8;
+                    sel.byteSize = sz;
                     sel.flagsRead = IrFlag::All;
-                    emitWriteGpr(blk, dst, blk.emit(sel), 8);
+                    emitWriteGpr(blk, dst, blk.emit(sel), sz);
                     handled = true;
                 }
             }

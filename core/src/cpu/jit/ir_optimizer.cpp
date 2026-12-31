@@ -98,8 +98,10 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
     // constant tracking + folding, algebraic identities, and power-of-2 strength reduction.
     std::unordered_map<ValueId, u64> constMap;
     std::unordered_map<ValueId, ValueId> aliasMap;
+    std::unordered_map<ValueId, u8> defSize;
     constMap.reserve(insts.size());
     aliasMap.reserve(insts.size());
+    defSize.reserve(insts.size());
 
     struct GprDef {
         ValueId val = kInvalidValue;
@@ -126,6 +128,10 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
 
     std::vector<IrInst> outInsts;
     outInsts.reserve(insts.size() + 8);
+    auto pushOut = [&](const IrInst& x) {
+        if (x.dst != kInvalidValue) defSize[x.dst] = x.byteSize;
+        outInsts.push_back(x);
+    };
 
     for (auto ins : insts) {
         if (ins.dead) {
@@ -149,11 +155,6 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
             const auto& prev = lastGprVal[r];
             if (prev.val != kInvalidValue) {
                 ValueId pv = resolveAlias(prev.val);
-                if (prev.byteSize == ins.byteSize) {
-                    aliasMap[ins.dst] = pv;
-                    stats.algebraicSimplified++;
-                    continue;
-                }
                 auto cit = constMap.find(pv);
                 if (cit != constMap.end() && prev.byteSize >= 4) {
                     u64 cval = cit->second & maskForSize(prev.byteSize) & maskForSize(ins.byteSize);
@@ -161,14 +162,23 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
                     ins.imm = cval;
                     constMap[ins.dst] = cval;
                     stats.constantsFolded++;
-                    outInsts.push_back(ins);
+                    pushOut(ins);
                     continue;
+                }
+                if (prev.byteSize == ins.byteSize) {
+                    // Only alias directly when pv cannot carry dirty upper bits beyond ins.byteSize.
+                    auto dit = defSize.find(pv);
+                    if (ins.byteSize == 8 || (dit != defSize.end() && dit->second <= ins.byteSize)) {
+                        aliasMap[ins.dst] = pv;
+                        stats.algebraicSimplified++;
+                        continue;
+                    }
                 }
             }
             // Genuine load from CpuState: any prior pending write to this GPR is observable and must stay live.
             pendingWriteIdx[r] = kNoWrite;
             lastGprVal[r] = GprDef{ins.dst, ins.byteSize};
-            outInsts.push_back(ins);
+            pushOut(ins);
             continue;
         }
 
@@ -194,7 +204,7 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
         const u64 mask = maskForSize(ins.byteSize);
         if (ins.op == IrOp::Const64) {
             constMap[ins.dst] = ins.imm & mask;
-            outInsts.push_back(ins);
+            pushOut(ins);
             continue;
         }
 
@@ -205,7 +215,7 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
             ins.imm = 0;
             constMap[ins.dst] = 0;
             stats.algebraicSimplified++;
-            outInsts.push_back(ins);
+            pushOut(ins);
             continue;
         }
         auto ca = constMap.find(ins.a);
@@ -336,13 +346,13 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
                 shC.imm = shift;
                 shC.byteSize = ins.byteSize;
                 constMap[shC.dst] = shift;
-                outInsts.push_back(shC);
+                pushOut(shC);
 
                 ins.op = IrOp::Shl;
                 ins.a = xVal;
                 ins.b = shC.dst;
                 stats.algebraicSimplified++;
-                outInsts.push_back(ins);
+                pushOut(ins);
                 continue;
             }
         }
@@ -360,11 +370,11 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
                 ins.imm = out;
                 constMap[ins.dst] = out;
                 stats.constantsFolded++;
-                outInsts.push_back(ins);
+                pushOut(ins);
                 continue;
             }
         }
-        outInsts.push_back(ins);
+        pushOut(ins);
     }
     insts.swap(outInsts);
 

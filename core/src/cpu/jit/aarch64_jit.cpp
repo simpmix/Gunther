@@ -245,8 +245,16 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
         }
     }
 
+    auto findNextLive = [&](std::size_t idx) -> std::size_t {
+        for (std::size_t j = idx + 1; j < block.insts.size(); ++j) {
+            if (!block.insts[j].dead && block.insts[j].op != IrOp::Nop) return j;
+        }
+        return block.insts.size();
+    };
+
     // Determine which Const64 values can stay purely inline as ARM64 immediates (zero register pressure!)
-    for (const auto& ins : block.insts) {
+    for (std::size_t idx = 0; idx < block.insts.size(); ++idx) {
+        const auto& ins = block.insts[idx];
         if (ins.dead || ins.op == IrOp::Nop) continue;
         if (ins.a != kInvalidValue && constVals.count(ins.a)) {
             constNeedsReg[ins.a] = true;
@@ -262,11 +270,17 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 if (isShiftOp(ins.op)) {
                     inlineOk = true;
                 } else if (ins.op == IrOp::Add || ins.op == IrOp::Sub) {
-                    // Only allow negative flip when no adjacent ComputeFlagsAdd/Sub needs exact unsigned carry.
                     inlineOk = fitsImm12(cit->second);
                     if (!inlineOk && fitsNegImm12(cit->second, ins.byteSize, negMag)) {
-                        // Safe unless this op is fused with ComputeFlagsAdd/Sub (checked below).
-                        inlineOk = false;
+                        const std::size_t nextIdx = findNextLive(idx);
+                        bool willFuse = false;
+                        if (nextIdx < block.insts.size()) {
+                            const auto& nx = block.insts[nextIdx];
+                            IrOp expectedFlg = (ins.op == IrOp::Sub) ? IrOp::ComputeFlagsSub : IrOp::ComputeFlagsAdd;
+                            willFuse = (nx.op == expectedFlg && nx.a == ins.a && nx.b == ins.b &&
+                                        nx.c == ins.dst && nx.byteSize == ins.byteSize);
+                        }
+                        inlineOk = !willFuse;
                     }
                 } else if (ins.op == IrOp::ComputeFlagsAdd || ins.op == IrOp::ComputeFlagsSub) {
                     inlineOk = fitsImm12(cit->second);
@@ -296,13 +310,6 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
     bool hasLiveBranch = false;
     u8 branchCc = 0;
     VAddr branchTaken = 0;
-
-    auto findNextLive = [&](std::size_t idx) -> std::size_t {
-        for (std::size_t j = idx + 1; j < block.insts.size(); ++j) {
-            if (!block.insts[j].dead && block.insts[j].op != IrOp::Nop) return j;
-        }
-        return block.insts.size();
-    };
 
     for (std::size_t i = 0; i < block.insts.size(); ++i) {
         const auto& ins = block.insts[i];
