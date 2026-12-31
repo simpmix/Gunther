@@ -15,11 +15,21 @@ namespace gunther::android {
 
 namespace {
 constexpr u64 kFenceTimeoutNs = 500ULL * 1000ULL * 1000ULL;
-constexpr VkDeviceSize kDefaultDrawVbBytes = 4ULL * 1024ULL * 1024ULL; // 131,072 vertices x 32B
+constexpr VkDeviceSize kDefaultDrawVbArenaBytes = 4ULL * 1024ULL * 1024ULL;  // 2 MiB/slot (65,536 verts/slot)
+constexpr VkDeviceSize kMaxDrawVbArenaBytes     = 32ULL * 1024ULL * 1024ULL; // 16 MiB/slot max
+constexpr VkDeviceSize kDefaultStagingBytes     = 4ULL * 1024ULL * 1024ULL;  // 2 MiB/slot
+constexpr VkDeviceSize kMaxStagingBytes         = 32ULL * 1024ULL * 1024ULL; // 16 MiB/slot max
+constexpr VkDeviceSize kVertexStrideBytes       = sizeof(f32) * 8u;          // 32B
+constexpr u32 kSpirvMagic                       = 0x07230203u;
 } // namespace
 
 VulkanRenderer::~VulkanRenderer() {
     detachSurface();
+}
+
+VkDeviceSize VulkanRenderer::alignUpSize(VkDeviceSize val, VkDeviceSize alignment) const {
+    if (alignment <= 1) return val;
+    return (val + alignment - 1) & ~(alignment - 1);
 }
 
 bool VulkanRenderer::attachSurfaceLocked(ANativeWindow* window, bool* recreatedDevice) {
@@ -174,7 +184,6 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
         if (physicalDevice_ != VK_NULL_HANDLE) break;
     }
     if (physicalDevice_ == VK_NULL_HANDLE) {
-        // Fallback: graphics + transfer + present
         for (auto dev : gpus) {
             u32 qCount = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(dev, &qCount, nullptr);
@@ -203,6 +212,11 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     VkPhysicalDeviceFeatures feats{};
     vkGetPhysicalDeviceFeatures(physicalDevice_, &feats);
     info_.supportsBcCompression = (feats.textureCompressionBC == VK_TRUE);
+    minUboAlign_ = std::max<VkDeviceSize>(16, props.limits.minUniformBufferOffsetAlignment);
+    nonCoherentAtomSize_ = std::max<VkDeviceSize>(1, props.limits.nonCoherentAtomSize);
+    vertexAlign_ = alignUpSize(std::max<VkDeviceSize>(kVertexStrideBytes,
+                               std::max(minUboAlign_, nonCoherentAtomSize_)), kVertexStrideBytes);
+
     char verBuf[64];
     std::snprintf(verBuf, sizeof(verBuf), "%u.%u.%u",
                   VK_VERSION_MAJOR(props.apiVersion),
@@ -242,15 +256,14 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     cpci.queueFamilyIndex = queueFamilyIndex_;
     if (vkCreateCommandPool(device_, &cpci, nullptr, &commandPool_) != VK_SUCCESS) return false;
 
-    VkCommandBuffer bufs[2]{};
+    VkCommandBuffer bufs[1 + kOffscreenSlots]{};
     VkCommandBufferAllocateInfo cbai{};
     cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cbai.commandPool = commandPool_;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 2;
+    cbai.commandBufferCount = 1 + kOffscreenSlots;
     if (vkAllocateCommandBuffers(device_, &cbai, bufs) != VK_SUCCESS) return false;
     commandBuffer_ = bufs[0];
-    offscreenCmdBuffer_ = bufs[1];
 
     VkSemaphoreCreateInfo smci{};
     smci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -261,9 +274,15 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     if (vkCreateFence(device_, &fci, nullptr, &inFlightFence_) != VK_SUCCESS) return false;
-    if (vkCreateFence(device_, &fci, nullptr, &offscreenFence_) != VK_SUCCESS) return false;
+    inFlightFenceUnsignaled_ = false;
+    for (u32 i = 0; i < kOffscreenSlots; ++i) {
+        offscreenSlots_[i].cmd = bufs[1 + i];
+        offscreenSlots_[i].fencePending = false;
+        offscreenSlots_[i].fenceUnsignaled = false;
+        offscreenSlots_[i].serial = 0;
+        if (vkCreateFence(device_, &fci, nullptr, &offscreenSlots_[i].fence) != VK_SUCCESS) return false;
+    }
 
-    // Persistent VkPipelineCache
     VkPipelineCacheCreateInfo pcci{};
     pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
     vkCreatePipelineCache(device_, &pcci, nullptr, &pipelineCache_);
@@ -308,14 +327,17 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
                            VK_PIPELINE_STAGE_TRANSFER_BIT;
         dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                           VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                            VK_ACCESS_TRANSFER_READ_BIT;
+                            VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_TRANSFER_WRITE_BIT;
         dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_SHADER_READ_BIT;
 
         VkRenderPassCreateInfo rpci{};
         rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -336,9 +358,7 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
                                                VK_IMAGE_LAYOUT_UNDEFINED,
                                                VK_IMAGE_LAYOUT_UNDEFINED);
 
-    // Descriptor layouts matching gcn_spirv_compiler.cpp:
-    // - Graphics set 0 binding 0: combined image sampler (Fragment)
-    // - Compute  set 0 binding 0 & 1: storage buffers (Compute)
+    // Graphics set 0 binding 0: combined image sampler; Compute set 0 binding 0 & 1: SSBOs
     VkDescriptorSetLayoutBinding gBind{};
     gBind.binding = 0;
     gBind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -377,49 +397,327 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     cplci.pSetLayouts = computeDescLayout_ != VK_NULL_HANDLE ? &computeDescLayout_ : nullptr;
     vkCreatePipelineLayout(device_, &cplci, nullptr, &computePipelineLayout_);
 
+    // Pool sized for default texture + 64 cached guest textures + compute descriptors.
     VkDescriptorPoolSize poolSizes[2]{};
-    poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16};
-    poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16};
+    poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxCachedGuestTextures + 8u};
+    poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24u};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 32;
+    dpci.maxSets = kMaxCachedGuestTextures + 32u;
     dpci.poolSizeCount = 2;
     dpci.pPoolSizes = poolSizes;
     vkCreateDescriptorPool(device_, &dpci, nullptr, &descriptorPool_);
 
     if (descriptorPool_ != VK_NULL_HANDLE && graphicsDescLayout_ != VK_NULL_HANDLE) {
-        VkDescriptorSetLayout layouts[2] = {graphicsDescLayout_, graphicsDescLayout_};
-        VkDescriptorSet sets[2]{};
+        std::vector<VkDescriptorSetLayout> layouts(1u + kMaxCachedGuestTextures, graphicsDescLayout_);
+        std::vector<VkDescriptorSet> sets(1u + kMaxCachedGuestTextures, VK_NULL_HANDLE);
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = descriptorPool_;
-        dsai.descriptorSetCount = 2;
-        dsai.pSetLayouts = layouts;
-        if (vkAllocateDescriptorSets(device_, &dsai, sets) == VK_SUCCESS) {
+        dsai.descriptorSetCount = static_cast<u32>(layouts.size());
+        dsai.pSetLayouts = layouts.data();
+        if (vkAllocateDescriptorSets(device_, &dsai, sets.data()) == VK_SUCCESS) {
             defaultTexDescSet_ = sets[0];
-            guestTexDescSet_ = sets[1];
+            freeGuestDescSets_.assign(sets.begin() + 1, sets.end());
             defaultTexReady_ = createDefaultTextureResources();
         }
     }
 
     if (!createSwapchain()) return false;
-    VLOGI("Vulkan initialized on %s (API %s BCn=%s depth=%d)",
+    VLOGI("Vulkan initialized on %s (API %s BCn=%s depth=%d align=%llu/%llu)",
           info_.deviceName.c_str(), info_.apiVersion.c_str(),
           info_.supportsBcCompression ? "HW" : "SPIRV+CPU",
-          static_cast<int>(depthFormat_));
+          static_cast<int>(depthFormat_),
+          static_cast<unsigned long long>(minUboAlign_),
+          static_cast<unsigned long long>(nonCoherentAtomSize_));
     return true;
 }
 
+bool VulkanRenderer::ensureHostArena(HostArena& arena, VkBufferUsageFlags usage,
+                                     VkDeviceSize minSlotBytes, VkDeviceSize defaultTotalBytes,
+                                     VkDeviceSize maxTotalBytes) {
+    const VkDeviceSize neededTotal = alignUpSize(minSlotBytes * kOffscreenSlots,
+                                                 std::max<VkDeviceSize>(vertexAlign_, kOffscreenSlots * vertexAlign_));
+    if (arena.buffer != VK_NULL_HANDLE && arena.mapped != nullptr && arena.slotCap() >= minSlotBytes) {
+        return true;
+    }
+    if (neededTotal > maxTotalBytes) return false;
+
+    VkDeviceSize allocBytes = std::max(defaultTotalBytes, neededTotal);
+    if (arena.size > 0 && allocBytes < arena.size * 2) {
+        allocBytes = std::min(maxTotalBytes, arena.size * 2);
+    }
+    allocBytes = alignUpSize(std::max(allocBytes, neededTotal), kOffscreenSlots * vertexAlign_);
+    if (allocBytes > maxTotalBytes) allocBytes = neededTotal;
+
+    VkBuffer newBuf = VK_NULL_HANDLE;
+    VkDeviceMemory newMem = VK_NULL_HANDLE;
+    void* newMapped = nullptr;
+    bool newCoherent = true;
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = allocBytes;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &bci, nullptr, &newBuf) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, newBuf, &req);
+    u32 memType = findMemoryType(req.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (memType == UINT32_MAX) {
+        memType = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        newCoherent = false;
+    }
+    if (memType == UINT32_MAX) {
+        vkDestroyBuffer(device_, newBuf, nullptr);
+        return false;
+    }
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = memType;
+    if (vkAllocateMemory(device_, &mai, nullptr, &newMem) != VK_SUCCESS) {
+        vkDestroyBuffer(device_, newBuf, nullptr);
+        return false;
+    }
+    if (vkBindBufferMemory(device_, newBuf, newMem, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, newMem, 0, VK_WHOLE_SIZE, 0, &newMapped) != VK_SUCCESS) {
+        vkDestroyBuffer(device_, newBuf, nullptr);
+        vkFreeMemory(device_, newMem, nullptr);
+        return false;
+    }
+
+    retireBufferLocked(arena);
+    arena.buffer = newBuf;
+    arena.memory = newMem;
+    arena.mapped = newMapped;
+    arena.size = allocBytes;
+    arena.coherent = newCoherent;
+    for (u32 i = 0; i < kOffscreenSlots; ++i) arena.slotCursor[i] = 0;
+    return true;
+}
+
+void VulkanRenderer::retireBufferLocked(HostArena& arena) {
+    if (arena.buffer == VK_NULL_HANDLE && arena.memory == VK_NULL_HANDLE) return;
+    // Defer destruction until any in-flight or open batch referencing this buffer completes.
+    const u64 retireSerial = batchOpen_ ? nextBatchSerial_ : (nextBatchSerial_ > 1 ? nextBatchSerial_ - 1 : 0);
+    if (retireSerial <= completedSerial_) {
+        destroyHostArena(arena);
+        return;
+    }
+    retiredBuffers_.push_back(RetiredBuffer{arena.buffer, arena.memory, arena.mapped != nullptr, retireSerial});
+    arena.buffer = VK_NULL_HANDLE;
+    arena.memory = VK_NULL_HANDLE;
+    arena.mapped = nullptr;
+    arena.size = 0;
+    for (u32 i = 0; i < kOffscreenSlots; ++i) arena.slotCursor[i] = 0;
+}
+
+void VulkanRenderer::destroyHostArena(HostArena& arena) {
+    if (device_ != VK_NULL_HANDLE) {
+        if (arena.mapped && arena.memory) vkUnmapMemory(device_, arena.memory);
+        if (arena.buffer) vkDestroyBuffer(device_, arena.buffer, nullptr);
+        if (arena.memory) vkFreeMemory(device_, arena.memory, nullptr);
+    }
+    arena = HostArena{};
+}
+
+void VulkanRenderer::flushArenaRange(const HostArena& arena, VkDeviceSize offset, VkDeviceSize size) const {
+    if (arena.coherent || size == 0 || arena.memory == VK_NULL_HANDLE) return;
+    VkDeviceSize start = offset & ~(nonCoherentAtomSize_ - 1);
+    VkDeviceSize end = alignUpSize(offset + size, nonCoherentAtomSize_);
+    if (end > arena.size) end = VK_WHOLE_SIZE;
+    VkMappedMemoryRange range{};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = arena.memory;
+    range.offset = start;
+    range.size = (end == VK_WHOLE_SIZE) ? VK_WHOLE_SIZE : (end - start);
+    vkFlushMappedMemoryRanges(device_, 1, &range);
+}
+
+void VulkanRenderer::reapRetiredResourcesLocked() {
+    if (retiredBuffers_.empty() || device_ == VK_NULL_HANDLE) return;
+    std::size_t w = 0;
+    for (std::size_t i = 0; i < retiredBuffers_.size(); ++i) {
+        auto& rb = retiredBuffers_[i];
+        if (rb.retireSerial <= completedSerial_) {
+            if (rb.mapped && rb.memory) vkUnmapMemory(device_, rb.memory);
+            if (rb.buffer) vkDestroyBuffer(device_, rb.buffer, nullptr);
+            if (rb.memory) vkFreeMemory(device_, rb.memory, nullptr);
+        } else {
+            retiredBuffers_[w++] = rb;
+        }
+    }
+    retiredBuffers_.resize(w);
+}
+
+void VulkanRenderer::resetBoundBatchStateLocked() {
+    boundPipeline_ = VK_NULL_HANDLE;
+    boundDescSet_ = VK_NULL_HANDLE;
+    boundVb_ = VK_NULL_HANDLE;
+    boundViewportW_ = 0;
+    boundViewportH_ = 0;
+}
+
+bool VulkanRenderer::waitSlotFenceLocked(OffscreenSlot& slot, bool* deviceLostOut) {
+    if (deviceLostOut) *deviceLostOut = false;
+    if (!slot.fencePending) return true;
+    VkResult wr = vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, kFenceTimeoutNs);
+    if (wr == VK_SUCCESS) {
+        slot.fencePending = false;
+        slot.fenceUnsignaled = false;
+        completedSerial_ = std::max(completedSerial_, slot.serial);
+        reapRetiredResourcesLocked();
+        return true;
+    }
+    if (wr == VK_ERROR_DEVICE_LOST) {
+        if (deviceLostOut) *deviceLostOut = true;
+        return false;
+    }
+    // Never clear fencePending on VK_TIMEOUT or transient failure so in-flight GPU memory stays protected.
+    VLOGW("waitSlotFenceLocked: vkWaitForFences returned %d", static_cast<int>(wr));
+    return false;
+}
+
+bool VulkanRenderer::ensureBatchOpenLocked(u32 targetW, u32 targetH, bool* deviceLostOut) {
+    if (deviceLostOut) *deviceLostOut = false;
+    if (batchOpen_) return true;
+    (void)targetW;
+    (void)targetH;
+    OffscreenSlot& slot = offscreenSlots_[activeSlot_];
+    if (!waitSlotFenceLocked(slot, deviceLostOut)) return false;
+
+    if (vkResetCommandBuffer(slot.cmd, 0) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(slot.cmd, &bi) != VK_SUCCESS) return false;
+
+    drawVbArena_.slotCursor[activeSlot_] = 0;
+    uploadStagingArena_.slotCursor[activeSlot_] = 0;
+    batchOpen_ = true;
+    renderPassOpen_ = false;
+    resetBoundBatchStateLocked();
+    return true;
+}
+
+void VulkanRenderer::ensureRenderPassOpenLocked(u32 targetW, u32 targetH) {
+    if (renderPassOpen_) return;
+    OffscreenSlot& slot = offscreenSlots_[activeSlot_];
+    VkClearValue clears[2]{};
+    clears[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+    clears[1].depthStencil = {1.0f, 0u};
+
+    VkRenderPassBeginInfo rpbi{};
+    rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpbi.renderPass = offscreenClearedThisFrame_ ? offscreenRenderPass_ : offscreenClearRenderPass_;
+    rpbi.framebuffer = offscreenFramebuffer_;
+    rpbi.renderArea = {{0, 0}, {targetW, targetH}};
+    rpbi.clearValueCount = 2;
+    rpbi.pClearValues = clears;
+    vkCmdBeginRenderPass(slot.cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+    // Negative viewport height (Vulkan 1.1 core) matches LiverpoolGpu Y-up NDC and CCW/CW winding.
+    VkViewport vp{};
+    vp.x = 0.0f;
+    vp.y = static_cast<f32>(targetH);
+    vp.width = static_cast<f32>(targetW);
+    vp.height = -static_cast<f32>(targetH);
+    vp.minDepth = 0.0f;
+    vp.maxDepth = 1.0f;
+    vkCmdSetViewport(slot.cmd, 0, 1, &vp);
+
+    VkRect2D sc{{0, 0}, {targetW, targetH}};
+    vkCmdSetScissor(slot.cmd, 0, 1, &sc);
+
+    renderPassOpen_ = true;
+    offscreenClearedThisFrame_ = true;
+    boundViewportW_ = targetW;
+    boundViewportH_ = targetH;
+    boundPipeline_ = VK_NULL_HANDLE;
+    boundDescSet_ = VK_NULL_HANDLE;
+    boundVb_ = VK_NULL_HANDLE;
+}
+
+void VulkanRenderer::endRenderPassIfOpenLocked() {
+    if (!renderPassOpen_) return;
+    vkCmdEndRenderPass(offscreenSlots_[activeSlot_].cmd);
+    renderPassOpen_ = false;
+}
+
+bool VulkanRenderer::flushOffscreenBatchLocked(bool* deviceLostOut) {
+    if (deviceLostOut) *deviceLostOut = false;
+    if (!batchOpen_) return true;
+
+    OffscreenSlot& slot = offscreenSlots_[activeSlot_];
+    endRenderPassIfOpenLocked();
+    if (vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) {
+        batchOpen_ = false;
+        resetBoundBatchStateLocked();
+        return false;
+    }
+
+    flushArenaRange(drawVbArena_, drawVbArena_.slotBase(activeSlot_), drawVbArena_.slotCursor[activeSlot_]);
+    flushArenaRange(uploadStagingArena_, uploadStagingArena_.slotBase(activeSlot_), uploadStagingArena_.slotCursor[activeSlot_]);
+
+    if (!slot.fenceUnsignaled) {
+        if (vkResetFences(device_, 1, &slot.fence) != VK_SUCCESS) {
+            batchOpen_ = false;
+            resetBoundBatchStateLocked();
+            return false;
+        }
+        slot.fenceUnsignaled = true;
+    }
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &slot.cmd;
+    VkResult res = vkQueueSubmit(graphicsQueue_, 1, &si, slot.fence);
+    batchOpen_ = false;
+    resetBoundBatchStateLocked();
+
+    if (res == VK_SUCCESS) {
+        slot.fencePending = true;
+        slot.fenceUnsignaled = false;
+        slot.serial = nextBatchSerial_++;
+        activeSlot_ = (activeSlot_ + 1u) % kOffscreenSlots;
+        return true;
+    }
+    if (res == VK_ERROR_DEVICE_LOST) {
+        if (deviceLostOut) *deviceLostOut = true;
+        return false;
+    }
+    // Submission failed cleanly with nothing in flight; fence remains unsignaled until next submit.
+    slot.fencePending = false;
+    return false;
+}
+
+bool VulkanRenderer::advanceToNextSlotLocked(u32 targetW, u32 targetH, bool* deviceLostOut) {
+    if (!flushOffscreenBatchLocked(deviceLostOut)) return false;
+    return ensureBatchOpenLocked(targetW, targetH, deviceLostOut);
+}
+
 bool VulkanRenderer::createDefaultTextureResources() {
-    VkSamplerCreateInfo sci{};
-    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sci.magFilter = VK_FILTER_LINEAR;
-    sci.minFilter = VK_FILTER_LINEAR;
-    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    if (vkCreateSampler(device_, &sci, nullptr, &defaultSampler_) != VK_SUCCESS) return false;
+    auto makeSampler = [&](VkFilter filter) -> VkSampler {
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = filter;
+        sci.minFilter = filter;
+        sci.mipmapMode = (filter == VK_FILTER_LINEAR) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VkSampler s = VK_NULL_HANDLE;
+        vkCreateSampler(device_, &sci, nullptr, &s);
+        return s;
+    };
+    samplers_[0] = makeSampler(VK_FILTER_NEAREST);
+    samplers_[1] = makeSampler(VK_FILTER_LINEAR);
+    if (samplers_[0] == VK_NULL_HANDLE || samplers_[1] == VK_NULL_HANDLE) return false;
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -453,101 +751,48 @@ bool VulkanRenderer::createDefaultTextureResources() {
     ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (vkCreateImageView(device_, &ivci, nullptr, &defaultWhiteView_) != VK_SUCCESS) return false;
 
-    // Upload 1x1 white pixel and transition to SHADER_READ_ONLY_OPTIMAL
-    bool uploaded = false;
-    bool safeToFreeStaging = true;
-    VkBuffer tmpBuf = VK_NULL_HANDLE;
-    VkDeviceMemory tmpMem = VK_NULL_HANDLE;
-    VkBufferCreateInfo bci{};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = 4;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    if (vkCreateBuffer(device_, &bci, nullptr, &tmpBuf) == VK_SUCCESS) {
-        vkGetBufferMemoryRequirements(device_, tmpBuf, &req);
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits,
-                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (mai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(device_, &mai, nullptr, &tmpMem) == VK_SUCCESS) {
-            vkBindBufferMemory(device_, tmpBuf, tmpMem, 0);
-            bool mapped = false;
-            void* p = nullptr;
-            if (vkMapMemory(device_, tmpMem, 0, 4, 0, &p) == VK_SUCCESS) {
-                u32 white = 0xFFFFFFFFu;
-                std::memcpy(p, &white, 4);
-                vkUnmapMemory(device_, tmpMem);
-                mapped = true;
-            }
-            bool fenceReady = mapped;
-            if (fenceReady && offscreenFencePending_) {
-                VkResult wr = vkWaitForFences(device_, 1, &offscreenFence_, VK_TRUE, kFenceTimeoutNs);
-                if (wr != VK_SUCCESS) {
-                    VLOGW("createDefaultTextureResources: offscreen fence wait failed (res=%d); skipping upload",
-                          static_cast<int>(wr));
-                    fenceReady = false;
-                } else {
-                    offscreenFencePending_ = false;
-                }
-            }
-            if (fenceReady) {
-                vkResetCommandBuffer(offscreenCmdBuffer_, 0);
-                VkCommandBufferBeginInfo bi{};
-                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                vkBeginCommandBuffer(offscreenCmdBuffer_, &bi);
-
-                VkImageMemoryBarrier bar{};
-                bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                bar.image = defaultWhiteImage_;
-                bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                vkCmdPipelineBarrier(offscreenCmdBuffer_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
-                VkBufferImageCopy reg{};
-                reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                reg.imageExtent = {1, 1, 1};
-                vkCmdCopyBufferToImage(offscreenCmdBuffer_, tmpBuf, defaultWhiteImage_,
-                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
-                bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                vkCmdPipelineBarrier(offscreenCmdBuffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
-                if (vkEndCommandBuffer(offscreenCmdBuffer_) == VK_SUCCESS) {
-                    VkSubmitInfo si{};
-                    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                    si.commandBufferCount = 1;
-                    si.pCommandBuffers = &offscreenCmdBuffer_;
-                    vkResetFences(device_, 1, &offscreenFence_);
-                    if (vkQueueSubmit(graphicsQueue_, 1, &si, offscreenFence_) == VK_SUCCESS) {
-                        offscreenFencePending_ = true;
-                        VkResult postWr = vkWaitForFences(device_, 1, &offscreenFence_, VK_TRUE, kFenceTimeoutNs);
-                        if (postWr == VK_SUCCESS) {
-                            offscreenFencePending_ = false;
-                            uploaded = true;
-                        } else if (postWr != VK_ERROR_DEVICE_LOST) {
-                            // Keep tmpBuf/tmpMem alive if the submitted copy may still be in flight.
-                            VLOGW("createDefaultTextureResources: post-submit fence wait failed (res=%d)",
-                                  static_cast<int>(postWr));
-                            safeToFreeStaging = false;
-                        }
-                    }
-                }
-            }
-        }
-        if (safeToFreeStaging) {
-            if (tmpBuf != VK_NULL_HANDLE) vkDestroyBuffer(device_, tmpBuf, nullptr);
-            if (tmpMem != VK_NULL_HANDLE) vkFreeMemory(device_, tmpMem, nullptr);
-        }
+    // Upload 1x1 white pixel via the reusable staging arena (zero one-off buffer allocations).
+    if (!ensureHostArena(uploadStagingArena_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                         64u, kDefaultStagingBytes, kMaxStagingBytes)) {
+        return false;
     }
+    bool deviceLost = false;
+    if (!ensureBatchOpenLocked(1, 1, &deviceLost)) return false;
+    const VkDeviceSize stageOff = uploadStagingArena_.slotBase(activeSlot_);
+    const u32 white = 0xFFFFFFFFu;
+    std::memcpy(static_cast<u8*>(uploadStagingArena_.mapped) + stageOff, &white, 4);
+    uploadStagingArena_.slotCursor[activeSlot_] = 4;
 
-    if (!uploaded || defaultTexDescSet_ == VK_NULL_HANDLE) return false;
+    VkCommandBuffer cmd = offscreenSlots_[activeSlot_].cmd;
+    VkImageMemoryBarrier bar{};
+    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.image = defaultWhiteImage_;
+    bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
+    VkBufferImageCopy reg{};
+    reg.bufferOffset = stageOff;
+    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.imageExtent = {1, 1, 1};
+    vkCmdCopyBufferToImage(cmd, uploadStagingArena_.buffer, defaultWhiteImage_,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
+
+    if (!flushOffscreenBatchLocked(&deviceLost)) return false;
+    if (defaultTexDescSet_ == VK_NULL_HANDLE) return false;
+
     VkDescriptorImageInfo dii{};
-    dii.sampler = defaultSampler_;
+    dii.sampler = samplers_[1];
     dii.imageView = defaultWhiteView_;
     dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkWriteDescriptorSet wds{};
@@ -566,165 +811,218 @@ void VulkanRenderer::destroyDefaultTextureResources() {
     if (defaultWhiteView_) { vkDestroyImageView(device_, defaultWhiteView_, nullptr); defaultWhiteView_ = VK_NULL_HANDLE; }
     if (defaultWhiteImage_) { vkDestroyImage(device_, defaultWhiteImage_, nullptr); defaultWhiteImage_ = VK_NULL_HANDLE; }
     if (defaultWhiteMemory_) { vkFreeMemory(device_, defaultWhiteMemory_, nullptr); defaultWhiteMemory_ = VK_NULL_HANDLE; }
-    if (defaultSampler_) { vkDestroySampler(device_, defaultSampler_, nullptr); defaultSampler_ = VK_NULL_HANDLE; }
+    for (auto& s : samplers_) {
+        if (s != VK_NULL_HANDLE) { vkDestroySampler(device_, s, nullptr); s = VK_NULL_HANDLE; }
+    }
     defaultTexReady_ = false;
 }
 
-bool VulkanRenderer::ensureGuestTexture(const u8* rgba, u32 width, u32 height, u64 texHash) {
-    if (!rgba || width == 0 || height == 0 || width > 2048u || height > 2048u || guestTexDescSet_ == VK_NULL_HANDLE) {
-        return false;
+void VulkanRenderer::destroyGuestTextureCache() {
+    if (device_ == VK_NULL_HANDLE) return;
+    for (auto& [_, e] : guestTexCache_) {
+        if (e.view) vkDestroyImageView(device_, e.view, nullptr);
+        if (e.image) vkDestroyImage(device_, e.image, nullptr);
+        if (e.memory) vkFreeMemory(device_, e.memory, nullptr);
+        if (e.descSet) freeGuestDescSets_.push_back(e.descSet);
     }
-    if (guestTexImage_ != VK_NULL_HANDLE && guestTexW_ == width && guestTexH_ == height && guestTexHash_ == texHash) {
-        return true;
+    guestTexCache_.clear();
+}
+
+VkDescriptorSet VulkanRenderer::getOrUploadGuestTextureLocked(const u8* rgba, u32 width, u32 height,
+                                                              u64 texHash, bool linear, bool* deviceLostOut) {
+    if (deviceLostOut) *deviceLostOut = false;
+    if (!rgba || width == 0 || height == 0 || width > 2048u || height > 2048u) return VK_NULL_HANDLE;
+    const u64 curSerial = nextBatchSerial_;
+    const GuestTexKey key{texHash, width, height, static_cast<u8>(linear ? 1u : 0u)};
+
+    // Fast cache hit: zero staging upload, zero barrier, zero descriptor rewrite, zero render-pass break!
+    auto hit = guestTexCache_.find(key);
+    if (hit != guestTexCache_.end()) {
+        hit->second.lastUsedSerial = curSerial;
+        return hit->second.descSet;
     }
+
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(width) * height * 4u;
-    if (guestTexImage_ == VK_NULL_HANDLE || guestTexW_ != width || guestTexH_ != height) {
-        destroyGuestTexture();
-        VkBufferCreateInfo bci{};
-        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = bytes;
-        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        if (vkCreateBuffer(device_, &bci, nullptr, &guestTexStaging_) != VK_SUCCESS) return false;
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(device_, guestTexStaging_, &req);
-        VkMemoryAllocateInfo mai{};
-        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits,
-                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device_, &mai, nullptr, &guestTexStagingMem_) != VK_SUCCESS) {
-            destroyGuestTexture();
-            return false;
-        }
-        vkBindBufferMemory(device_, guestTexStaging_, guestTexStagingMem_, 0);
+    if (bytes > kMaxStagingBytes / kOffscreenSlots) return VK_NULL_HANDLE;
 
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
-        ici.extent = {width, height, 1};
-        ici.mipLevels = 1;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (vkCreateImage(device_, &ici, nullptr, &guestTexImage_) != VK_SUCCESS) {
-            destroyGuestTexture();
-            return false;
+    // Acquire a descriptor set (evicting oldest completed LRU entry if cache is full).
+    VkDescriptorSet descSet = VK_NULL_HANDLE;
+    if (!freeGuestDescSets_.empty()) {
+        descSet = freeGuestDescSets_.back();
+        freeGuestDescSets_.pop_back();
+    } else {
+        auto findEvict = [&]() -> decltype(guestTexCache_.end()) {
+            auto best = guestTexCache_.end();
+            for (auto it = guestTexCache_.begin(); it != guestTexCache_.end(); ++it) {
+                if (it->second.lastUsedSerial <= completedSerial_) {
+                    if (best == guestTexCache_.end() || it->second.lastUsedSerial < best->second.lastUsedSerial) {
+                        best = it;
+                    }
+                }
+            }
+            return best;
+        };
+        auto victim = findEvict();
+        if (victim == guestTexCache_.end()) {
+            // All cached sets are used by in-flight or open batches; wait on oldest pending slot safely.
+            if (batchOpen_ && !flushOffscreenBatchLocked(deviceLostOut)) return VK_NULL_HANDLE;
+            u32 oldest = 0;
+            u64 minSerial = UINT64_MAX;
+            for (u32 i = 0; i < kOffscreenSlots; ++i) {
+                if (offscreenSlots_[i].fencePending && offscreenSlots_[i].serial < minSerial) {
+                    minSerial = offscreenSlots_[i].serial;
+                    oldest = i;
+                }
+            }
+            if (minSerial != UINT64_MAX && !waitSlotFenceLocked(offscreenSlots_[oldest], deviceLostOut)) {
+                return VK_NULL_HANDLE;
+            }
+            victim = findEvict();
+            if (victim == guestTexCache_.end()) return VK_NULL_HANDLE;
         }
-        vkGetImageMemoryRequirements(device_, guestTexImage_, &req);
-        mai.allocationSize = req.size;
-        mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mai.memoryTypeIndex == UINT32_MAX) mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, 0);
-        if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device_, &mai, nullptr, &guestTexMemory_) != VK_SUCCESS) {
-            destroyGuestTexture();
-            return false;
-        }
-        vkBindImageMemory(device_, guestTexImage_, guestTexMemory_, 0);
-
-        VkImageViewCreateInfo ivci{};
-        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ivci.image = guestTexImage_;
-        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(device_, &ivci, nullptr, &guestTexView_) != VK_SUCCESS) {
-            destroyGuestTexture();
-            return false;
-        }
-        guestTexW_ = width;
-        guestTexH_ = height;
+        if (victim->second.view) vkDestroyImageView(device_, victim->second.view, nullptr);
+        if (victim->second.image) vkDestroyImage(device_, victim->second.image, nullptr);
+        if (victim->second.memory) vkFreeMemory(device_, victim->second.memory, nullptr);
+        descSet = victim->second.descSet;
+        guestTexCache_.erase(victim);
     }
 
-    if (offscreenFencePending_) {
-        VkResult wr = vkWaitForFences(device_, 1, &offscreenFence_, VK_TRUE, kFenceTimeoutNs);
-        if (wr != VK_SUCCESS) {
-            VLOGW("ensureGuestTexture: offscreen fence wait failed (res=%d); skipping upload",
-                  static_cast<int>(wr));
-            return false;
+    // Ensure staging arena has room in active slot (grow or rotate slot cleanly if needed).
+    const VkDeviceSize align = std::max<VkDeviceSize>(4, nonCoherentAtomSize_);
+    if (uploadStagingArena_.buffer == VK_NULL_HANDLE || uploadStagingArena_.slotCap() < bytes) {
+        if (!ensureHostArena(uploadStagingArena_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                             bytes, kDefaultStagingBytes, kMaxStagingBytes)) {
+            freeGuestDescSets_.push_back(descSet);
+            return VK_NULL_HANDLE;
         }
-        offscreenFencePending_ = false;
+    }
+    VkDeviceSize cursor = alignUpSize(uploadStagingArena_.slotCursor[activeSlot_], align);
+    if (cursor + bytes > uploadStagingArena_.slotCap()) {
+        if (!advanceToNextSlotLocked(offscreenW_, offscreenH_, deviceLostOut)) {
+            freeGuestDescSets_.push_back(descSet);
+            return VK_NULL_HANDLE;
+        }
+        cursor = 0;
     }
 
-    void* dst = nullptr;
-    if (vkMapMemory(device_, guestTexStagingMem_, 0, bytes, 0, &dst) != VK_SUCCESS) return false;
-    std::memcpy(dst, rgba, static_cast<std::size_t>(bytes));
-    vkUnmapMemory(device_, guestTexStagingMem_);
+    // Create GPU-local image + view for this cached texture entry.
+    GuestTexEntry entry{};
+    entry.width = width;
+    entry.height = height;
+    entry.descSet = descSet;
+    entry.lastUsedSerial = curSerial;
 
-    vkResetCommandBuffer(offscreenCmdBuffer_, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(offscreenCmdBuffer_, &bi);
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device_, &ici, nullptr, &entry.image) != VK_SUCCESS) {
+        freeGuestDescSets_.push_back(descSet);
+        return VK_NULL_HANDLE;
+    }
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device_, entry.image, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mai.memoryTypeIndex == UINT32_MAX) mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, 0);
+    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device_, &mai, nullptr, &entry.memory) != VK_SUCCESS) {
+        vkDestroyImage(device_, entry.image, nullptr);
+        freeGuestDescSets_.push_back(descSet);
+        return VK_NULL_HANDLE;
+    }
+    vkBindImageMemory(device_, entry.image, entry.memory, 0);
 
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = entry.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(device_, &ivci, nullptr, &entry.view) != VK_SUCCESS) {
+        vkDestroyImage(device_, entry.image, nullptr);
+        vkFreeMemory(device_, entry.memory, nullptr);
+        freeGuestDescSets_.push_back(descSet);
+        return VK_NULL_HANDLE;
+    }
+
+    // Record upload right into the active command buffer (outside render pass, zero GPU fence stall!).
+    if (!ensureBatchOpenLocked(offscreenW_, offscreenH_, deviceLostOut)) {
+        vkDestroyImageView(device_, entry.view, nullptr);
+        vkDestroyImage(device_, entry.image, nullptr);
+        vkFreeMemory(device_, entry.memory, nullptr);
+        freeGuestDescSets_.push_back(descSet);
+        return VK_NULL_HANDLE;
+    }
+    endRenderPassIfOpenLocked();
+
+    const VkDeviceSize stageOff = uploadStagingArena_.slotBase(activeSlot_) + cursor;
+    std::memcpy(static_cast<u8*>(uploadStagingArena_.mapped) + stageOff, rgba, static_cast<std::size_t>(bytes));
+    uploadStagingArena_.slotCursor[activeSlot_] = cursor + bytes;
+
+    VkCommandBuffer cmd = offscreenSlots_[activeSlot_].cmd;
     VkImageMemoryBarrier bar{};
     bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bar.image = guestTexImage_;
+    bar.image = entry.image;
     bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(offscreenCmdBuffer_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
+
     VkBufferImageCopy reg{};
+    reg.bufferOffset = stageOff;
     reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     reg.imageExtent = {width, height, 1};
-    vkCmdCopyBufferToImage(offscreenCmdBuffer_, guestTexStaging_, guestTexImage_,
+    vkCmdCopyBufferToImage(cmd, uploadStagingArena_.buffer, entry.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
     bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(offscreenCmdBuffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
-    if (vkEndCommandBuffer(offscreenCmdBuffer_) != VK_SUCCESS) return false;
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &offscreenCmdBuffer_;
-    vkResetFences(device_, 1, &offscreenFence_);
-    if (vkQueueSubmit(graphicsQueue_, 1, &si, offscreenFence_) != VK_SUCCESS) {
-        return false;
-    }
-    offscreenFencePending_ = true;
-    if (vkWaitForFences(device_, 1, &offscreenFence_, VK_TRUE, kFenceTimeoutNs) != VK_SUCCESS) {
-        return false;
-    }
-    offscreenFencePending_ = false;
 
     VkDescriptorImageInfo dii{};
-    dii.sampler = defaultSampler_;
-    dii.imageView = guestTexView_;
+    dii.sampler = samplers_[linear ? 1 : 0];
+    dii.imageView = entry.view;
     dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkWriteDescriptorSet wds{};
     wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    wds.dstSet = guestTexDescSet_;
+    wds.dstSet = descSet;
     wds.dstBinding = 0;
     wds.descriptorCount = 1;
     wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     wds.pImageInfo = &dii;
     vkUpdateDescriptorSets(device_, 1, &wds, 0, nullptr);
-    guestTexHash_ = texHash;
-    return true;
-}
 
-void VulkanRenderer::destroyGuestTexture() {
-    if (device_ == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(device_);
-    if (guestTexView_) { vkDestroyImageView(device_, guestTexView_, nullptr); guestTexView_ = VK_NULL_HANDLE; }
-    if (guestTexImage_) { vkDestroyImage(device_, guestTexImage_, nullptr); guestTexImage_ = VK_NULL_HANDLE; }
-    if (guestTexMemory_) { vkFreeMemory(device_, guestTexMemory_, nullptr); guestTexMemory_ = VK_NULL_HANDLE; }
-    if (guestTexStaging_) { vkDestroyBuffer(device_, guestTexStaging_, nullptr); guestTexStaging_ = VK_NULL_HANDLE; }
-    if (guestTexStagingMem_) { vkFreeMemory(device_, guestTexStagingMem_, nullptr); guestTexStagingMem_ = VK_NULL_HANDLE; }
-    guestTexW_ = guestTexH_ = 0;
-    guestTexHash_ = 0;
+    guestTexCache_[key] = entry;
+    return descSet;
 }
 
 bool VulkanRenderer::createOffscreenTargets(u32 width, u32 height) {
     if (offscreenFramebuffer_ != VK_NULL_HANDLE && offscreenW_ == width && offscreenH_ == height) return true;
+    bool deviceLost = false;
+    if (batchOpen_ && !flushOffscreenBatchLocked(&deviceLost)) return false;
+    for (auto& slot : offscreenSlots_) {
+        if (!waitSlotFenceLocked(slot, &deviceLost)) return false;
+    }
+    if (inFlightFence_ != VK_NULL_HANDLE && !inFlightFenceUnsignaled_) {
+        VkResult wr = vkWaitForFences(device_, 1, &inFlightFence_, VK_TRUE, kFenceTimeoutNs);
+        if (wr != VK_SUCCESS) return false;
+    }
     destroyOffscreenTargets();
     if (offscreenRenderPass_ == VK_NULL_HANDLE) return false;
 
@@ -822,7 +1120,6 @@ bool VulkanRenderer::createOffscreenTargets(u32 width, u32 height) {
 
 void VulkanRenderer::destroyOffscreenTargets() {
     if (device_ == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(device_);
     if (offscreenFramebuffer_) { vkDestroyFramebuffer(device_, offscreenFramebuffer_, nullptr); offscreenFramebuffer_ = VK_NULL_HANDLE; }
     if (offscreenDepthView_) { vkDestroyImageView(device_, offscreenDepthView_, nullptr); offscreenDepthView_ = VK_NULL_HANDLE; }
     if (offscreenDepthImage_) { vkDestroyImage(device_, offscreenDepthImage_, nullptr); offscreenDepthImage_ = VK_NULL_HANDLE; }
@@ -834,44 +1131,6 @@ void VulkanRenderer::destroyOffscreenTargets() {
     offscreenClearedThisFrame_ = false;
     offscreenHasContent_ = false;
     info_.offscreenActive = false;
-}
-
-bool VulkanRenderer::ensureDrawVertexBuffer(VkDeviceSize minBytes) {
-    if (drawVb_ != VK_NULL_HANDLE && drawVbMapped_ && drawVbSize_ >= minBytes) return true;
-    destroyDrawVertexBuffer();
-    VkDeviceSize allocBytes = std::max(minBytes, kDefaultDrawVbBytes);
-    VkBufferCreateInfo bci{};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = allocBytes;
-    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    if (vkCreateBuffer(device_, &bci, nullptr, &drawVb_) != VK_SUCCESS) return false;
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(device_, drawVb_, &req);
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = findMemoryType(req.memoryTypeBits,
-                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(device_, &mai, nullptr, &drawVbMemory_) != VK_SUCCESS) {
-        destroyDrawVertexBuffer();
-        return false;
-    }
-    vkBindBufferMemory(device_, drawVb_, drawVbMemory_, 0);
-    if (vkMapMemory(device_, drawVbMemory_, 0, allocBytes, 0, &drawVbMapped_) != VK_SUCCESS) {
-        destroyDrawVertexBuffer();
-        return false;
-    }
-    drawVbSize_ = allocBytes;
-    return true;
-}
-
-void VulkanRenderer::destroyDrawVertexBuffer() {
-    if (device_ == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(device_);
-    if (drawVbMapped_ && drawVbMemory_) { vkUnmapMemory(device_, drawVbMemory_); drawVbMapped_ = nullptr; }
-    if (drawVb_) { vkDestroyBuffer(device_, drawVb_, nullptr); drawVb_ = VK_NULL_HANDLE; }
-    if (drawVbMemory_) { vkFreeMemory(device_, drawVbMemory_, nullptr); drawVbMemory_ = VK_NULL_HANDLE; }
-    drawVbSize_ = 0;
 }
 
 bool VulkanRenderer::createSwapchain() {
@@ -912,12 +1171,31 @@ bool VulkanRenderer::createSwapchain() {
     if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
         swapchainExtent_ = caps.currentExtent;
     } else {
-        swapchainExtent_.width = static_cast<u32>(std::max(1, ANativeWindow_getWidth(window_)));
-        swapchainExtent_.height = static_cast<u32>(std::max(1, ANativeWindow_getHeight(window_)));
+        const u32 winW = static_cast<u32>(std::max(1, ANativeWindow_getWidth(window_)));
+        const u32 winH = static_cast<u32>(std::max(1, ANativeWindow_getHeight(window_)));
+        swapchainExtent_.width = std::clamp(winW, caps.minImageExtent.width, caps.maxImageExtent.width);
+        swapchainExtent_.height = std::clamp(winH, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
 
     u32 imgCount = std::max(caps.minImageCount, 2u);
     if (caps.maxImageCount > 0) imgCount = std::min(imgCount, caps.maxImageCount);
+
+    VkCompositeAlphaFlagBitsKHR alphaMode = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if (!(caps.supportedCompositeAlpha & alphaMode)) {
+        const VkCompositeAlphaFlagBitsKHR candidates[] = {
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+        };
+        for (auto c : candidates) {
+            if (caps.supportedCompositeAlpha & c) { alphaMode = c; break; }
+        }
+    }
+
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
 
     VkSwapchainCreateInfoKHR swci{};
     swci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -927,10 +1205,10 @@ bool VulkanRenderer::createSwapchain() {
     swci.imageColorSpace = chosen.colorSpace;
     swci.imageExtent = swapchainExtent_;
     swci.imageArrayLayers = 1;
-    swci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    swci.imageUsage = usage;
     swci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     swci.preTransform = caps.currentTransform;
-    swci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    swci.compositeAlpha = alphaMode;
     swci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     swci.clipped = VK_TRUE;
 
@@ -967,16 +1245,24 @@ bool VulkanRenderer::ensureSourceImage(u32 width, u32 height) {
 
     VkMemoryRequirements memReq{};
     vkGetBufferMemoryRequirements(device_, stagingBuffer_, &memReq);
+    u32 memType = findMemoryType(memReq.memoryTypeBits,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    stagingCoherent_ = true;
+    if (memType == UINT32_MAX) {
+        memType = findMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        stagingCoherent_ = false;
+    }
+    if (memType == UINT32_MAX) return false;
+
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = memReq.size;
-    mai.memoryTypeIndex = findMemoryType(memReq.memoryTypeBits,
-                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mai.memoryTypeIndex == UINT32_MAX) return false;
+    mai.memoryTypeIndex = memType;
     if (vkAllocateMemory(device_, &mai, nullptr, &stagingMemory_) != VK_SUCCESS) return false;
     vkBindBufferMemory(device_, stagingBuffer_, stagingMemory_, 0);
-    if (vkMapMemory(device_, stagingMemory_, 0, stagingSize_, 0, &stagingMapped_) != VK_SUCCESS) {
+    if (vkMapMemory(device_, stagingMemory_, 0, VK_WHOLE_SIZE, 0, &stagingMapped_) != VK_SUCCESS) {
         stagingMapped_ = nullptr;
+        return false;
     }
 
     VkImageCreateInfo ici{};
@@ -1014,14 +1300,25 @@ void VulkanRenderer::destroySourceImage() {
     if (stagingMemory_) { vkFreeMemory(device_, stagingMemory_, nullptr); stagingMemory_ = VK_NULL_HANDLE; }
     srcWidth_ = srcHeight_ = 0;
     stagingSize_ = 0;
+    stagingCoherent_ = true;
 }
 
 void VulkanRenderer::destroyVulkan() {
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
-        destroyGuestTexture();
+        batchOpen_ = false;
+        renderPassOpen_ = false;
+        resetBoundBatchStateLocked();
+        for (auto& rb : retiredBuffers_) {
+            if (rb.mapped && rb.memory) vkUnmapMemory(device_, rb.memory);
+            if (rb.buffer) vkDestroyBuffer(device_, rb.buffer, nullptr);
+            if (rb.memory) vkFreeMemory(device_, rb.memory, nullptr);
+        }
+        retiredBuffers_.clear();
+        destroyHostArena(drawVbArena_);
+        destroyHostArena(uploadStagingArena_);
+        destroyGuestTextureCache();
         destroyDefaultTextureResources();
-        destroyDrawVertexBuffer();
         destroyOffscreenTargets();
         destroySourceImage();
         for (auto& [_, p] : graphicsPipelineMap_) {
@@ -1036,7 +1333,7 @@ void VulkanRenderer::destroyVulkan() {
             vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
             descriptorPool_ = VK_NULL_HANDLE;
             defaultTexDescSet_ = VK_NULL_HANDLE;
-            guestTexDescSet_ = VK_NULL_HANDLE;
+            freeGuestDescSets_.clear();
         }
         if (computePipelineLayout_ != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(device_, computePipelineLayout_, nullptr);
@@ -1067,10 +1364,19 @@ void VulkanRenderer::destroyVulkan() {
             pipelineCache_ = VK_NULL_HANDLE;
         }
         destroySwapchain();
-        if (offscreenFence_) { vkDestroyFence(device_, offscreenFence_, nullptr); offscreenFence_ = VK_NULL_HANDLE; }
-        offscreenFencePending_ = false;
+        for (auto& slot : offscreenSlots_) {
+            if (slot.fence) { vkDestroyFence(device_, slot.fence, nullptr); slot.fence = VK_NULL_HANDLE; }
+            slot.cmd = VK_NULL_HANDLE;
+            slot.fencePending = false;
+            slot.fenceUnsignaled = false;
+            slot.serial = 0;
+        }
+        activeSlot_ = 0;
+        nextBatchSerial_ = 1;
+        completedSerial_ = 0;
         defaultTexReady_ = false;
         if (inFlightFence_) { vkDestroyFence(device_, inFlightFence_, nullptr); inFlightFence_ = VK_NULL_HANDLE; }
+        inFlightFenceUnsignaled_ = false;
         if (renderFinishedSem_) { vkDestroySemaphore(device_, renderFinishedSem_, nullptr); renderFinishedSem_ = VK_NULL_HANDLE; }
         if (imageAvailableSem_) { vkDestroySemaphore(device_, imageAvailableSem_, nullptr); imageAvailableSem_ = VK_NULL_HANDLE; }
         if (commandPool_) { vkDestroyCommandPool(device_, commandPool_, nullptr); commandPool_ = VK_NULL_HANDLE; }
@@ -1117,6 +1423,18 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
         return;
     }
 
+    // Flush any batched offscreen draws recorded during this frame before blitting.
+    if (batchOpen_) {
+        bool deviceLost = false;
+        if (!flushOffscreenBatchLocked(&deviceLost) && deviceLost) {
+            VLOGE("Vulkan device lost flushing offscreen batch; switching to software fallback");
+            destroyVulkan();
+            info_.usingFallback = true;
+            presentFallbackSoftware(rgba, width, height);
+            return;
+        }
+    }
+
     if (surfaceDirty_ || swapchain_ == VK_NULL_HANDLE) {
         destroySwapchain();
         if (!createSwapchain()) {
@@ -1141,17 +1459,19 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     const std::size_t frameBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
     if (!useOffscreen && frameBytes > static_cast<std::size_t>(stagingSize_)) return;
 
-    VkResult waitRes = vkWaitForFences(device_, 1, &inFlightFence_, VK_TRUE, kFenceTimeoutNs);
-    if (waitRes == VK_ERROR_DEVICE_LOST) {
-        VLOGE("Vulkan device lost during fence wait; switching to software fallback");
-        destroyVulkan();
-        info_.usingFallback = true;
-        presentFallbackSoftware(rgba, width, height);
-        return;
-    }
-    if (waitRes != VK_SUCCESS) {
-        surfaceDirty_ = true;
-        return;
+    if (!inFlightFenceUnsignaled_) {
+        VkResult waitRes = vkWaitForFences(device_, 1, &inFlightFence_, VK_TRUE, kFenceTimeoutNs);
+        if (waitRes == VK_ERROR_DEVICE_LOST) {
+            VLOGE("Vulkan device lost during fence wait; switching to software fallback");
+            destroyVulkan();
+            info_.usingFallback = true;
+            presentFallbackSoftware(rgba, width, height);
+            return;
+        }
+        if (waitRes != VK_SUCCESS) {
+            surfaceDirty_ = true;
+            return;
+        }
     }
 
     u32 imgIdx = 0;
@@ -1166,17 +1486,29 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
         presentFallbackSoftware(rgba, width, height);
         return;
     }
-    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return;
+    if (acq == VK_SUBOPTIMAL_KHR) {
+        surfaceDirty_ = true;
+    } else if (acq != VK_SUCCESS) {
+        return;
+    }
 
     if (!useOffscreen) {
         std::memcpy(stagingMapped_, rgba, frameBytes);
+        if (!stagingCoherent_) {
+            VkMappedMemoryRange rng{};
+            rng.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            rng.memory = stagingMemory_;
+            rng.offset = 0;
+            rng.size = VK_WHOLE_SIZE;
+            vkFlushMappedMemoryRanges(device_, 1, &rng);
+        }
     }
 
-    vkResetCommandBuffer(commandBuffer_, 0);
+    if (vkResetCommandBuffer(commandBuffer_, 0) != VK_SUCCESS) return;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(commandBuffer_, &bi);
+    if (vkBeginCommandBuffer(commandBuffer_, &bi) != VK_SUCCESS) return;
 
     VkImage blitSrc = useOffscreen ? offscreenColorImage_ : srcImage_;
     u32 blitW = useOffscreen ? offscreenW_ : width;
@@ -1260,10 +1592,10 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     i32 dstW = static_cast<i32>(swapchainExtent_.width);
     i32 dstH = static_cast<i32>(swapchainExtent_.height);
     if (dstAspect > srcAspect) {
-        dstW = static_cast<i32>(swapchainExtent_.height * srcAspect);
+        dstW = std::max(1, static_cast<i32>(swapchainExtent_.height * srcAspect));
         dstX = (static_cast<i32>(swapchainExtent_.width) - dstW) / 2;
     } else {
-        dstH = static_cast<i32>(swapchainExtent_.width / srcAspect);
+        dstH = std::max(1, static_cast<i32>(swapchainExtent_.width / srcAspect));
         dstY = (static_cast<i32>(swapchainExtent_.height) - dstH) / 2;
     }
 
@@ -1290,8 +1622,6 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
         restore.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &restore);
-        offscreenClearedThisFrame_ = false;
-        offscreenHasContent_ = false;
     }
 
     VkImageMemoryBarrier presBar{};
@@ -1307,7 +1637,12 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &presBar);
 
-    vkEndCommandBuffer(commandBuffer_);
+    if (vkEndCommandBuffer(commandBuffer_) != VK_SUCCESS) return;
+
+    if (!inFlightFenceUnsignaled_) {
+        if (vkResetFences(device_, 1, &inFlightFence_) != VK_SUCCESS) return;
+        inFlightFenceUnsignaled_ = true;
+    }
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{};
@@ -1319,13 +1654,19 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     si.pCommandBuffers = &commandBuffer_;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &renderFinishedSem_;
-    vkResetFences(device_, 1, &inFlightFence_);
-    if (vkQueueSubmit(graphicsQueue_, 1, &si, inFlightFence_) != VK_SUCCESS) {
-        VLOGE("vkQueueSubmit failed; switching to software fallback to prevent fence deadlock");
+    VkResult subRes = vkQueueSubmit(graphicsQueue_, 1, &si, inFlightFence_);
+    if (subRes != VK_SUCCESS) {
+        VLOGE("vkQueueSubmit failed (res=%d); switching to software fallback to prevent fence deadlock",
+              static_cast<int>(subRes));
         destroyVulkan();
         info_.usingFallback = true;
         presentFallbackSoftware(rgba, width, height);
         return;
+    }
+    inFlightFenceUnsignaled_ = false;
+    if (useOffscreen) {
+        offscreenClearedThisFrame_ = false;
+        offscreenHasContent_ = false;
     }
 
     VkPresentInfoKHR pi{};
@@ -1394,7 +1735,14 @@ void VulkanRenderer::clearPipelines() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(device_);
-        offscreenFencePending_ = false;
+        batchOpen_ = false;
+        renderPassOpen_ = false;
+        resetBoundBatchStateLocked();
+        for (auto& slot : offscreenSlots_) {
+            slot.fencePending = false;
+            slot.fenceUnsignaled = false;
+        }
+        inFlightFenceUnsignaled_ = false;
         for (auto& [_, p] : graphicsPipelineMap_) {
             if (p != VK_NULL_HANDLE) vkDestroyPipeline(device_, p, nullptr);
         }
@@ -1433,7 +1781,8 @@ bool VulkanRenderer::compileGraphicsPipelineKeyed(u64 keyHash, u32 blendMode, u3
                                                   const std::vector<u32>& psSpirv) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (device_ == VK_NULL_HANDLE || offscreenRenderPass_ == VK_NULL_HANDLE ||
-        defaultPipelineLayout_ == VK_NULL_HANDLE || vsSpirv.empty() || psSpirv.empty()) {
+        defaultPipelineLayout_ == VK_NULL_HANDLE || vsSpirv.size() < 5 || psSpirv.size() < 5 ||
+        vsSpirv[0] != kSpirvMagic || psSpirv[0] != kSpirvMagic) {
         return false;
     }
     if (graphicsPipelineMap_.find(keyHash) != graphicsPipelineMap_.end()) {
@@ -1470,7 +1819,7 @@ bool VulkanRenderer::compileGraphicsPipelineKeyed(u64 keyHash, u32 blendMode, u3
 
     VkVertexInputBindingDescription vBinding{};
     vBinding.binding = 0;
-    vBinding.stride = sizeof(f32) * 8;
+    vBinding.stride = static_cast<u32>(kVertexStrideBytes);
     vBinding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
     VkVertexInputAttributeDescription vAttrs[2]{};
@@ -1494,6 +1843,7 @@ bool VulkanRenderer::compileGraphicsPipelineKeyed(u64 keyHash, u32 blendMode, u3
     VkPipelineInputAssemblyStateCreateInfo ia{};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ia.topology = topo;
+    ia.primitiveRestartEnable = VK_FALSE;
 
     VkPipelineViewportStateCreateInfo vp{};
     vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -1585,7 +1935,8 @@ bool VulkanRenderer::compileGraphicsPipelineKeyed(u64 keyHash, u32 blendMode, u3
 
 bool VulkanRenderer::compileComputePipeline(u64 csHash, const std::vector<u32>& csSpirv) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (device_ == VK_NULL_HANDLE || computePipelineLayout_ == VK_NULL_HANDLE || csSpirv.empty()) {
+    if (device_ == VK_NULL_HANDLE || computePipelineLayout_ == VK_NULL_HANDLE ||
+        csSpirv.size() < 5 || csSpirv[0] != kSpirvMagic) {
         return false;
     }
     if (computePipelineMap_.find(csHash) != computePipelineMap_.end()) {
@@ -1638,83 +1989,76 @@ bool VulkanRenderer::submitOffscreenDraw(u64 keyHash, const f32* vertices8, u32 
     const u32 targetH = std::clamp(height, 64u, 1080u);
     if (!createOffscreenTargets(targetW, targetH)) return false;
 
-    const VkDeviceSize vbBytes = static_cast<VkDeviceSize>(vertexCount) * sizeof(f32) * 8u;
-    if (vbBytes > 16ULL * 1024ULL * 1024ULL) return false;
-    if (!ensureDrawVertexBuffer(vbBytes)) return false;
+    const VkDeviceSize vbBytes = static_cast<VkDeviceSize>(vertexCount) * kVertexStrideBytes;
+    if (vbBytes > kMaxDrawVbArenaBytes / kOffscreenSlots) return false;
 
-    if (offscreenFencePending_) {
-        VkResult wr = vkWaitForFences(device_, 1, &offscreenFence_, VK_TRUE, kFenceTimeoutNs);
-        if (wr != VK_SUCCESS) {
-            VLOGW("submitOffscreenDraw: offscreen fence wait failed (res=%d); skipping draw",
-                  static_cast<int>(wr));
-            return false;
-        }
-        offscreenFencePending_ = false;
-    }
-
-    bool useGuestTex = false;
-    if (texRgba && texW > 0 && texH > 0) {
-        useGuestTex = ensureGuestTexture(texRgba, texW, texH, texHash);
-        if (offscreenFencePending_) {
-            // ensureGuestTexture's upload wait timed out or failed; skip draw to avoid a second wait or in-flight reset.
-            return false;
-        }
-    }
-    VkDescriptorSet activeSet = useGuestTex ? guestTexDescSet_ : (defaultTexReady_ ? defaultTexDescSet_ : VK_NULL_HANDLE);
-    if (activeSet == VK_NULL_HANDLE) return false;
-    std::memcpy(drawVbMapped_, vertices8, static_cast<std::size_t>(vbBytes));
-
-    vkResetCommandBuffer(offscreenCmdBuffer_, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(offscreenCmdBuffer_, &bi);
-
-    VkClearValue clears[2]{};
-    clears[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
-    clears[1].depthStencil = {1.0f, 0u};
-
-    VkRenderPassBeginInfo rpbi{};
-    rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rpbi.renderPass = offscreenClearedThisFrame_ ? offscreenRenderPass_ : offscreenClearRenderPass_;
-    rpbi.framebuffer = offscreenFramebuffer_;
-    rpbi.renderArea = {{0, 0}, {targetW, targetH}};
-    rpbi.clearValueCount = 2;
-    rpbi.pClearValues = clears;
-    vkCmdBeginRenderPass(offscreenCmdBuffer_, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-
-    vkCmdBindPipeline(offscreenCmdBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, it->second);
-    vkCmdBindDescriptorSets(offscreenCmdBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            defaultPipelineLayout_, 0, 1, &activeSet, 0, nullptr);
-
-    VkViewport vp{};
-    vp.x = 0.0f;
-    vp.y = 0.0f;
-    vp.width = static_cast<f32>(targetW);
-    vp.height = static_cast<f32>(targetH);
-    vp.minDepth = 0.0f;
-    vp.maxDepth = 1.0f;
-    vkCmdSetViewport(offscreenCmdBuffer_, 0, 1, &vp);
-
-    VkRect2D sc{{0, 0}, {targetW, targetH}};
-    vkCmdSetScissor(offscreenCmdBuffer_, 0, 1, &sc);
-
-    VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(offscreenCmdBuffer_, 0, 1, &drawVb_, &offset);
-    vkCmdDraw(offscreenCmdBuffer_, vertexCount, 1, 0, 0);
-    vkCmdEndRenderPass(offscreenCmdBuffer_);
-    if (vkEndCommandBuffer(offscreenCmdBuffer_) != VK_SUCCESS) return false;
-
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &offscreenCmdBuffer_;
-    vkResetFences(device_, 1, &offscreenFence_);
-    if (vkQueueSubmit(graphicsQueue_, 1, &si, offscreenFence_) != VK_SUCCESS) {
+    bool deviceLost = false;
+    if (!ensureHostArena(drawVbArena_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                         vbBytes, kDefaultDrawVbArenaBytes, kMaxDrawVbArenaBytes)) {
         return false;
     }
-    offscreenFencePending_ = true;
-    offscreenClearedThisFrame_ = true;
+    if (!ensureBatchOpenLocked(targetW, targetH, &deviceLost)) {
+        if (deviceLost) { destroyVulkan(); info_.usingFallback = true; }
+        return false;
+    }
+
+    // Reserve aligned slice inside active slot's vertex ring arena (never overwrites in-flight slot).
+    VkDeviceSize vbCursor = alignUpSize(drawVbArena_.slotCursor[activeSlot_], vertexAlign_);
+    if (vbCursor + vbBytes > drawVbArena_.slotCap()) {
+        if (!advanceToNextSlotLocked(targetW, targetH, &deviceLost)) {
+            if (deviceLost) { destroyVulkan(); info_.usingFallback = true; }
+            return false;
+        }
+        vbCursor = 0;
+    }
+
+    // Resolve cached guest texture descriptor (only breaks render pass on a cold cache miss).
+    VkDescriptorSet activeSet = defaultTexReady_ ? defaultTexDescSet_ : VK_NULL_HANDLE;
+    if (texRgba && texW > 0 && texH > 0) {
+        VkDescriptorSet gSet = getOrUploadGuestTextureLocked(texRgba, texW, texH, texHash, filterLinear_, &deviceLost);
+        if (deviceLost) {
+            destroyVulkan();
+            info_.usingFallback = true;
+            return false;
+        }
+        if (gSet != VK_NULL_HANDLE) activeSet = gSet;
+    }
+    if (activeSet == VK_NULL_HANDLE) return false;
+
+    // Recompute cursor in case texture upload rotated slots (safe: drawVbArena_.slotCursor[activeSlot_] was reset to 0).
+    vbCursor = alignUpSize(drawVbArena_.slotCursor[activeSlot_], vertexAlign_);
+    if (vbCursor + vbBytes > drawVbArena_.slotCap()) {
+        if (!advanceToNextSlotLocked(targetW, targetH, &deviceLost)) {
+            if (deviceLost) { destroyVulkan(); info_.usingFallback = true; }
+            return false;
+        }
+        vbCursor = 0;
+    }
+
+    const VkDeviceSize vbOffset = drawVbArena_.slotBase(activeSlot_) + vbCursor;
+    std::memcpy(static_cast<u8*>(drawVbArena_.mapped) + vbOffset, vertices8, static_cast<std::size_t>(vbBytes));
+    drawVbArena_.slotCursor[activeSlot_] = vbCursor + vbBytes;
+
+    ensureRenderPassOpenLocked(targetW, targetH);
+    VkCommandBuffer cmd = offscreenSlots_[activeSlot_].cmd;
+
+    if (boundPipeline_ != it->second) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, it->second);
+        boundPipeline_ = it->second;
+    }
+    if (boundDescSet_ != activeSet) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                defaultPipelineLayout_, 0, 1, &activeSet, 0, nullptr);
+        boundDescSet_ = activeSet;
+    }
+    if (boundVb_ != drawVbArena_.buffer) {
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &drawVbArena_.buffer, &zero);
+        boundVb_ = drawVbArena_.buffer;
+    }
+    const u32 firstVertex = static_cast<u32>(vbOffset / kVertexStrideBytes);
+    vkCmdDraw(cmd, vertexCount, 1, firstVertex, 0);
+
     offscreenHasContent_ = true;
     info_.offscreenActive = true;
     info_.offscreenDraws++;

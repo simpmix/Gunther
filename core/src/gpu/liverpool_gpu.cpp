@@ -31,31 +31,38 @@ inline void fastClearDepth1(f32* dst, std::size_t count) {
     simd::clearDepthOne(dst, count);
 }
 
+// Fast exact integer divide-by-255 rounding: (x + 128 + ((x + 128) >> 8)) >> 8 == round(x / 255)
+inline u32 div255(u32 x) {
+    x += 128u;
+    return (x + (x >> 8)) >> 8;
+}
+
 // Fast integer pixel blend helper: mode 0=opaque, 1=alpha blend, 2=additive
 inline u32 blendPixel(u32 dst, u32 src, u32 mode) {
     if (mode == 0) return src | 0xFF000000u;
     const u32 sa = (src >> 24) & 0xFFu;
     if (mode == 2) {
-        u32 r = std::min(255u, (dst & 0xFFu) + (((src & 0xFFu) * sa + 127u) >> 8));
-        u32 g = std::min(255u, ((dst >> 8) & 0xFFu) + ((((src >> 8) & 0xFFu) * sa + 127u) >> 8));
-        u32 b = std::min(255u, ((dst >> 16) & 0xFFu) + ((((src >> 16) & 0xFFu) * sa + 127u) >> 8));
+        if (sa == 0u) return dst;
+        u32 r = std::min(255u, (dst & 0xFFu) + div255((src & 0xFFu) * sa));
+        u32 g = std::min(255u, ((dst >> 8) & 0xFFu) + div255(((src >> 8) & 0xFFu) * sa));
+        u32 b = std::min(255u, ((dst >> 16) & 0xFFu) + div255(((src >> 16) & 0xFFu) * sa));
         return r | (g << 8) | (b << 16) | 0xFF000000u;
     }
     if (sa == 255u) return src | 0xFF000000u;
     if (sa == 0u) return dst;
     const u32 inv = 255u - sa;
-    u32 r = ((src & 0xFFu) * sa + (dst & 0xFFu) * inv + 127u) >> 8;
-    u32 g = (((src >> 8) & 0xFFu) * sa + ((dst >> 8) & 0xFFu) * inv + 127u) >> 8;
-    u32 b = (((src >> 16) & 0xFFu) * sa + ((dst >> 16) & 0xFFu) * inv + 127u) >> 8;
+    u32 r = div255((src & 0xFFu) * sa + (dst & 0xFFu) * inv);
+    u32 g = div255(((src >> 8) & 0xFFu) * sa + ((dst >> 8) & 0xFFu) * inv);
+    u32 b = div255(((src >> 16) & 0xFFu) * sa + ((dst >> 16) & 0xFFu) * inv);
     return r | (g << 8) | (b << 16) | 0xFF000000u;
 }
 
 inline u32 modulateColor(u32 tex, u32 tint) {
     if (tint == 0xFFFFFFFFu) return tex;
-    u32 r = ((tex & 0xFFu) * (tint & 0xFFu) + 127u) >> 8;
-    u32 g = (((tex >> 8) & 0xFFu) * ((tint >> 8) & 0xFFu) + 127u) >> 8;
-    u32 b = (((tex >> 16) & 0xFFu) * ((tint >> 16) & 0xFFu) + 127u) >> 8;
-    u32 a = (((tex >> 24) & 0xFFu) * ((tint >> 24) & 0xFFu) + 127u) >> 8;
+    u32 r = div255((tex & 0xFFu) * (tint & 0xFFu));
+    u32 g = div255(((tex >> 8) & 0xFFu) * ((tint >> 8) & 0xFFu));
+    u32 b = div255(((tex >> 16) & 0xFFu) * ((tint >> 16) & 0xFFu));
+    u32 a = div255(((tex >> 24) & 0xFFu) * ((tint >> 24) & 0xFFu));
     return r | (g << 8) | (b << 16) | (a << 24);
 }
 
@@ -80,6 +87,8 @@ void LiverpoolGpu::reset() {
     stats_.fbHeight = fbHeight_;
     fastFillU32(backBuffer_.data(), backBuffer_.size(), 0xFF1A120Bu);
     fastClearDepth1(depthBuffer_.data(), depthBuffer_.size());
+    backBufferClean_ = true;
+    cleanColor_ = 0xFF1A120Bu;
     swapToFrontLocked();
 }
 
@@ -95,6 +104,8 @@ void LiverpoolGpu::resizeFramebuffer(u32 width, u32 height) {
     frontHeight_ = fbHeight_;
     stats_.fbWidth = fbWidth_;
     stats_.fbHeight = fbHeight_;
+    backBufferClean_ = true;
+    cleanColor_ = 0xFF1A120Bu;
 }
 
 i32 LiverpoolGpu::registerBuffer(i32 index, VAddr addr, u32 width, u32 height, u32 pitch, u32 pixelFormat) {
@@ -110,8 +121,12 @@ i32 LiverpoolGpu::registerBuffer(i32 index, VAddr addr, u32 width, u32 height, u
 
 void LiverpoolGpu::clearFramebuffer(u32 rgbaColor) {
     std::lock_guard<std::mutex> lock(mutex_);
-    fastFillU32(backBuffer_.data(), backBuffer_.size(), rgbaColor);
-    fastClearDepth1(depthBuffer_.data(), depthBuffer_.size());
+    if (!backBufferClean_ || cleanColor_ != rgbaColor) {
+        fastFillU32(backBuffer_.data(), backBuffer_.size(), rgbaColor);
+        fastClearDepth1(depthBuffer_.data(), depthBuffer_.size());
+        backBufferClean_ = true;
+        cleanColor_ = rgbaColor;
+    }
     stats_.clearOps++;
     stats_.lastClearColor = rgbaColor;
 }
@@ -184,8 +199,12 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                     (reg + count - 1) > LiverpoolReg::CB_COLOR0_CLEAR_WORD0) {
                     u32 clearColor = contextRegs_[LiverpoolReg::CB_COLOR0_CLEAR_WORD0];
                     if ((clearColor & 0xFF000000u) == 0) clearColor |= 0xFF000000u;
-                    fastFillU32(backBuffer_.data(), backBuffer_.size(), clearColor);
-                    fastClearDepth1(depthBuffer_.data(), depthBuffer_.size());
+                    if (!backBufferClean_ || cleanColor_ != clearColor) {
+                        fastFillU32(backBuffer_.data(), backBuffer_.size(), clearColor);
+                        fastClearDepth1(depthBuffer_.data(), depthBuffer_.size());
+                        backBufferClean_ = true;
+                        cleanColor_ = clearColor;
+                    }
                     stats_.clearOps++;
                     stats_.lastClearColor = clearColor;
                 }
@@ -286,39 +305,15 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                     if (prim == 0) prim = contextRegs_[LiverpoolReg::VGT_PRIMITIVE_TYPE];
                     if (prim == 0) prim = 4u;
                     if (backend_) {
-                        VAddr vsAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_VS]) |
-                                       (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_VS]) << 32);
-                        VAddr psAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_PS]) |
-                                       (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_PS]) << 32);
-                        if (vsAddr != 0 && psAddr != 0) {
-                            gpu::DrawCallState d{};
-                            d.vertexOrIndexCount = indexCount;
-                            d.instanceCount = numInstances_;
-                            d.primitiveType = prim;
-                            d.indexed = true;
-                            d.index32 = is32;
-                            d.indexAddr = indexAddr;
-                            d.vsPgmAddr = vsAddr;
-                            d.psPgmAddr = psAddr;
-                            d.colorTargetBase = static_cast<VAddr>(contextRegs_[LiverpoolReg::CB_COLOR0_BASE]) << 8;
-                            d.blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;
-                            d.depthControl = contextRegs_[LiverpoolReg::DB_DEPTH_CONTROL];
-                            d.cullMode = contextRegs_[LiverpoolReg::PA_SU_SC_MODE_CNTL] & 7u;
-                            d.viewportWidth = fbWidth_;
-                            d.viewportHeight = fbHeight_;
-                            d.vertices = vertexScratch_.data();
-                            d.vertexCount = static_cast<u32>(vertexScratch_.size());
-                            d.indexData = indexScratch_.data();
-                            d.indexCount = indexCount;
-                            gcn::ImageResourceDesc t0{};
-                            for (u32 w = 0; w < 8u; ++w) t0.words[w] = shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_PS0 + w];
-                            if (t0.valid() && t0.width() <= 2048u && t0.height() <= 2048u &&
-                                gcn::classifyImageFormat(t0.dataFormat(), t0.numFormat()) != gcn::GcnPixelFormat::Unknown) {
-                                d.textures[0] = t0;
-                            }
+                        gpu::DrawCallState d{};
+                        populateBackendDrawLocked(d, indexCount, prim, true, is32, indexAddr,
+                                                  vertexScratch_.data(), static_cast<u32>(vertexScratch_.size()),
+                                                  indexScratch_.data(), indexCount);
+                        if (d.vsPgmAddr != 0 && d.psPgmAddr != 0) {
                             backend_->executeDraw(d);
                         }
                     }
+                    backBufferClean_ = false;
                     const GpuVertex* verts = vertexScratch_.data();
                     const u32 vc = static_cast<u32>(vertexScratch_.size());
                     if (prim == 1u) {
@@ -477,12 +472,13 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                         for (i32 y = y0; y <= y1; ++y) {
                             fastFillU32(backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_ + static_cast<std::size_t>(x0), span, opaque);
                         }
-                    } else {
+                    } else if (((col >> 24) & 0xFFu) != 0u) {
                         for (i32 y = y0; y <= y1; ++y) {
                             u32* dst = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_ + static_cast<std::size_t>(x0);
                             for (u32 x = 0; x < span; ++x) dst[x] = blendPixel(dst[x], col, blendMode);
                         }
                     }
+                    backBufferClean_ = false;
                     stats_.primitivesDrawn += 2;
                     stats_.drawCalls++;
                 }
@@ -502,69 +498,120 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                 u32 u1 = payload[9] & 0xFFFFu, v1 = (payload[9] >> 16) & 0xFFFFu;
                 u32 tint = payload[10];
                 u32 flags = payload[11];
-                if (texAddr == 0 || texW == 0 || texH == 0 || texW > 1024 || texH > 1024 || fw <= 0.0f || fh <= 0.0f) break;
+                if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fw) || !std::isfinite(fh) ||
+                    texAddr == 0 || texW == 0 || texH == 0 || texW > 1024 || texH > 1024 || fw <= 0.0f || fh <= 0.0f) {
+                    break;
+                }
+                u0 = std::min(u0, texW - 1u);
+                v0 = std::min(v0, texH - 1u);
                 if (u1 == 0) u1 = texW;
                 if (v1 == 0) v1 = texH;
+                u1 = std::clamp(u1, u0 + 1u, texW);
+                v1 = std::clamp(v1, v0 + 1u, texH);
+
+                f32 sx = (flags & 1u) ? (static_cast<f32>(fbWidth_) / 640.0f) : 1.0f;
+                f32 sy = (flags & 1u) ? (static_cast<f32>(fbHeight_) / 360.0f) : 1.0f;
+                i32 x0 = static_cast<i32>(std::clamp(std::floor(fx * sx), -16384.0f, 16384.0f));
+                i32 y0 = static_cast<i32>(std::clamp(std::floor(fy * sy), -16384.0f, 16384.0f));
+                i32 x1 = static_cast<i32>(std::clamp(std::ceil((fx + fw) * sx), -16384.0f, 16384.0f));
+                i32 y1 = static_cast<i32>(std::clamp(std::ceil((fy + fh) * sy), -16384.0f, 16384.0f));
+                i32 dx = std::max(1, x1 - x0), dy = std::max(1, y1 - y0);
+                i32 scMinX = 0, scMinY = 0, scMaxX = static_cast<i32>(fbWidth_) - 1, scMaxY = static_cast<i32>(fbHeight_) - 1;
+                computeScissorLocked(scMinX, scMinY, scMaxX, scMaxY);
+                const i32 xStart = std::max(x0, scMinX);
+                const i32 xEnd   = std::min(x1 - 1, scMaxX);
+                const i32 yStart = std::max(y0, scMinY);
+                const i32 yEnd   = std::min(y1 - 1, scMaxY);
+                // Early-out before reading guest RAM for fully clipped sprites
+                if (xStart > xEnd || yStart > yEnd) break;
+
                 std::size_t texBytes = static_cast<std::size_t>(texW) * texH * 4u;
                 rowScratch_.resize(static_cast<std::size_t>(texW) * texH);
                 if (!mem_.readBytes(texAddr, rowScratch_.data(), texBytes)) break;
 
-                f32 sx = (flags & 1u) ? (static_cast<f32>(fbWidth_) / 640.0f) : 1.0f;
-                f32 sy = (flags & 1u) ? (static_cast<f32>(fbHeight_) / 360.0f) : 1.0f;
-                i32 x0 = static_cast<i32>(std::floor(fx * sx));
-                i32 y0 = static_cast<i32>(std::floor(fy * sy));
-                i32 x1 = static_cast<i32>(std::ceil((fx + fw) * sx));
-                i32 y1 = static_cast<i32>(std::ceil((fy + fh) * sy));
-                i32 dx = std::max(1, x1 - x0), dy = std::max(1, y1 - y0);
-                i32 scMinX = 0, scMinY = 0, scMaxX = static_cast<i32>(fbWidth_) - 1, scMaxY = static_cast<i32>(fbHeight_) - 1;
-                computeScissorLocked(scMinX, scMinY, scMaxX, scMaxY);
                 const u32 blendMode = (flags & 4u) ? 2u : ((flags & 2u) ? 1u : (contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u));
                 const bool bilinear = (flags & 8u) != 0;
-                const u32 srcW = u1 > u0 ? (u1 - u0) : 1u;
-                const u32 srcH = v1 > v0 ? (v1 - v0) : 1u;
-                const u32* tex = rowScratch_.data();
+                const bool noTint = (tint == 0xFFFFFFFFu);
+                const u32 srcW = u1 - u0;
+                const u32 srcH = v1 - v0;
+                const u32* __restrict tex = rowScratch_.data();
 
-                auto sampleBilinear = [&](f32 fu, f32 fv) -> u32 {
-                    fu = std::clamp(fu, static_cast<f32>(u0), static_cast<f32>(std::min(texW - 1, u1 > 0 ? u1 - 1 : 0)));
-                    fv = std::clamp(fv, static_cast<f32>(v0), static_cast<f32>(std::min(texH - 1, v1 > 0 ? v1 - 1 : 0)));
-                    u32 ix0 = static_cast<u32>(fu), iy0 = static_cast<u32>(fv);
-                    u32 ix1 = std::min(texW - 1, ix0 + 1u), iy1 = std::min(texH - 1, iy0 + 1u);
-                    f32 fx = fu - static_cast<f32>(ix0), fy = fv - static_cast<f32>(iy0);
-                    u32 c00 = tex[static_cast<std::size_t>(iy0) * texW + ix0];
-                    u32 c10 = tex[static_cast<std::size_t>(iy0) * texW + ix1];
-                    u32 c01 = tex[static_cast<std::size_t>(iy1) * texW + ix0];
-                    u32 c11 = tex[static_cast<std::size_t>(iy1) * texW + ix1];
-                    auto ch = [&](int sh) -> u32 {
-                        f32 v00 = static_cast<f32>((c00 >> sh) & 0xFFu);
-                        f32 v10 = static_cast<f32>((c10 >> sh) & 0xFFu);
-                        f32 v01 = static_cast<f32>((c01 >> sh) & 0xFFu);
-                        f32 v11 = static_cast<f32>((c11 >> sh) & 0xFFu);
-                        f32 top = v00 + (v10 - v00) * fx;
-                        f32 bot = v01 + (v11 - v01) * fx;
-                        return static_cast<u32>(std::clamp(top + (bot - top) * fy, 0.0f, 255.0f));
-                    };
-                    return ch(0) | (ch(8) << 8) | (ch(16) << 16) | (ch(24) << 24);
-                };
-
-                for (i32 y = std::max(y0, scMinY); y <= std::min(y1 - 1, scMaxY); ++y) {
-                    u32 ty = std::min(texH - 1, v0 + static_cast<u32>(((y - y0) * static_cast<i32>(srcH)) / dy));
-                    f32 fv = static_cast<f32>(v0) + (static_cast<f32>(y - y0) + 0.5f) * static_cast<f32>(srcH) / static_cast<f32>(dy) - 0.5f;
-                    const u32* trow = tex + static_cast<std::size_t>(ty) * texW;
-                    u32* fbRow = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
-                    for (i32 x = std::max(x0, scMinX); x <= std::min(x1 - 1, scMaxX); ++x) {
-                        u32 rawTex;
-                        if (bilinear) {
-                            f32 fu = static_cast<f32>(u0) + (static_cast<f32>(x - x0) + 0.5f) * static_cast<f32>(srcW) / static_cast<f32>(dx) - 0.5f;
-                            rawTex = sampleBilinear(fu, fv);
+                if (!bilinear) {
+                    // 16.16 fixed-point stepping eliminates per-pixel integer divisions.
+                    const u32 uStep = static_cast<u32>((static_cast<u64>(srcW) << 16) / static_cast<u64>(dx));
+                    const u32 vStep = static_cast<u32>((static_cast<u64>(srcH) << 16) / static_cast<u64>(dy));
+                    const u32 maxU = u1 - 1u;
+                    const u32 maxV = v1 - 1u;
+                    u32 vAcc = (v0 << 16) + static_cast<u32>(yStart - y0) * vStep;
+                    const u32 uInit = (u0 << 16) + static_cast<u32>(xStart - x0) * uStep;
+                    for (i32 y = yStart; y <= yEnd; ++y) {
+                        const u32 ty = std::min(maxV, vAcc >> 16);
+                        const u32* __restrict trow = tex + static_cast<std::size_t>(ty) * texW;
+                        u32* __restrict fbRow = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
+                        u32 uAcc = uInit;
+                        if (noTint && blendMode == 0u) {
+                            for (i32 x = xStart; x <= xEnd; ++x) {
+                                const u32 sample = trow[std::min(maxU, uAcc >> 16)];
+                                uAcc += uStep;
+                                if (sample >> 24) fbRow[x] = sample | 0xFF000000u;
+                            }
+                        } else if (noTint) {
+                            for (i32 x = xStart; x <= xEnd; ++x) {
+                                const u32 sample = trow[std::min(maxU, uAcc >> 16)];
+                                uAcc += uStep;
+                                if (sample >> 24) fbRow[x] = blendPixel(fbRow[x], sample, blendMode);
+                            }
                         } else {
-                            u32 tx = std::min(texW - 1, u0 + static_cast<u32>(((x - x0) * static_cast<i32>(srcW)) / dx));
-                            rawTex = trow[tx];
+                            for (i32 x = xStart; x <= xEnd; ++x) {
+                                const u32 rawTex = trow[std::min(maxU, uAcc >> 16)];
+                                uAcc += uStep;
+                                const u32 sample = modulateColor(rawTex, tint);
+                                if (sample >> 24) fbRow[x] = blendPixel(fbRow[x], sample, blendMode);
+                            }
                         }
-                        u32 sample = modulateColor(rawTex, tint);
-                        if (((sample >> 24) & 0xFFu) == 0) continue;
-                        fbRow[x] = blendPixel(fbRow[x], sample, blendMode);
+                        vAcc += vStep;
+                    }
+                } else {
+                    const f32 invDx = static_cast<f32>(srcW) / static_cast<f32>(dx);
+                    const f32 invDy = static_cast<f32>(srcH) / static_cast<f32>(dy);
+                    const f32 minU = static_cast<f32>(u0);
+                    const f32 maxUf = static_cast<f32>(u1 - 1u);
+                    const f32 minV = static_cast<f32>(v0);
+                    const f32 maxVf = static_cast<f32>(v1 - 1u);
+                    f32 fv = minV + (static_cast<f32>(yStart - y0) + 0.5f) * invDy - 0.5f;
+                    const f32 fuStart = minU + (static_cast<f32>(xStart - x0) + 0.5f) * invDx - 0.5f;
+                    for (i32 y = yStart; y <= yEnd; ++y) {
+                        const f32 cv = std::clamp(fv, minV, maxVf);
+                        const u32 iy0 = static_cast<u32>(cv);
+                        const u32 iy1 = std::min(texH - 1u, iy0 + 1u);
+                        const u32 wy = static_cast<u32>((cv - static_cast<f32>(iy0)) * 256.0f + 0.5f);
+                        const u32 invWy = 256u - wy;
+                        const u32* __restrict row0 = tex + static_cast<std::size_t>(iy0) * texW;
+                        const u32* __restrict row1 = tex + static_cast<std::size_t>(iy1) * texW;
+                        u32* __restrict fbRow = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
+                        f32 fu = fuStart;
+                        for (i32 x = xStart; x <= xEnd; ++x) {
+                            const f32 cu = std::clamp(fu, minU, maxUf);
+                            const u32 ix0 = static_cast<u32>(cu);
+                            const u32 ix1 = std::min(texW - 1u, ix0 + 1u);
+                            const u32 wx = static_cast<u32>((cu - static_cast<f32>(ix0)) * 256.0f + 0.5f);
+                            const u32 invWx = 256u - wx;
+                            const u32 c00 = row0[ix0], c10 = row0[ix1];
+                            const u32 c01 = row1[ix0], c11 = row1[ix1];
+                            auto lerpCh = [&](int sh) -> u32 {
+                                const u32 top = ((c00 >> sh) & 0xFFu) * invWx + ((c10 >> sh) & 0xFFu) * wx;
+                                const u32 bot = ((c01 >> sh) & 0xFFu) * invWx + ((c11 >> sh) & 0xFFu) * wx;
+                                return (top * invWy + bot * wy + 32768u) >> 16;
+                            };
+                            const u32 rawTex = lerpCh(0) | (lerpCh(8) << 8) | (lerpCh(16) << 16) | (lerpCh(24) << 24);
+                            fu += invDx;
+                            const u32 sample = noTint ? rawTex : modulateColor(rawTex, tint);
+                            if (sample >> 24) fbRow[x] = blendPixel(fbRow[x], sample, blendMode);
+                        }
+                        fv += invDy;
                     }
                 }
+                backBufferClean_ = false;
                 stats_.primitivesDrawn += 2;
                 stats_.drawCalls++;
             }
@@ -589,6 +636,39 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
     }
 }
 
+void LiverpoolGpu::populateBackendDrawLocked(gpu::DrawCallState& d, u32 vertexOrIndexCount, u32 prim,
+                                             bool indexed, bool index32, VAddr indexAddr,
+                                             const GpuVertex* verts, u32 vertexCount,
+                                             const u8* indexData, u32 indexCount) const {
+    d.vsPgmAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_VS]) |
+                  (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_VS]) << 32);
+    d.psPgmAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_PS]) |
+                  (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_PS]) << 32);
+    if (d.vsPgmAddr == 0 || d.psPgmAddr == 0) return;
+    d.vertexOrIndexCount = vertexOrIndexCount;
+    d.instanceCount = numInstances_;
+    d.primitiveType = prim;
+    d.indexed = indexed;
+    d.index32 = index32;
+    d.indexAddr = indexAddr;
+    d.colorTargetBase = static_cast<VAddr>(contextRegs_[LiverpoolReg::CB_COLOR0_BASE]) << 8;
+    d.blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;
+    d.depthControl = contextRegs_[LiverpoolReg::DB_DEPTH_CONTROL];
+    d.cullMode = contextRegs_[LiverpoolReg::PA_SU_SC_MODE_CNTL] & 7u;
+    d.viewportWidth = fbWidth_;
+    d.viewportHeight = fbHeight_;
+    d.vertices = verts;
+    d.vertexCount = vertexCount;
+    d.indexData = indexData;
+    d.indexCount = indexCount;
+    gcn::ImageResourceDesc t0{};
+    for (u32 w = 0; w < 8u; ++w) t0.words[w] = shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_PS0 + w];
+    if (t0.valid() && t0.width() <= 2048u && t0.height() <= 2048u &&
+        gcn::classifyImageFormat(t0.dataFormat(), t0.numFormat()) != gcn::GcnPixelFormat::Unknown) {
+        d.textures[0] = t0;
+    }
+}
+
 void LiverpoolGpu::executeDrawAuto(u32 vertexCount, u32 primitiveType) {
     if (vertexCount == 0 || vertexCount > 60000) return;
     // Fetch vertex stream pointer placed in SPI_SHADER_USER_DATA_VS0/1 (LO/HI)
@@ -603,35 +683,14 @@ void LiverpoolGpu::executeDrawAuto(u32 vertexCount, u32 primitiveType) {
     const GpuVertex* verts = vertexScratch_.data();
 
     if (backend_) {
-        VAddr vsAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_VS]) |
-                       (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_VS]) << 32);
-        VAddr psAddr = static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_LO_PS]) |
-                       (static_cast<VAddr>(shRegs_[LiverpoolReg::SPI_SHADER_PGM_HI_PS]) << 32);
-        if (vsAddr != 0 && psAddr != 0) {
-            gpu::DrawCallState d{};
-            d.vertexOrIndexCount = vertexCount;
-            d.instanceCount = numInstances_;
-            d.primitiveType = primitiveType;
-            d.indexed = false;
-            d.vsPgmAddr = vsAddr;
-            d.psPgmAddr = psAddr;
-            d.colorTargetBase = static_cast<VAddr>(contextRegs_[LiverpoolReg::CB_COLOR0_BASE]) << 8;
-            d.blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;
-            d.depthControl = contextRegs_[LiverpoolReg::DB_DEPTH_CONTROL];
-            d.cullMode = contextRegs_[LiverpoolReg::PA_SU_SC_MODE_CNTL] & 7u;
-            d.viewportWidth = fbWidth_;
-            d.viewportHeight = fbHeight_;
-            d.vertices = verts;
-            d.vertexCount = vertexCount;
-            gcn::ImageResourceDesc t0{};
-            for (u32 w = 0; w < 8u; ++w) t0.words[w] = shRegs_[LiverpoolReg::SPI_SHADER_USER_DATA_PS0 + w];
-            if (t0.valid() && t0.width() <= 2048u && t0.height() <= 2048u &&
-                gcn::classifyImageFormat(t0.dataFormat(), t0.numFormat()) != gcn::GcnPixelFormat::Unknown) {
-                d.textures[0] = t0;
-            }
+        gpu::DrawCallState d{};
+        populateBackendDrawLocked(d, vertexCount, primitiveType, false, false, 0,
+                                  verts, vertexCount, nullptr, 0);
+        if (d.vsPgmAddr != 0 && d.psPgmAddr != 0) {
             backend_->executeDraw(d);
         }
     }
+    backBufferClean_ = false;
 
     stats_.drawCalls++;
     if (primitiveType == 1u /* DI_PT_POINTLIST */) {
@@ -692,6 +751,7 @@ void LiverpoolGpu::drawTriangleList(const GpuVertex* verts, u32 vertexCount, boo
         rasterizeTriangle(verts[i], verts[i + 1], verts[i + 2], depthTest);
         stats_.primitivesDrawn++;
     }
+    backBufferClean_ = false;
     stats_.drawCalls++;
 }
 
@@ -702,6 +762,7 @@ void LiverpoolGpu::drawLineList(const GpuVertex* verts, u32 vertexCount) {
         rasterizeLine(verts[i], verts[i + 1]);
         stats_.primitivesDrawn++;
     }
+    backBufferClean_ = false;
     stats_.drawCalls++;
 }
 
@@ -739,6 +800,16 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     if (!std::isfinite(v0.x) || !std::isfinite(v0.y) || !std::isfinite(v0.z) ||
         !std::isfinite(v1.x) || !std::isfinite(v1.y) || !std::isfinite(v1.z) ||
         !std::isfinite(v2.x) || !std::isfinite(v2.y) || !std::isfinite(v2.z)) {
+        return;
+    }
+
+    // Fast frustum rejection in NDC [-1, 1] x [-1, 1] x [0, 1] before screen transform
+    if ((v0.x < -1.0f && v1.x < -1.0f && v2.x < -1.0f) ||
+        (v0.x >  1.0f && v1.x >  1.0f && v2.x >  1.0f) ||
+        (v0.y < -1.0f && v1.y < -1.0f && v2.y < -1.0f) ||
+        (v0.y >  1.0f && v1.y >  1.0f && v2.y >  1.0f) ||
+        (v0.z <  0.0f && v1.z <  0.0f && v2.z <  0.0f) ||
+        (v0.z >  1.0f && v1.z >  1.0f && v2.z >  1.0f)) {
         return;
     }
 
@@ -809,12 +880,14 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
             if (wStart < 0.0f) {
                 f32 shift = std::ceil((-wStart) / dwdx);
                 if (shift > static_cast<f32>(xR - minX + 1)) return false;
-                xL = std::max(xL, minX + static_cast<i32>(shift));
+                if (shift > 0.0f) xL = std::max(xL, minX + static_cast<i32>(shift));
             }
         } else if (dwdx < -1e-8f) {
             if (wStart < 0.0f) return false;
             f32 shift = std::floor((-wStart) / dwdx);
-            xR = std::min(xR, minX + static_cast<i32>(shift));
+            if (shift >= 0.0f && shift < static_cast<f32>(xR - minX)) {
+                xR = std::min(xR, minX + static_cast<i32>(shift));
+            }
         } else if (wStart < 0.0f) {
             return false;
         }
@@ -887,6 +960,44 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     f32 bRow = w0Row * b0 + w1Row * b1 + w2Row * b2;
     f32 aRow = w0Row * a0 + w1Row * a1 + w2Row * a2;
 
+    if (effDepthTest && effDepthWrite && blendMode == 0 && zAlwaysInRange) {
+        for (i32 y = minY; y <= maxY; ++y) {
+            i32 xL = minX, xR = maxX;
+            if (clipEdgeSpan(w0Row, dw0dx, xL, xR) &&
+                clipEdgeSpan(w1Row, dw1dx, xL, xR) &&
+                clipEdgeSpan(w2Row, dw2dx, xL, xR)) {
+                const std::size_t row = static_cast<std::size_t>(y) * fbW;
+                const f32 dx = static_cast<f32>(xL - minX);
+                f32 z = zRow + dx * dzdx;
+                f32 r = rRow + dx * drdx;
+                f32 g = gRow + dx * dgdx;
+                f32 b = bRow + dx * dbdx;
+                for (i32 x = xL; x <= xR; ++x) {
+                    std::size_t idx = row + static_cast<std::size_t>(x);
+                    if (z < db[idx]) {
+                        db[idx] = z;
+                        u32 ri = r <= 0.0f ? 0u : (r >= 255.0f ? 255u : static_cast<u32>(r));
+                        u32 gi = g <= 0.0f ? 0u : (g >= 255.0f ? 255u : static_cast<u32>(g));
+                        u32 bi = b <= 0.0f ? 0u : (b >= 255.0f ? 255u : static_cast<u32>(b));
+                        fb[idx] = ri | (gi << 8) | (bi << 16) | 0xFF000000u;
+                    }
+                    z += dzdx;
+                    r += drdx;
+                    g += dgdx;
+                    b += dbdx;
+                }
+            }
+            w0Row += dw0dy;
+            w1Row += dw1dy;
+            w2Row += dw2dy;
+            zRow += dzdy;
+            rRow += drdy;
+            gRow += dgdy;
+            bRow += dbdy;
+        }
+        return;
+    }
+
     for (i32 y = minY; y <= maxY; ++y) {
         i32 xL = minX, xR = maxX;
         if (clipEdgeSpan(w0Row, dw0dx, xL, xR) &&
@@ -940,6 +1051,10 @@ void LiverpoolGpu::rasterizeLine(const GpuVertex& v0, const GpuVertex& v1) {
     i32 y1 = static_cast<i32>(std::clamp((1.0f - v1.y) * hh, -4096.0f, 4096.0f));
     i32 scMinX = 0, scMinY = 0, scMaxX = static_cast<i32>(fbWidth_) - 1, scMaxY = static_cast<i32>(fbHeight_) - 1;
     computeScissorLocked(scMinX, scMinY, scMaxX, scMaxY);
+    if (std::max(x0, x1) < scMinX || std::min(x0, x1) > scMaxX ||
+        std::max(y0, y1) < scMinY || std::min(y0, y1) > scMaxY) {
+        return;
+    }
     i32 dx = std::abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     i32 dy = -std::abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     i32 err = dx + dy;
@@ -990,6 +1105,7 @@ void LiverpoolGpu::presentVideoOutBuffer(i32 bufferIndex, bool preferGuestMemory
                 u32* __restrict dst = backBuffer_.data() + static_cast<std::size_t>(y) * fbWidth_;
                 simd::copyRowForceAlpha(dst, srcRow, srcW, isBgra);
             }
+            backBufferClean_ = false;
         }
     }
     swapToFrontLocked();
@@ -1089,6 +1205,7 @@ void LiverpoolGpu::restoreSnapshot(const GpuStateSnapshot& snap) {
     displayBuffers_ = snap.displayBuffers;
     numInstances_ = std::max(1u, snap.numInstances);
     indexType_ = snap.indexType;
+    backBufferClean_ = false;
     stats_.fbWidth = fbWidth_;
     stats_.fbHeight = fbHeight_;
     stats_.lastClearColor = snap.lastClearColor;

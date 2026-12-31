@@ -32,12 +32,18 @@ struct PipelineKey {
 
 struct PipelineKeyHash {
     std::size_t operator()(const PipelineKey& k) const {
-        u64 h = k.vsHash ^ (k.psHash * 0x9E3779B97F4A7C15ULL);
-        h ^= (static_cast<u64>(k.blendMode) << 0) |
-             (static_cast<u64>(k.cullMode) << 8) |
-             (static_cast<u64>(k.depthControl) << 16) |
-             (static_cast<u64>(k.primitiveType) << 24);
-        return static_cast<std::size_t>(h ^ (h >> 33));
+        auto mix = [](u64 x) -> u64 {
+            x ^= x >> 30;
+            x *= 0xBF58476D1CE4E5B9ULL;
+            x ^= x >> 27;
+            x *= 0x94D049BB133111EBULL;
+            return x ^ (x >> 31);
+        };
+        const u64 stateA = (static_cast<u64>(k.blendMode & 3u)) |
+                           (static_cast<u64>(k.cullMode & 7u) << 8) |
+                           (static_cast<u64>(k.primitiveType & 0xFFu) << 16) |
+                           (static_cast<u64>(k.depthControl) << 32);
+        return static_cast<std::size_t>(mix(k.vsHash ^ mix(k.psHash + stateA * 0x9E3779B97F4A7C15ULL)));
     }
 };
 

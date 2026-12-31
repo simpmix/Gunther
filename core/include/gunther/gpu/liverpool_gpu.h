@@ -105,6 +105,10 @@ private:
     void rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, const GpuVertex& v2, bool depthTest);
     void rasterizeLine(const GpuVertex& v0, const GpuVertex& v1);
     void computeScissorLocked(i32& minX, i32& minY, i32& maxX, i32& maxY) const;
+    void populateBackendDrawLocked(gpu::DrawCallState& d, u32 vertexOrIndexCount, u32 prim,
+                                   bool indexed, bool index32, VAddr indexAddr,
+                                   const GpuVertex* verts, u32 vertexCount,
+                                   const u8* indexData, u32 indexCount) const;
     void swapToFrontLocked();
 
     MemoryManager& mem_;
@@ -134,6 +138,8 @@ private:
     std::array<DisplayBuffer, 16> displayBuffers_{};
     u32 numInstances_ = 1;
     u32 indexType_ = 0;
+    bool backBufferClean_ = false;
+    u32 cleanColor_ = 0;
 
     GpuStats stats_{};
     mutable std::mutex mutex_;

@@ -86,19 +86,60 @@ void decodeBc4Channel(const u8* blk, u8 out[16]) {
 }
 
 inline u32 readBits(const u8* data, u32& bitPos, u32 count) {
-    u32 v = 0;
-    for (u32 i = 0; i < count; ++i) {
-        u32 bp = bitPos + i;
-        u32 byte = data[bp >> 3];
-        v |= ((byte >> (bp & 7u)) & 1u) << i;
-    }
+    const u32 byteIdx = bitPos >> 3;
+    const u32 bitOff = bitPos & 7u;
     bitPos += count;
-    return v;
+    // Fast unaligned read inside a 16-byte BC7 block (safe for count <= 25).
+    const std::size_t avail = 16u - byteIdx;
+    u64 w = 0;
+    if (avail >= 8u) {
+        std::memcpy(&w, data + byteIdx, 8);
+    } else {
+        std::memcpy(&w, data + byteIdx, avail);
+    }
+    return static_cast<u32>((w >> bitOff) & ((1ULL << count) - 1ULL));
 }
 
 void decodeBc7Block(const u8* blk, Color out[16]) {
     static constexpr u8 kWeights2[4] = {0, 21, 43, 64};
+    static constexpr u8 kWeights3[8] = {0, 9, 18, 27, 37, 46, 55, 64};
     static constexpr u8 kWeights4[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+
+    // Clean-room BC7 Mode 4 (1 subset, 2-bit rotation, 1-bit idxSel, 5-bit RGB + 6-bit A, 2-bit + 3-bit indices).
+    if ((blk[0] & 0x1Fu) == 0x10u) {
+        u32 bp = 5;
+        u32 rot = readBits(blk, bp, 2);
+        u32 idxSel = readBits(blk, bp, 1);
+        auto exp5 = [](u8 v5) -> u8 { return static_cast<u8>((v5 << 3) | (v5 >> 2)); };
+        auto exp6 = [](u8 v6) -> u8 { return static_cast<u8>((v6 << 2) | (v6 >> 4)); };
+        u8 r0 = exp5(static_cast<u8>(readBits(blk, bp, 5)));
+        u8 r1 = exp5(static_cast<u8>(readBits(blk, bp, 5)));
+        u8 g0 = exp5(static_cast<u8>(readBits(blk, bp, 5)));
+        u8 g1 = exp5(static_cast<u8>(readBits(blk, bp, 5)));
+        u8 b0 = exp5(static_cast<u8>(readBits(blk, bp, 5)));
+        u8 b1 = exp5(static_cast<u8>(readBits(blk, bp, 5)));
+        u8 a0 = exp6(static_cast<u8>(readBits(blk, bp, 6)));
+        u8 a1 = exp6(static_cast<u8>(readBits(blk, bp, 6)));
+        u32 idx2[16]{};
+        u32 idx3[16]{};
+        for (int i = 0; i < 16; ++i) idx2[i] = (i == 0) ? readBits(blk, bp, 1) : readBits(blk, bp, 2);
+        for (int i = 0; i < 16; ++i) idx3[i] = (i == 0) ? readBits(blk, bp, 2) : readBits(blk, bp, 3);
+        for (int i = 0; i < 16; ++i) {
+            u32 wc = idxSel ? kWeights3[idx3[i] & 7u] : kWeights2[idx2[i] & 3u];
+            u32 wa = idxSel ? kWeights2[idx2[i] & 3u] : kWeights3[idx3[i] & 7u];
+            Color c{
+                static_cast<u8>(((64u - wc) * r0 + wc * r1 + 32u) >> 6),
+                static_cast<u8>(((64u - wc) * g0 + wc * g1 + 32u) >> 6),
+                static_cast<u8>(((64u - wc) * b0 + wc * b1 + 32u) >> 6),
+                static_cast<u8>(((64u - wa) * a0 + wa * a1 + 32u) >> 6),
+            };
+            if (rot == 1u) std::swap(c.r, c.a);
+            else if (rot == 2u) std::swap(c.g, c.a);
+            else if (rot == 3u) std::swap(c.b, c.a);
+            out[i] = c;
+        }
+        return;
+    }
 
     // Clean-room BC7 Mode 5 (1 subset, 2-bit rotation, 7-bit RGB + 8-bit A, separate 2-bit color/alpha indices).
     if ((blk[0] & 0x3Fu) == 0x20u) {
@@ -175,7 +216,7 @@ bool decodeBcnToRgba8(GcnPixelFormat fmt, const u8* src, u32 width, u32 height, 
     u32 blocksX = (width + 3u) / 4u;
     u32 blocksY = (height + 3u) / 4u;
     u32 blockBytes = bytesPerTexelOrBlock(fmt);
-    outRgba.assign(static_cast<std::size_t>(width) * height * 4u, 255u);
+    outRgba.resize(static_cast<std::size_t>(width) * height * 4u);
 
     Color pixels[16];
     u8 alphaCh[16];
@@ -218,18 +259,21 @@ bool decodeBcnToRgba8(GcnPixelFormat fmt, const u8* src, u32 width, u32 height, 
                     for (int i = 0; i < 16; ++i) pixels[i] = Color{128, 128, 128, 255};
                     break;
             }
-            for (u32 py = 0; py < 4u; ++py) {
-                u32 dy = by * 4u + py;
-                if (dy >= height) continue;
-                for (u32 px = 0; px < 4u; ++px) {
-                    u32 dx = bx * 4u + px;
-                    if (dx >= width) continue;
-                    const Color& c = pixels[py * 4u + px];
-                    u8* dst = outRgba.data() + (static_cast<std::size_t>(dy) * width + dx) * 4u;
-                    dst[0] = c.r;
-                    dst[1] = c.g;
-                    dst[2] = c.b;
-                    dst[3] = c.a;
+            if (bx * 4u + 4u <= width && by * 4u + 4u <= height) {
+                for (u32 py = 0; py < 4u; ++py) {
+                    u8* dst = outRgba.data() + (static_cast<std::size_t>(by * 4u + py) * width + bx * 4u) * 4u;
+                    std::memcpy(dst, &pixels[py * 4u], 16u);
+                }
+            } else {
+                for (u32 py = 0; py < 4u; ++py) {
+                    u32 dy = by * 4u + py;
+                    if (dy >= height) continue;
+                    for (u32 px = 0; px < 4u; ++px) {
+                        u32 dx = bx * 4u + px;
+                        if (dx >= width) continue;
+                        u8* dst = outRgba.data() + (static_cast<std::size_t>(dy) * width + dx) * 4u;
+                        std::memcpy(dst, &pixels[py * 4u + px], 4u);
+                    }
                 }
             }
         }

@@ -105,6 +105,7 @@ public:
     void emitBitcast(SpvId resType, SpvId resId, SpvId operand);
     void emitSelect(SpvId resType, SpvId resId, SpvId cond, SpvId objTrue, SpvId objFalse);
     void emitBinary(u16 opcode, SpvId resType, SpvId resId, SpvId a, SpvId b);
+    void emitTernary(u16 opcode, SpvId resType, SpvId resId, SpvId a, SpvId b, SpvId c);
     void emitUnary(u16 opcode, SpvId resType, SpvId resId, SpvId a);
     void emitGlslExt(u32 extOpcode, SpvId resType, SpvId resId, const std::vector<SpvId>& args);
     void emitImageSampleImplicit(SpvId resType, SpvId resId, SpvId sampledImage, SpvId uv);

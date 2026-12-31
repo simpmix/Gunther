@@ -46,6 +46,27 @@ inline u8 floatToUnorm8(f32 v) {
     return static_cast<u8>(v * 255.0f + 0.5f);
 }
 
+// Fast 8-byte-at-a-time content hash (substantially faster than byte-wise FNV-1a on large textures).
+u64 fastTextureHash64(const u8* data, std::size_t bytes) {
+    u64 h = 0x9E3779B97F4A7C15ULL ^ (static_cast<u64>(bytes) * 0xBF58476D1CE4E5B9ULL);
+    std::size_t i = 0;
+    while (i + 8 <= bytes) {
+        u64 w = 0;
+        std::memcpy(&w, data + i, 8);
+        h ^= w + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h *= 0x94D049BB133111EBULL;
+        h ^= h >> 29;
+        i += 8;
+    }
+    while (i < bytes) {
+        h ^= static_cast<u64>(data[i++]);
+        h *= 0x100000001B3ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDULL;
+    return h ^ (h >> 33);
+}
+
 u64 makeTexKey(const ImageResourceDesc& desc, GcnPixelFormat fmt, TileMode tm) {
     u64 h = desc.baseAddr();
     h ^= (static_cast<u64>(desc.width()) << 32) ^ (static_cast<u64>(desc.height()) << 16);
@@ -119,14 +140,17 @@ bool TextureCache::convertLinearToRgba8(GcnPixelFormat fmt, const u8* src, std::
             std::memcpy(outRgba.data(), src, pxCount * 4u);
             return true;
         case GcnPixelFormat::B8G8R8A8Unorm:
-        case GcnPixelFormat::B8G8R8A8Srgb:
+        case GcnPixelFormat::B8G8R8A8Srgb: {
+            const u8* __restrict sp = src;
+            u32* __restrict dp = reinterpret_cast<u32*>(outRgba.data());
             for (std::size_t i = 0; i < pxCount; ++i) {
-                outRgba[i * 4 + 0] = src[i * 4 + 2];
-                outRgba[i * 4 + 1] = src[i * 4 + 1];
-                outRgba[i * 4 + 2] = src[i * 4 + 0];
-                outRgba[i * 4 + 3] = src[i * 4 + 3];
+                u32 px = 0;
+                std::memcpy(&px, sp + i * 4u, 4);
+                // Swap B and R while preserving G and A
+                dp[i] = ((px & 0x000000FFu) << 16) | (px & 0xFF00FF00u) | ((px >> 16) & 0x000000FFu);
             }
             return true;
+        }
         case GcnPixelFormat::R32Float:
         case GcnPixelFormat::D32Float:
             for (std::size_t i = 0; i < pxCount; ++i) {
@@ -210,34 +234,32 @@ const CachedTexture* TextureCache::fetch(const MemoryManager& mem, const ImageRe
     const std::size_t linearBytes = static_cast<std::size_t>(elemsW) * elemsH * bpe;
     if (readBytes == 0 || readBytes > 32u * 1024u * 1024u) return nullptr;
 
-    std::vector<u8> tiledBuf(readBytes);
-    if (!mem.readBytes(desc.baseAddr(), tiledBuf.data(), readBytes)) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (tiledScratch_.size() < readBytes) tiledScratch_.resize(readBytes);
+    if (!mem.readBytes(desc.baseAddr(), tiledScratch_.data(), readBytes)) {
         return nullptr;
     }
-    const u64 contentHash = fnv1a64(tiledBuf.data(), tiledBuf.size());
+    const u64 contentHash = fastTextureHash64(tiledScratch_.data(), readBytes);
     const u64 key = makeTexKey(desc, fmt, tm);
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = map_.find(key);
-        if (it != map_.end() && it->second->contentHash == contentHash) {
-            lru_.splice(lru_.begin(), lru_, it->second);
-            stats_.hits++;
-            return &(*it->second);
-        }
-        if (it != map_.end()) {
-            usedBytes_ -= std::min(usedBytes_, it->second->rgba8.size());
-            lru_.erase(it->second);
-            map_.erase(it);
-        }
+    auto it = map_.find(key);
+    if (it != map_.end() && it->second->contentHash == contentHash) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+        stats_.hits++;
+        return &(*it->second);
+    }
+    if (it != map_.end()) {
+        usedBytes_ -= std::min(usedBytes_, it->second->rgba8.size());
+        lru_.erase(it->second);
+        map_.erase(it);
     }
 
-    std::vector<u8> linearBuf;
-    const u8* linearSrc = tiledBuf.data();
+    const u8* linearSrc = tiledScratch_.data();
     if (tm != TileMode::Linear) {
-        linearBuf.assign(linearBytes, 0);
-        detileSurface(tiledBuf.data(), linearBuf.data(), w, h, bpe, tm, bcn);
-        linearSrc = linearBuf.data();
+        if (linearScratch_.size() < linearBytes) linearScratch_.resize(linearBytes);
+        std::memset(linearScratch_.data(), 0, linearBytes);
+        detileSurface(tiledScratch_.data(), linearScratch_.data(), w, h, bpe, tm, bcn);
+        linearSrc = linearScratch_.data();
     }
 
     CachedTexture entry{};
@@ -253,13 +275,6 @@ const CachedTexture* TextureCache::fetch(const MemoryManager& mem, const ImageRe
         return nullptr;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto existing = map_.find(key);
-    if (existing != map_.end()) {
-        usedBytes_ -= std::min(usedBytes_, existing->second->rgba8.size());
-        lru_.erase(existing->second);
-        map_.erase(existing);
-    }
     usedBytes_ += entry.rgba8.size();
     lru_.push_front(std::move(entry));
     map_[key] = lru_.begin();

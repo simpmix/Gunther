@@ -26,18 +26,14 @@ inline std::vector<u32> buildBcnDecompressComputeSpirv() {
     // binding 0: packed BC block source SSBO, binding 1: RGBA8888 output SSBO
     SpvId rtArr = spv.typeRuntimeArray(u32Ty);
     spv.decorateArrayStride(rtArr, 4);
-    SpvId srcStruct = spv.typeStruct({rtArr});
-    spv.decorateBlock(srcStruct);
-    spv.decorateMemberOffset(srcStruct, 0, 0);
-    SpvId srcPtrTy = spv.typePointer(SpvStorageClass::StorageBuffer, srcStruct);
-    SpvId srcBuf = spv.addVariable(srcPtrTy, SpvStorageClass::StorageBuffer);
+    SpvId bufStruct = spv.typeStruct({rtArr});
+    spv.decorateBlock(bufStruct);
+    spv.decorateMemberOffset(bufStruct, 0, 0);
+    SpvId bufPtrTy = spv.typePointer(SpvStorageClass::StorageBuffer, bufStruct);
+    SpvId srcBuf = spv.addVariable(bufPtrTy, SpvStorageClass::StorageBuffer);
     spv.decorateBinding(srcBuf, 0, 0);
 
-    SpvId dstStruct = spv.typeStruct({rtArr});
-    spv.decorateBlock(dstStruct);
-    spv.decorateMemberOffset(dstStruct, 0, 0);
-    SpvId dstPtrTy = spv.typePointer(SpvStorageClass::StorageBuffer, dstStruct);
-    SpvId dstBuf = spv.addVariable(dstPtrTy, SpvStorageClass::StorageBuffer);
+    SpvId dstBuf = spv.addVariable(bufPtrTy, SpvStorageClass::StorageBuffer);
     spv.decorateBinding(dstBuf, 0, 1);
 
     spv.setEntryPoint(SpvStage::GLCompute, mainFn, "main", {gidVar});
