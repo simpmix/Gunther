@@ -375,6 +375,10 @@ void SpirvEmitter::emitBinary(u16 opcode, SpvId resType, SpvId resId, SpvId a, S
     pushOp(secFunctions_, opcode, {resType, resId, a, b});
 }
 
+void SpirvEmitter::emitTernary(u16 opcode, SpvId resType, SpvId resId, SpvId a, SpvId b, SpvId c) {
+    pushOp(secFunctions_, opcode, {resType, resId, a, b, c});
+}
+
 void SpirvEmitter::emitUnary(u16 opcode, SpvId resType, SpvId resId, SpvId a) {
     pushOp(secFunctions_, opcode, {resType, resId, a});
 }

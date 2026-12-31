@@ -1,11 +1,56 @@
 #include "gunther/gpu/vulkan_gpu_backend.h"
 #include "gunther/common/crc32c.h"
+#include "gunther/common/endian.h"
 #include "gunther/memory/memory_manager.h"
 
 #include <algorithm>
 #include <vector>
 
 namespace gunther::gpu {
+
+namespace {
+
+// Find the exact byte length of a branch-free GCN shader ending at s_endpgm (0xBF810000)
+// so unrelated trailing memory in the same page never invalidates shader cache hits.
+std::size_t effectiveGcnByteLength(const u8* code, std::size_t got) {
+    std::size_t pos = 0;
+    bool sawBranch = false;
+    while (pos + 4 <= got) {
+        const u32 w0 = readLE32(code + pos);
+        std::size_t sz = 4;
+        if ((w0 & 0xFF800000u) == 0xBF800000u) {
+            const u32 op = (w0 >> 16) & 0x7Fu;
+            if (op == 1u /*s_endpgm*/ && !sawBranch) return pos + 4;
+            if (op >= 2u && op <= 9u) sawBranch = true;
+        } else if ((w0 & 0xFF800000u) == 0xBF000000u) {
+            if ((w0 & 0xFFu) == 255u || ((w0 >> 8) & 0xFFu) == 255u) sz = 8;
+        } else if ((w0 & 0xFF800000u) == 0xBE800000u) {
+            if ((w0 & 0xFFu) == 255u) sz = 8;
+        } else if ((w0 & 0xF0000000u) == 0xB0000000u) {
+            // SOPK (s_setreg_imm32_b32 = op 21 carries mandatory 32-bit literal word1)
+            const u32 op = (w0 >> 23) & 0x1Fu;
+            if (op == 21u) sz = 8;
+        } else if ((w0 & 0xE0000000u) == 0x80000000u || (w0 & 0xF0000000u) == 0xA0000000u) {
+            // Full SOP2 range: 0x80..0xAF
+            if ((w0 & 0xFFu) == 255u || ((w0 >> 8) & 0xFFu) == 255u) sz = 8;
+        } else if ((w0 & 0xFE000000u) == 0x7E000000u || (w0 & 0xFE000000u) == 0x7C000000u) {
+            if ((w0 & 0x1FFu) == 255u) sz = 8;
+        } else if ((w0 & 0xFC000000u) == 0xF8000000u || (w0 & 0xFC000000u) == 0xD0000000u ||
+                   (w0 & 0xFC000000u) == 0xF0000000u || (w0 & 0xFC000000u) == 0xE8000000u ||
+                   (w0 & 0xFC000000u) == 0xDC000000u || (w0 & 0xFC000000u) == 0xE0000000u ||
+                   (w0 & 0xFC000000u) == 0xD8000000u) {
+            sz = 8;
+        } else if ((w0 & 0x80000000u) == 0u) {
+            const u32 op = (w0 >> 25) & 0x3Fu;
+            if ((w0 & 0x1FFu) == 255u || op == 32u || op == 33u) sz = 8;
+        }
+        if (pos + sz > got) break;
+        pos += sz;
+    }
+    return got;
+}
+
+} // namespace
 
 LiverpoolVkBackend::LiverpoolVkBackend(MemoryManager& mem) : mem_(mem) {
     stats_.kind = BackendKind::VulkanHw;
@@ -98,7 +143,9 @@ const shader::CompiledSpirvShader* LiverpoolVkBackend::getOrCompileStage(VAddr p
     u8 code[4096]{};
     std::size_t got = mem_.readUpTo(pgmAddr, code, sizeof(code));
     if (got < 4) return nullptr;
-    u64 hash = fnv1a64(code, got);
+    const std::size_t effLen = effectiveGcnByteLength(code, got);
+    u64 hash = fnv1a64(code, effLen);
+    if (stageL1Cache_.size() >= 1024u) stageL1Cache_.clear();
     if (const auto* cached = shaderCache_.find(hash, stage)) {
         stats_.shaderCacheHits++;
         stageL1Cache_[l1Key] = StageL1Entry{curGen, h0, h1, hash};
@@ -110,7 +157,7 @@ const shader::CompiledSpirvShader* LiverpoolVkBackend::getOrCompileStage(VAddr p
     // Mobile Adreno/Mali GPUs run RelaxedPrecision FP16 fragment ALU at up to 2x throughput.
     opts.relaxedPrecision = (stage == shader::SpvStage::Fragment);
 #endif
-    auto compiled = shader::compileGcnToSpirv(code, got, stage, 512, opts);
+    auto compiled = shader::compileGcnToSpirv(code, effLen, stage, 512, opts);
     if (!compiled.valid) {
         stats_.failedShaders++;
         return nullptr;
@@ -138,12 +185,13 @@ bool LiverpoolVkBackend::executeDraw(const DrawCallState& draw) {
         stats_.vramUsedBytes = ts.usedBytes;
     }
 
+    // Normalize pipeline state to the exact bits consumed by VulkanRenderer to maximize cache hits.
     PipelineKey key{};
     key.vsHash = vs->contentHash;
     key.psHash = ps->contentHash;
-    key.blendMode = draw.blendMode;
-    key.cullMode = draw.cullMode;
-    key.depthControl = draw.depthControl;
+    key.blendMode = draw.blendMode & 3u;
+    key.cullMode = draw.cullMode & 7u;
+    key.depthControl = (draw.depthControl & 0x8000u) ? (draw.depthControl & 0x8003u) : 0u;
     key.primitiveType = draw.primitiveType;
 
     bool pipeOk = true;

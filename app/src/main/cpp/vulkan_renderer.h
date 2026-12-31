@@ -3,6 +3,7 @@
 #include "gunther/common/types.h"
 
 #include <android/native_window.h>
+#include <array>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -30,10 +31,11 @@ struct VulkanDeviceInfo {
     u64 pipelineCacheBytes = 0;
 };
 
-// Real Vulkan 1.1+ Android swapchain presenter & offscreen 3D pipeline executor.
+// Real Vulkan 1.1+ Android swapchain presenter & batched offscreen 3D pipeline executor.
 // - Uploads VideoOut/software RGBA8888 frames via persistently mapped staging buffer & blits to swapchain.
 // - Compiles real GCN-lifted SPIR-V 1.3 graphics & compute VkPipelines backed by persistent VkPipelineCache.
-// - Executes real offscreen VkRenderPass (color + depth) draws with descriptor-bound texture + dynamic VBO.
+// - Batches offscreen draws inside a single TBDR-friendly VkRenderPass (color + depth) using
+//   double-buffered host-visible vertex/staging ring arenas and cached texture/sampler descriptor sets.
 // Gracefully falls back to ANativeWindow_lock software blitting if Vulkan is unavailable.
 class VulkanRenderer {
 public:
@@ -68,6 +70,65 @@ public:
                              const u8* texRgba = nullptr, u32 texW = 0, u32 texH = 0, u64 texHash = 0);
 
 private:
+    static constexpr u32 kOffscreenSlots = 2;
+    static constexpr u32 kMaxCachedGuestTextures = 64;
+
+    struct HostArena {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+        VkDeviceSize size = 0;
+        VkDeviceSize slotCursor[kOffscreenSlots]{};
+        bool coherent = true;
+
+        VkDeviceSize slotCap() const { return size / kOffscreenSlots; }
+        VkDeviceSize slotBase(u32 slot) const { return static_cast<VkDeviceSize>(slot) * slotCap(); }
+    };
+
+    struct OffscreenSlot {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool fencePending = false;
+        bool fenceUnsignaled = false;
+        u64 serial = 0;
+    };
+
+    struct RetiredBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        bool mapped = false;
+        u64 retireSerial = 0;
+    };
+
+    struct GuestTexKey {
+        u64 texHash = 0;
+        u32 width = 0;
+        u32 height = 0;
+        u8 linear = 1;
+        bool operator==(const GuestTexKey& o) const {
+            return texHash == o.texHash && width == o.width &&
+                   height == o.height && linear == o.linear;
+        }
+    };
+
+    struct GuestTexKeyHash {
+        std::size_t operator()(const GuestTexKey& k) const {
+            u64 h = k.texHash ^ (static_cast<u64>(k.width) << 32) ^
+                    (static_cast<u64>(k.height) << 16) ^ static_cast<u64>(k.linear);
+            return static_cast<std::size_t>(h ^ (h >> 33));
+        }
+    };
+
+    struct GuestTexEntry {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet descSet = VK_NULL_HANDLE;
+        u32 width = 0;
+        u32 height = 0;
+        u64 lastUsedSerial = 0;
+    };
+
     bool attachSurfaceLocked(ANativeWindow* window, bool* recreatedDevice);
     bool initVulkan(ANativeWindow* window);
     void destroyVulkan();
@@ -77,14 +138,31 @@ private:
     void destroyOffscreenTargets();
     bool createDefaultTextureResources();
     void destroyDefaultTextureResources();
-    bool ensureGuestTexture(const u8* rgba, u32 width, u32 height, u64 texHash);
-    void destroyGuestTexture();
-    bool ensureDrawVertexBuffer(VkDeviceSize minBytes);
-    void destroyDrawVertexBuffer();
+    void destroyGuestTextureCache();
+
+    bool ensureHostArena(HostArena& arena, VkBufferUsageFlags usage,
+                         VkDeviceSize minSlotBytes, VkDeviceSize defaultTotalBytes,
+                         VkDeviceSize maxTotalBytes);
+    void destroyHostArena(HostArena& arena);
+    void flushArenaRange(const HostArena& arena, VkDeviceSize offset, VkDeviceSize size) const;
+    void reapRetiredResourcesLocked();
+    void retireBufferLocked(HostArena& arena);
+
+    bool waitSlotFenceLocked(OffscreenSlot& slot, bool* deviceLostOut);
+    bool ensureBatchOpenLocked(u32 targetW, u32 targetH, bool* deviceLostOut);
+    void ensureRenderPassOpenLocked(u32 targetW, u32 targetH);
+    void endRenderPassIfOpenLocked();
+    bool flushOffscreenBatchLocked(bool* deviceLostOut);
+    bool advanceToNextSlotLocked(u32 targetW, u32 targetH, bool* deviceLostOut);
+    void resetBoundBatchStateLocked();
+
+    VkDescriptorSet getOrUploadGuestTextureLocked(const u8* rgba, u32 width, u32 height,
+                                                  u64 texHash, bool linear, bool* deviceLostOut);
     bool ensureSourceImage(u32 width, u32 height);
     void destroySourceImage();
     VkFormat pickDepthFormat() const;
     u32 findMemoryType(u32 typeFilter, VkMemoryPropertyFlags props) const;
+    VkDeviceSize alignUpSize(VkDeviceSize val, VkDeviceSize alignment) const;
     void presentFallbackSoftware(const u8* rgba, u32 width, u32 height);
 
     mutable std::mutex mutex_;
@@ -98,6 +176,10 @@ private:
     VkQueue graphicsQueue_ = VK_NULL_HANDLE;
     u32 queueFamilyIndex_ = 0;
 
+    VkDeviceSize minUboAlign_ = 256;
+    VkDeviceSize nonCoherentAtomSize_ = 64;
+    VkDeviceSize vertexAlign_ = 256;
+
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchainFormat_ = VK_FORMAT_R8G8B8A8_UNORM;
     VkExtent2D swapchainExtent_{};
@@ -105,17 +187,28 @@ private:
 
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
     VkCommandBuffer commandBuffer_ = VK_NULL_HANDLE;
-    VkCommandBuffer offscreenCmdBuffer_ = VK_NULL_HANDLE;
     VkSemaphore imageAvailableSem_ = VK_NULL_HANDLE;
     VkSemaphore renderFinishedSem_ = VK_NULL_HANDLE;
     VkFence inFlightFence_ = VK_NULL_HANDLE;
-    VkFence offscreenFence_ = VK_NULL_HANDLE;
-    bool offscreenFencePending_ = false;
+    bool inFlightFenceUnsignaled_ = false;
+
+    std::array<OffscreenSlot, kOffscreenSlots> offscreenSlots_{};
+    u32 activeSlot_ = 0;
+    u64 nextBatchSerial_ = 1;
+    u64 completedSerial_ = 0;
+    bool batchOpen_ = false;
+    bool renderPassOpen_ = false;
+    VkPipeline boundPipeline_ = VK_NULL_HANDLE;
+    VkDescriptorSet boundDescSet_ = VK_NULL_HANDLE;
+    VkBuffer boundVb_ = VK_NULL_HANDLE;
+    u32 boundViewportW_ = 0;
+    u32 boundViewportH_ = 0;
     bool defaultTexReady_ = false;
 
     VkBuffer stagingBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory stagingMemory_ = VK_NULL_HANDLE;
-    void* stagingMapped_ = nullptr; // Persistently mapped for zero-overhead per-frame upload
+    void* stagingMapped_ = nullptr;
+    bool stagingCoherent_ = true;
     VkImage srcImage_ = VK_NULL_HANDLE;
     VkDeviceMemory srcMemory_ = VK_NULL_HANDLE;
     u32 srcWidth_ = 0;
@@ -124,7 +217,7 @@ private:
     bool surfaceDirty_ = false;
     bool filterLinear_ = true;
 
-    // Live hardware 3D pipeline state (VkPipelineCache + RenderPasses + Descriptor Layouts + Offscreen RT)
+    // Live hardware 3D pipeline state
     VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
     VkFormat depthFormat_ = VK_FORMAT_D32_SFLOAT;
     VkRenderPass offscreenRenderPass_ = VK_NULL_HANDLE;
@@ -135,21 +228,14 @@ private:
     VkPipelineLayout computePipelineLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
     VkDescriptorSet defaultTexDescSet_ = VK_NULL_HANDLE;
-    VkDescriptorSet guestTexDescSet_ = VK_NULL_HANDLE;
-    VkSampler defaultSampler_ = VK_NULL_HANDLE;
+    VkSampler samplers_[2]{}; // 0=nearest clamp, 1=linear clamp
 
     VkImage defaultWhiteImage_ = VK_NULL_HANDLE;
     VkDeviceMemory defaultWhiteMemory_ = VK_NULL_HANDLE;
     VkImageView defaultWhiteView_ = VK_NULL_HANDLE;
 
-    VkImage guestTexImage_ = VK_NULL_HANDLE;
-    VkDeviceMemory guestTexMemory_ = VK_NULL_HANDLE;
-    VkImageView guestTexView_ = VK_NULL_HANDLE;
-    VkBuffer guestTexStaging_ = VK_NULL_HANDLE;
-    VkDeviceMemory guestTexStagingMem_ = VK_NULL_HANDLE;
-    u32 guestTexW_ = 0;
-    u32 guestTexH_ = 0;
-    u64 guestTexHash_ = 0;
+    std::unordered_map<GuestTexKey, GuestTexEntry, GuestTexKeyHash> guestTexCache_;
+    std::vector<VkDescriptorSet> freeGuestDescSets_;
 
     VkImage offscreenColorImage_ = VK_NULL_HANDLE;
     VkDeviceMemory offscreenColorMemory_ = VK_NULL_HANDLE;
@@ -163,10 +249,9 @@ private:
     bool offscreenClearedThisFrame_ = false;
     bool offscreenHasContent_ = false;
 
-    VkBuffer drawVb_ = VK_NULL_HANDLE;
-    VkDeviceMemory drawVbMemory_ = VK_NULL_HANDLE;
-    void* drawVbMapped_ = nullptr;
-    VkDeviceSize drawVbSize_ = 0;
+    HostArena drawVbArena_{};
+    HostArena uploadStagingArena_{};
+    std::vector<RetiredBuffer> retiredBuffers_;
 
     std::unordered_map<u64, VkPipeline> graphicsPipelineMap_;
     std::unordered_map<u64, VkPipeline> computePipelineMap_;

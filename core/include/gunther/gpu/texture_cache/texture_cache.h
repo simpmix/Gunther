@@ -66,6 +66,8 @@ private:
     std::size_t usedBytes_ = 0;
     std::list<CachedTexture> lru_;
     std::unordered_map<u64, std::list<CachedTexture>::iterator> map_;
+    std::vector<u8> tiledScratch_;
+    std::vector<u8> linearScratch_;
     TextureCacheStats stats_{};
 };
 

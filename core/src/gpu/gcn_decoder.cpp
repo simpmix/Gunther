@@ -66,13 +66,29 @@ const char* vop2Name(u32 op) {
         case 3: return "v_add_f32";
         case 4: return "v_sub_f32";
         case 5: return "v_subrev_f32";
+        case 6: return "v_mac_legacy_f32";
+        case 7: return "v_mul_legacy_f32";
         case 8: return "v_mul_f32";
-        case 11: return "v_mul_i32_i24";
+        case 9: return "v_mul_i32_i24";
+        case 11: return "v_mul_u32_u24";
+        case 13: return "v_min_legacy_f32";
+        case 14: return "v_max_legacy_f32";
         case 15: return "v_min_f32";
         case 16: return "v_max_f32";
+        case 17: return "v_min_i32";
+        case 18: return "v_max_i32";
+        case 19: return "v_min_u32";
+        case 20: return "v_max_u32";
+        case 21: return "v_lshr_b32";
+        case 22: return "v_lshrrev_b32";
+        case 23: return "v_ashr_i32";
+        case 24: return "v_ashrrev_i32";
+        case 25: return "v_lshl_b32";
+        case 26: return "v_lshlrev_b32";
         case 27: return "v_and_b32";
         case 28: return "v_or_b32";
         case 29: return "v_xor_b32";
+        case 30: return "v_bfm_b32";
         case 31: return "v_mac_f32";
         case 32: return "v_madmk_f32";
         case 33: return "v_madak_f32";
@@ -103,6 +119,8 @@ const char* vop1Name(u32 op) {
         case 41: return "v_sin_f32";
         case 42: return "v_cos_f32";
         case 43: return "v_ceil_f32";
+        case 45: return "v_not_b32";
+        case 46: return "v_bfrev_b32";
         case 47: return "v_rsq_f32";
         case 51: return "v_sqrt_f32";
         case 53: return "v_sin_f32";
@@ -153,14 +171,19 @@ const char* sopcName(u32 op) {
 }
 
 const char* vop3Name(u32 op) {
+    if (op >= 256u && op < 320u) return vop2Name(op - 256u);
     switch (op) {
         case 320: return "v_mad_f32";
         case 321: return "v_mad_i32_i24";
+        case 322: return "v_mad_u32_u24";
         case 324: return "v_fma_f32";
         case 325: return "v_fma_f64";
         case 330: return "v_min3_f32";
         case 331: return "v_max3_f32";
+        case 334: return "v_bfe_u32";
+        case 335: return "v_bfe_i32";
         case 340: return "v_med3_f32";
+        case 342: return "v_mad_legacy_f32";
         default: return "v_vop3_op";
     }
 }
@@ -258,8 +281,12 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             u32 op = (w0 >> 23) & 0x1Fu;
             u32 sdst = (w0 >> 16) & 0x7Fu;
             i16 simm = static_cast<i16>(w0 & 0xFFFFu);
+            if (op == 21u && pos + 8 <= sizeBytes) {
+                info.word1 = readLE32(code + pos + 4);
+                info.sizeBytes = 8;
+            }
             info.encoding = "SOPK";
-            info.mnemonic = (op == 0) ? "s_movk_i32" : "s_sopk_op";
+            info.mnemonic = (op == 0) ? "s_movk_i32" : (op == 21u) ? "s_setreg_imm32_b32" : "s_sopk_op";
             if (sdst < 104) summary.maxSgpr = std::max(summary.maxSgpr, sdst);
             std::snprintf(buf, sizeof(buf), "%s s%u, %d", info.mnemonic.c_str(), sdst, simm);
             info.disassembly = buf;
@@ -276,8 +303,8 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             std::snprintf(buf, sizeof(buf), "%s s%u, s[%u:%u], 0x%x", info.mnemonic.c_str(), sdst, sbase * 2, sbase * 2 + 1, off);
             info.disassembly = buf;
             summary.memOps++;
-        } else if ((w0 & 0xF0000000u) == 0x80000000u || (w0 & 0xF0000000u) == 0x90000000u) {
-            // SOP2
+        } else if ((w0 & 0xE0000000u) == 0x80000000u || (w0 & 0xF0000000u) == 0xA0000000u) {
+            // Full SOP2 range: 0x80..0xAF
             u32 op = (w0 >> 23) & 0x7Fu;
             u32 sdst = (w0 >> 16) & 0x7Fu;
             u32 ssrc1 = (w0 >> 8) & 0xFFu;
@@ -297,7 +324,7 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             u32 vdst = (w0 >> 17) & 0xFFu;
             u32 op = (w0 >> 9) & 0xFFu;
             u32 src0 = w0 & 0x1FFu;
-            if (srcUsesLiteral(src0) && pos + 8 <= sizeBytes) {
+            if ((srcUsesLiteral(src0) || op == 32u || op == 33u) && pos + 8 <= sizeBytes) {
                 info.word1 = readLE32(code + pos + 4);
                 info.sizeBytes = 8;
             }
@@ -312,7 +339,7 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             u32 op = (w0 >> 17) & 0xFFu;
             u32 vsrc1 = (w0 >> 9) & 0xFFu;
             u32 src0 = w0 & 0x1FFu;
-            if (srcUsesLiteral(src0) && pos + 8 <= sizeBytes) {
+            if ((srcUsesLiteral(src0) || op == 32u || op == 33u) && pos + 8 <= sizeBytes) {
                 info.word1 = readLE32(code + pos + 4);
                 info.sizeBytes = 8;
             }
@@ -431,7 +458,7 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             u32 vdst = (w0 >> 17) & 0xFFu;
             u32 vsrc1 = (w0 >> 9) & 0xFFu;
             u32 src0 = w0 & 0x1FFu;
-            if (srcUsesLiteral(src0) && pos + 8 <= sizeBytes) {
+            if ((srcUsesLiteral(src0) || op == 32u || op == 33u) && pos + 8 <= sizeBytes) {
                 info.word1 = readLE32(code + pos + 4);
                 info.sizeBytes = 8;
             }
