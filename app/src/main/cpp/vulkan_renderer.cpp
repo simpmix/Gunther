@@ -1426,11 +1426,14 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
     // Flush any batched offscreen draws recorded during this frame before blitting.
     if (batchOpen_) {
         bool deviceLost = false;
-        if (!flushOffscreenBatchLocked(&deviceLost) && deviceLost) {
-            VLOGE("Vulkan device lost flushing offscreen batch; switching to software fallback");
-            destroyVulkan();
-            info_.usingFallback = true;
-            presentFallbackSoftware(rgba, width, height);
+        if (!flushOffscreenBatchLocked(&deviceLost)) {
+            if (deviceLost) {
+                VLOGE("Vulkan device lost flushing offscreen batch; switching to software fallback");
+                destroyVulkan();
+                info_.usingFallback = true;
+                presentFallbackSoftware(rgba, width, height);
+            }
+            // Avoid blitting an un-flushed offscreen target on transient submit failure.
             return;
         }
     }

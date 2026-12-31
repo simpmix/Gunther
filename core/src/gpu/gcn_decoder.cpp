@@ -281,8 +281,12 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             u32 op = (w0 >> 23) & 0x1Fu;
             u32 sdst = (w0 >> 16) & 0x7Fu;
             i16 simm = static_cast<i16>(w0 & 0xFFFFu);
+            if (op == 21u && pos + 8 <= sizeBytes) {
+                info.word1 = readLE32(code + pos + 4);
+                info.sizeBytes = 8;
+            }
             info.encoding = "SOPK";
-            info.mnemonic = (op == 0) ? "s_movk_i32" : "s_sopk_op";
+            info.mnemonic = (op == 0) ? "s_movk_i32" : (op == 21u) ? "s_setreg_imm32_b32" : "s_sopk_op";
             if (sdst < 104) summary.maxSgpr = std::max(summary.maxSgpr, sdst);
             std::snprintf(buf, sizeof(buf), "%s s%u, %d", info.mnemonic.c_str(), sdst, simm);
             info.disassembly = buf;
@@ -299,8 +303,8 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
             std::snprintf(buf, sizeof(buf), "%s s%u, s[%u:%u], 0x%x", info.mnemonic.c_str(), sdst, sbase * 2, sbase * 2 + 1, off);
             info.disassembly = buf;
             summary.memOps++;
-        } else if ((w0 & 0xF0000000u) == 0x80000000u || (w0 & 0xF0000000u) == 0x90000000u) {
-            // SOP2
+        } else if ((w0 & 0xE0000000u) == 0x80000000u || (w0 & 0xF0000000u) == 0xA0000000u) {
+            // Full SOP2 range: 0x80..0xAF
             u32 op = (w0 >> 23) & 0x7Fu;
             u32 sdst = (w0 >> 16) & 0x7Fu;
             u32 ssrc1 = (w0 >> 8) & 0xFFu;

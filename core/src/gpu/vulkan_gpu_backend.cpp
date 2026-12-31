@@ -26,7 +26,12 @@ std::size_t effectiveGcnByteLength(const u8* code, std::size_t got) {
             if ((w0 & 0xFFu) == 255u || ((w0 >> 8) & 0xFFu) == 255u) sz = 8;
         } else if ((w0 & 0xFF800000u) == 0xBE800000u) {
             if ((w0 & 0xFFu) == 255u) sz = 8;
-        } else if ((w0 & 0xF0000000u) == 0x80000000u || (w0 & 0xF0000000u) == 0x90000000u) {
+        } else if ((w0 & 0xF0000000u) == 0xB0000000u) {
+            // SOPK (s_setreg_imm32_b32 = op 21 carries mandatory 32-bit literal word1)
+            const u32 op = (w0 >> 23) & 0x1Fu;
+            if (op == 21u) sz = 8;
+        } else if ((w0 & 0xE0000000u) == 0x80000000u || (w0 & 0xF0000000u) == 0xA0000000u) {
+            // Full SOP2 range: 0x80..0xAF
             if ((w0 & 0xFFu) == 255u || ((w0 >> 8) & 0xFFu) == 255u) sz = 8;
         } else if ((w0 & 0xFE000000u) == 0x7E000000u || (w0 & 0xFE000000u) == 0x7C000000u) {
             if ((w0 & 0x1FFu) == 255u) sz = 8;
