@@ -76,7 +76,7 @@ void registerLibSceAjm(HleRegistry& reg) {
                     if (outPtr != 0 && !stereo.empty()) {
                         ctx.mem.writeBytes(outPtr, stereo.data(), stereo.size() * sizeof(f32));
                     } else if (!stereo.empty() && frames > 0) {
-                        ctx.audio.pushFloatStereo(stereo.data(), frames);
+                        ctx.audio.pushResampledStereo(stereo.data(), frames, it->second.config().sampleRate);
                     }
                 }
                 jobsRun++;
@@ -90,6 +90,44 @@ void registerLibSceAjm(HleRegistry& reg) {
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "sceAjmBatchErrorDump", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceAjmInstanceExtend", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceAjmInstanceSwitch", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceAjmInstanceCodecType", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = 0; // SCE_AJM_CODEC_AT9_DEC
+    });
+    reg.registerFunc(kMod, "sceAjmMemoryRegister", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceAjmMemoryUnregister", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceAjmDecAt9ParseConfigData", [](HleContext& ctx, CpuState& cpu) {
+        // (configData4*, infoOut*)
+        VAddr cfgPtr = cpu.gpr[RDI];
+        VAddr infoOut = cpu.gpr[RSI];
+        u8 cfgBytes[4]{};
+        if (cfgPtr == 0 || !ctx.mem.readBytes(cfgPtr, cfgBytes, 4)) {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL));
+            return;
+        }
+        auto cfg = audio::parseAtrac9Config(cfgBytes);
+        if (!cfg.valid) {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL));
+            return;
+        }
+        if (infoOut != 0) {
+            ctx.mem.write(infoOut + 0, cfg.channels);
+            ctx.mem.write(infoOut + 4, static_cast<u32>(cfg.superframeBytes));
+            ctx.mem.write(infoOut + 8, cfg.frameSamples);
+            ctx.mem.write(infoOut + 12, cfg.sampleRate);
+            ctx.mem.write(infoOut + 16, cfg.superframeFrames);
+        }
         cpu.gpr[RAX] = SCE_OK;
     });
 }

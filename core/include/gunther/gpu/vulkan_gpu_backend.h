@@ -3,6 +3,7 @@
 #include "gunther/common/types.h"
 #include "gunther/gpu/gpu_backend.h"
 #include "gunther/gpu/shader_recompiler/gcn_spirv_compiler.h"
+#include "gunther/gpu/texture_cache/texture_cache.h"
 
 #include <mutex>
 #include <string>
@@ -60,15 +61,31 @@ public:
     bool loadShaderCache(const std::string& path);
     bool saveShaderCache(const std::string& path) const;
 
-    // Optional native Vulkan hook for creating real VkShaderModules / VkPipelines on device
+    // Optional native Vulkan hooks for creating real VkShaderModules / VkPipelines & submitting draws
     using CompilePipelineHook = bool (*)(const PipelineKey& key,
                                          const shader::CompiledSpirvShader& vs,
                                          const shader::CompiledSpirvShader& ps,
                                          void* userData);
+    using SubmitDrawHook = bool (*)(const PipelineKey& key,
+                                    const DrawCallState& draw,
+                                    const gcn::CachedTexture* tex0,
+                                    void* userData);
+    using CompileComputeHook = bool (*)(u64 csHash,
+                                        const shader::CompiledSpirvShader& cs,
+                                        const ComputeDispatchState& dispatch,
+                                        void* userData);
     void setPipelineHook(CompilePipelineHook hook, void* userData);
+    void setDrawHook(SubmitDrawHook hook, void* userData);
+    void setComputeHook(CompileComputeHook hook, void* userData);
 
+    void clearPipelineCaches();
+    void clearCaches();
     std::size_t cachedPipelineCount() const;
+    std::size_t cachedComputePipelineCount() const;
     std::size_t cachedShaderCount() const;
+    gcn::TextureCacheStats textureCacheStats() const;
+
+    static u64 hashPipelineKey(const PipelineKey& k);
 
 private:
     const shader::CompiledSpirvShader* getOrCompileStage(VAddr pgmAddr, shader::SpvStage stage);
@@ -76,9 +93,15 @@ private:
     MemoryManager& mem_;
     mutable std::mutex mutex_;
     shader::PersistentShaderCache shaderCache_;
+    gcn::TextureCache texCache_;
     std::unordered_map<PipelineKey, bool, PipelineKeyHash> pipelineCache_;
+    std::unordered_map<u64, bool> computePipelineCache_;
     CompilePipelineHook pipelineHook_ = nullptr;
     void* hookUser_ = nullptr;
+    SubmitDrawHook drawHook_ = nullptr;
+    void* drawHookUser_ = nullptr;
+    CompileComputeHook computeHook_ = nullptr;
+    void* computeHookUser_ = nullptr;
     GpuBackendStats stats_{};
 };
 

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace gunther::shader {
@@ -56,6 +57,7 @@ public:
                        const std::vector<SpvId>& interfaceIds);
     void setLocalSize(SpvId fnId, u32 x, u32 y, u32 z);
     void setOriginUpperLeft(SpvId fnId);
+    void setName(SpvId id, const std::string& name);
 
     // Decorations
     void decorateLocation(SpvId id, u32 location);
@@ -64,6 +66,7 @@ public:
     void decorateBlock(SpvId structTypeId);
     void decorateArrayStride(SpvId arrayTypeId, u32 stride);
     void decorateMemberOffset(SpvId structTypeId, u32 member, u32 byteOffset);
+    void decorateMatrixStride(SpvId structTypeId, u32 member, u32 stride, bool colMajor = true);
 
     // Types & constants (deduplicated where appropriate)
     SpvId typeVoid();
@@ -71,6 +74,7 @@ public:
     SpvId typeFloat(u32 bits = 32);
     SpvId typeInt(u32 bits = 32, bool isSigned = false);
     SpvId typeVector(SpvId elemType, u32 count);
+    SpvId typeMatrix(SpvId colVecType, u32 cols);
     SpvId typePointer(SpvStorageClass sc, SpvId pointeeType);
     SpvId typeFunction(SpvId retType, const std::vector<SpvId>& params = {});
     SpvId typeImage2D(SpvId sampledType, bool storage = false);
@@ -79,9 +83,11 @@ public:
     SpvId typeArray(SpvId elemType, SpvId lengthConstId);
     SpvId typeRuntimeArray(SpvId elemType);
 
+    SpvId constBool(bool val);
     SpvId constU32(u32 val);
     SpvId constI32(i32 val);
     SpvId constF32(f32 val);
+    SpvId constComposite(SpvId compositeType, const std::vector<SpvId>& constituents);
     SpvId addVariable(SpvId ptrType, SpvStorageClass sc);
 
     // Function & instruction emission
@@ -94,10 +100,14 @@ public:
     void emitAccessChain(SpvId resType, SpvId resId, SpvId basePtr, const std::vector<SpvId>& indices);
     void emitCompositeConstruct(SpvId resType, SpvId resId, const std::vector<SpvId>& parts);
     void emitCompositeExtract(SpvId resType, SpvId resId, SpvId composite, u32 index);
+    void emitVectorShuffle(SpvId resType, SpvId resId, SpvId vec1, SpvId vec2, const std::vector<u32>& comps);
+    void emitBitcast(SpvId resType, SpvId resId, SpvId operand);
+    void emitSelect(SpvId resType, SpvId resId, SpvId cond, SpvId objTrue, SpvId objFalse);
     void emitBinary(u16 opcode, SpvId resType, SpvId resId, SpvId a, SpvId b);
     void emitUnary(u16 opcode, SpvId resType, SpvId resId, SpvId a);
     void emitGlslExt(u32 extOpcode, SpvId resType, SpvId resId, const std::vector<SpvId>& args);
     void emitImageSampleImplicit(SpvId resType, SpvId resId, SpvId sampledImage, SpvId uv);
+    void emitImageSampleExplicitLod(SpvId resType, SpvId resId, SpvId sampledImage, SpvId uv, SpvId lod);
     void emitControlBarrier(SpvId execScope, SpvId memScope, SpvId semantics);
     void emitReturn();
     void emitBranch(SpvId targetLabel);
@@ -116,6 +126,7 @@ private:
 
     std::vector<u32> secEntry_;
     std::vector<u32> secExecMode_;
+    std::vector<u32> secNames_;
     std::vector<u32> secDecorations_;
     std::vector<u32> secTypesConsts_;
     std::vector<u32> secGlobals_;
@@ -126,6 +137,13 @@ private:
     SpvId f32Ty_ = 0;
     SpvId u32Ty_ = 0;
     SpvId i32Ty_ = 0;
+    SpvId trueId_ = 0;
+    SpvId falseId_ = 0;
+    std::unordered_map<u64, SpvId> vecTypeCache_;
+    std::unordered_map<u64, SpvId> ptrTypeCache_;
+    std::unordered_map<u32, SpvId> u32ConstCache_;
+    std::unordered_map<u32, SpvId> i32ConstCache_;
+    std::unordered_map<u32, SpvId> f32ConstCache_;
 };
 
 struct SpirvCheckResult {

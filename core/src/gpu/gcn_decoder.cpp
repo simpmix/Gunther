@@ -75,8 +75,10 @@ const char* vop2Name(u32 op) {
         case 29: return "v_xor_b32";
         case 31: return "v_mac_f32";
         case 32: return "v_madmk_f32";
+        case 33: return "v_madak_f32";
         case 37: return "v_add_i32";
         case 38: return "v_sub_i32";
+        case 39: return "v_subrev_i32";
         default: return "v_vop2_op";
     }
 }
@@ -89,12 +91,46 @@ const char* vop1Name(u32 op) {
         case 6: return "v_cvt_f32_u32";
         case 7: return "v_cvt_u32_f32";
         case 8: return "v_cvt_i32_f32";
+        case 32: return "v_fract_f32";
+        case 33: return "v_trunc_f32";
         case 34: return "v_rcp_f32";
+        case 35: return "v_rndne_f32";
+        case 36: return "v_floor_f32";
+        case 37: return "v_exp_f32";
+        case 38: return "v_log_f32";
         case 39: return "v_rsq_f32";
         case 40: return "v_sqrt_f32";
         case 41: return "v_sin_f32";
         case 42: return "v_cos_f32";
+        case 43: return "v_ceil_f32";
+        case 47: return "v_rsq_f32";
+        case 51: return "v_sqrt_f32";
+        case 53: return "v_sin_f32";
+        case 54: return "v_cos_f32";
         default: return "v_vop1_op";
+    }
+}
+
+const char* mimgName(u32 op) {
+    switch (op) {
+        case 0: return "image_load";
+        case 8: return "image_store";
+        case 32: return "image_sample";
+        case 33: return "image_sample_cl";
+        case 35: return "image_sample_l";
+        case 36: return "image_sample_b";
+        case 37: return "image_sample_lz";
+        case 40: return "image_sample_c";
+        default: return "image_sample_op";
+    }
+}
+
+const char* vintrpName(u32 op) {
+    switch (op) {
+        case 0: return "v_interp_p1_f32";
+        case 1: return "v_interp_p2_f32";
+        case 2: return "v_interp_mov_f32";
+        default: return "v_interp_op";
     }
 }
 
@@ -316,6 +352,57 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
                           info.mnemonic.c_str(), vdst, s0, s1, s2);
             info.disassembly = buf;
             summary.aluOps++;
+        } else if ((w0 & 0xFC000000u) == 0xF0000000u && pos + 8 <= sizeBytes) {
+            // MIMG (image load/store/sample, 64-bit)
+            info.word1 = readLE32(code + pos + 4);
+            info.sizeBytes = 8;
+            u32 op = (w0 >> 18) & 0x7Fu;
+            u32 vdata = (info.word1 >> 8) & 0xFFu;
+            u32 vaddr = info.word1 & 0xFFu;
+            u32 srsrc = (info.word1 >> 16) & 0x1Fu;
+            info.encoding = "MIMG";
+            info.mnemonic = mimgName(op);
+            summary.maxVgpr = std::max({summary.maxVgpr, vdata, vaddr});
+            summary.maxSgpr = std::max(summary.maxSgpr, srsrc * 4u);
+            std::snprintf(buf, sizeof(buf), "%s v%u, v%u, t#%u", info.mnemonic.c_str(), vdata, vaddr, srsrc);
+            info.disassembly = buf;
+            summary.memOps++;
+        } else if ((w0 & 0xFC000000u) == 0xE8000000u && pos + 8 <= sizeBytes) {
+            // MTBUF (typed buffer load/store, 64-bit)
+            info.word1 = readLE32(code + pos + 4);
+            info.sizeBytes = 8;
+            u32 op = (w0 >> 16) & 0x7u;
+            u32 vdata = (info.word1 >> 8) & 0xFFu;
+            info.encoding = "MTBUF";
+            info.mnemonic = (op < 4u) ? "tbuffer_load_format" : "tbuffer_store_format";
+            summary.maxVgpr = std::max(summary.maxVgpr, vdata);
+            std::snprintf(buf, sizeof(buf), "%s v%u", info.mnemonic.c_str(), vdata);
+            info.disassembly = buf;
+            summary.memOps++;
+        } else if ((w0 & 0xFC000000u) == 0xDC000000u && pos + 8 <= sizeBytes) {
+            // FLAT (unified address-space load/store, 64-bit)
+            info.word1 = readLE32(code + pos + 4);
+            info.sizeBytes = 8;
+            u32 op = (w0 >> 18) & 0x7Fu;
+            u32 vdst = (info.word1 >> 24) & 0xFFu;
+            info.encoding = "FLAT";
+            info.mnemonic = (op < 24u) ? "flat_load_op" : "flat_store_op";
+            summary.maxVgpr = std::max(summary.maxVgpr, vdst);
+            std::snprintf(buf, sizeof(buf), "%s_%u v%u", info.mnemonic.c_str(), op, vdst);
+            info.disassembly = buf;
+            summary.memOps++;
+        } else if ((w0 & 0xFC000000u) == 0xC8000000u) {
+            // VINTRP (pixel shader attribute interpolation, 32-bit)
+            u32 op = (w0 >> 16) & 0x3u;
+            u32 vdst = (w0 >> 18) & 0xFFu;
+            u32 attr = (w0 >> 10) & 0x3Fu;
+            u32 chan = (w0 >> 8) & 0x3u;
+            info.encoding = "VINTRP";
+            info.mnemonic = vintrpName(op);
+            summary.maxVgpr = std::max(summary.maxVgpr, vdst);
+            std::snprintf(buf, sizeof(buf), "%s v%u, attr%u.%c", info.mnemonic.c_str(), vdst, attr, "xyzw"[chan]);
+            info.disassembly = buf;
+            summary.aluOps++;
         } else if ((w0 & 0xFC000000u) == 0xE0000000u && pos + 8 <= sizeBytes) {
             // MUBUF
             info.word1 = readLE32(code + pos + 4);
@@ -396,12 +483,16 @@ std::string translateGcnToGlsl(const u8* code, std::size_t sizeBytes, std::size_
            " | VGPRs: " + std::to_string(s.maxVgpr + 1) +
            " | Exports: " + std::to_string(s.exportCount) + "\n\n";
     out += "layout(location = 0) in vec4 v_in0;\n";
+    out += "layout(location = 1) in vec2 v_uv0;\n";
     out += "layout(location = 0) out vec4 o_color0;\n";
-    out += "layout(std140, binding = 0) uniform PushCB { vec4 cb[16]; };\n\n";
+    out += "layout(set = 0, binding = 0) uniform sampler2D u_tex0;\n";
+    out += "layout(std140, set = 0, binding = 1) uniform PushCB { vec4 cb[16]; };\n\n";
     out += "void main() {\n";
     out += "    uint s[16];\n";
     out += "    vec4 v[16];\n";
+    out += "    bool vcc = true;\n";
     out += "    v[1] = v_in0;\n";
+    out += "    v[2] = vec4(v_uv0, 0.0, 1.0);\n";
     char line[256];
 
     auto fmtSrcF = [](u32 src) -> std::string {
@@ -447,6 +538,26 @@ std::string translateGcnToGlsl(const u8* code, std::size_t sizeBytes, std::size_
             std::string b = fmtSrcF((ins.word1 >> 9) & 0x1FFu);
             std::string c = fmtSrcF((ins.word1 >> 18) & 0x1FFu);
             out += "    v[" + std::to_string(vdst) + "].x = fma(" + a + ", " + b + ", " + c + "); // " + ins.mnemonic + "\n";
+        } else if (ins.encoding == "VOP3" && (ins.mnemonic == "v_min3_f32" || ins.mnemonic == "v_max3_f32" || ins.mnemonic == "v_med3_f32")) {
+            u32 vdst = ins.word0 & 15u;
+            std::string a = fmtSrcF(ins.word1 & 0x1FFu);
+            std::string b = fmtSrcF((ins.word1 >> 9) & 0x1FFu);
+            std::string c = fmtSrcF((ins.word1 >> 18) & 0x1FFu);
+            if (ins.mnemonic == "v_min3_f32")
+                out += "    v[" + std::to_string(vdst) + "].x = min(min(" + a + ", " + b + "), " + c + "); // v_min3_f32\n";
+            else if (ins.mnemonic == "v_max3_f32")
+                out += "    v[" + std::to_string(vdst) + "].x = max(max(" + a + ", " + b + "), " + c + "); // v_max3_f32\n";
+            else
+                out += "    v[" + std::to_string(vdst) + "].x = clamp(" + a + ", min(" + b + ", " + c + "), max(" + b + ", " + c + ")); // v_med3_f32\n";
+        } else if (ins.encoding == "MIMG") {
+            u32 vdata = (ins.word1 >> 8) & 15u;
+            std::snprintf(line, sizeof(line), "    v[%u] = texture(u_tex0, v_uv0); // %s\n", vdata, ins.mnemonic.c_str());
+            out += line;
+        } else if (ins.encoding == "VINTRP") {
+            u32 vdst = (w >> 18) & 15u;
+            u32 chan = (w >> 8) & 3u;
+            std::snprintf(line, sizeof(line), "    v[%u].x = v_in0.%c; // %s\n", vdst, "xyzw"[chan], ins.mnemonic.c_str());
+            out += line;
         } else if (ins.encoding == "VOP2") {
             u32 op = (w >> 25) & 0x3Fu;
             u32 vdst = (w >> 17) & 15u;
@@ -455,8 +566,10 @@ std::string translateGcnToGlsl(const u8* code, std::size_t sizeBytes, std::size_
             std::string a = fmtSrcF(src0);
             std::snprintf(line, sizeof(line), "    v[%u].x = ", vdst);
             out += line;
-            if (op == 3) out += a + " + v[" + std::to_string(vsrc1) + "].x; // v_add_f32\n";
+            if (op == 0) out += "vcc ? v[" + std::to_string(vsrc1) + "].x : " + a + "; // v_cndmask_b32\n";
+            else if (op == 3) out += a + " + v[" + std::to_string(vsrc1) + "].x; // v_add_f32\n";
             else if (op == 4) out += a + " - v[" + std::to_string(vsrc1) + "].x; // v_sub_f32\n";
+            else if (op == 5) out += "v[" + std::to_string(vsrc1) + "].x - " + a + "; // v_subrev_f32\n";
             else if (op == 8) out += a + " * v[" + std::to_string(vsrc1) + "].x; // v_mul_f32\n";
             else if (op == 31) out += "fma(" + a + ", v[" + std::to_string(vsrc1) + "].x, v[" + std::to_string(vdst) + "].x); // v_mac_f32\n";
             else if (op == 15) out += "min(" + a + ", v[" + std::to_string(vsrc1) + "].x); // v_min_f32\n";
@@ -470,12 +583,20 @@ std::string translateGcnToGlsl(const u8* code, std::size_t sizeBytes, std::size_
             std::snprintf(line, sizeof(line), "    v[%u].x = ", vdst);
             out += line;
             if (op == 1) out += a + "; // v_mov_b32\n";
+            else if (op == 32) out += "fract(" + a + "); // v_fract_f32\n";
+            else if (op == 33) out += "trunc(" + a + "); // v_trunc_f32\n";
             else if (op == 34) out += "1.0 / " + a + "; // v_rcp_f32\n";
-            else if (op == 39) out += "inversesqrt(" + a + "); // v_rsq_f32\n";
-            else if (op == 40) out += "sqrt(" + a + "); // v_sqrt_f32\n";
-            else if (op == 41) out += "sin(" + a + "); // v_sin_f32\n";
-            else if (op == 42) out += "cos(" + a + "); // v_cos_f32\n";
+            else if (op == 36) out += "floor(" + a + "); // v_floor_f32\n";
+            else if (op == 37) out += "exp2(" + a + "); // v_exp_f32\n";
+            else if (op == 38) out += "log2(" + a + "); // v_log_f32\n";
+            else if (op == 39 || op == 47) out += "inversesqrt(" + a + "); // v_rsq_f32\n";
+            else if (op == 40 || op == 51) out += "sqrt(" + a + "); // v_sqrt_f32\n";
+            else if (op == 41 || op == 53) out += "sin(" + a + "); // v_sin_f32\n";
+            else if (op == 42 || op == 54) out += "cos(" + a + "); // v_cos_f32\n";
+            else if (op == 43) out += "ceil(" + a + "); // v_ceil_f32\n";
             else out += a + "; // " + ins.mnemonic + "\n";
+        } else if (ins.mnemonic == "s_barrier") {
+            out += "    barrier(); // s_barrier\n";
         } else if (ins.encoding == "EXP") {
             u32 target = (w >> 4) & 0x3Fu;
             u32 vsrc0 = ins.word1 & 15u;

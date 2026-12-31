@@ -17,6 +17,7 @@
 #include "gunther/gpu/texture_cache/bcn_decoder.h"
 #include "gunther/gpu/texture_cache/bcn_vk_shaders.h"
 #include "gunther/gpu/texture_cache/gcn_tiling.h"
+#include "gunther/gpu/texture_cache/texture_cache.h"
 #include "gunther/loader/dynamic_linker.h"
 #include "gunther/loader/nid.h"
 #include "gunther/loader/pkg_parser.h"
@@ -1994,8 +1995,510 @@ void testProjectValkyrie() {
               hle.resolve("sceNpGetOnlineId", "libSceNpManager") != 0 &&
               hle.resolve("scePadSetMotionSensorState", "libScePad") != 0 &&
               hle.resolve("sceGnmInitializeDefaultHardwareState", "libSceGnmDriver") != 0 &&
-              hle.resolve("sceGnmGetNumCUs", "libSceGnmDriver") != 0,
+              hle.resolve("sceGnmGetNumCUs", "libSceGnmDriver") != 0 &&
+              hle.resolve("sceAjmDecAt9ParseConfigData", "libSceAjm") != 0 &&
+              hle.resolve("sceAjmInstanceExtend", "libSceAjm") != 0,
               "v7.2.0 compatibility pack (+40 Orbis symbols) registered cleanly");
+    }
+
+    // 19. TextureCache (detile + BC1 + FP16 + R32F + LRU + invalidation) & BC7 Mode 5
+    {
+        // BC7 Mode 5 synthetic block: mode=0x20 (6 bits), rot=1 (swap R&A), r0=127 r1=0 g0=0 g1=0 b0=0 b1=0 a0=0x10 a1=0xF0
+        u8 bc7m5[16]{};
+        u32 bp = 0;
+        auto writeBits = [&](u32 val, u32 n) {
+            for (u32 i = 0; i < n; ++i) {
+                if ((val >> i) & 1u) bc7m5[bp >> 3] |= static_cast<u8>(1u << (bp & 7u));
+                bp++;
+            }
+        };
+        writeBits(0x20u, 6); // mode 5
+        writeBits(1u, 2);    // rot=1 (swap R and A)
+        writeBits(127u, 7); writeBits(0u, 7); // R0=255, R1=0
+        writeBits(0u, 7);   writeBits(0u, 7); // G0=0, G1=0
+        writeBits(0u, 7);   writeBits(0u, 7); // B0=0, B1=0
+        writeBits(0x20u, 8); writeBits(0xE0u, 8); // A0=0x20, A1=0xE0
+        for (int i = 0; i < 16; ++i) writeBits(i == 0 ? 0u : (i == 15 ? 3u : 0u), i == 0 ? 1 : 2); // cIdx
+        for (int i = 0; i < 16; ++i) writeBits(i == 0 ? 0u : (i == 15 ? 3u : 0u), i == 0 ? 1 : 2); // aIdx
+        std::vector<u8> m5Rgba;
+        bool m5Ok = gcn::decodeBcnToRgba8(gcn::GcnPixelFormat::BC7, bc7m5, 4, 4, m5Rgba);
+        // After swap(R, A): pixel 0 has R=0x20, A=255; pixel 15 has R=0xE0, A=0
+        CHECK(m5Ok && m5Rgba[0] == 0x20 && m5Rgba[3] == 255 &&
+              m5Rgba[15 * 4 + 0] == 0xE0 && m5Rgba[15 * 4 + 3] == 0,
+              "BC7 Mode 5 decoder handles planar RGB+A, anchor bits, and rotation swap accurately");
+
+        // FP16 (RGBA16F) & R32F conversion
+        u16 fp16Px[4] = { 0x3C00u /*1.0*/, 0x3800u /*0.5*/, 0x0000u /*0.0*/, 0x3C00u /*1.0*/ };
+        std::vector<u8> fp16Out;
+        bool fp16Ok = gcn::TextureCache::convertLinearToRgba8(
+            gcn::GcnPixelFormat::R16G16B16A16Float, reinterpret_cast<const u8*>(fp16Px), sizeof(fp16Px), 1, 1, fp16Out);
+        f32 r32Val = 0.5f;
+        std::vector<u8> r32Out;
+        bool r32Ok = gcn::TextureCache::convertLinearToRgba8(
+            gcn::GcnPixelFormat::R32Float, reinterpret_cast<const u8*>(&r32Val), sizeof(r32Val), 1, 1, r32Out);
+        CHECK(fp16Ok && fp16Out[0] == 255 && fp16Out[1] >= 127 && fp16Out[1] <= 128 && fp16Out[2] == 0 && fp16Out[3] == 255 &&
+              r32Ok && r32Out[0] >= 127 && r32Out[0] <= 128,
+              "TextureCache converts IEEE FP16 (RGBA16F) and R32F to RGBA8888 accurately");
+
+        // End-to-end Thin1D tiled RGBA8 fetch + cache hit + guest mutation invalidation + LRU eviction
+        MemoryManager mm;
+        mm.mapRegion(0x700000, 0x10000, MemProt::RW, "tex_mem");
+        const u32 w = 8, h = 8;
+        std::vector<u8> linear(w * h * 4, 0xAAu);
+        linear[0] = 0x11; linear[1] = 0x22; linear[2] = 0x33; linear[3] = 0xFF;
+        std::vector<u8> tiled(w * h * 4, 0);
+        gcn::tileSurface(linear.data(), tiled.data(), w, h, 4, gcn::TileMode::Thin1D, false);
+        mm.writeBytes(0x700000, tiled.data(), tiled.size());
+
+        gcn::ImageResourceDesc tDesc{};
+        tDesc.words[0] = static_cast<u32>(0x700000u >> 8);
+        tDesc.words[1] = (10u << 20); // RGBA8Unorm
+        tDesc.words[2] = (w - 1u) | ((h - 1u) << 14);
+        tDesc.words[3] = (13u << 20); // Thin1D
+
+        gcn::TextureCache tc(64u * 1024u);
+        const auto* c1 = tc.fetch(mm, tDesc);
+        const auto* c2 = tc.fetch(mm, tDesc);
+        CHECK(c1 != nullptr && c2 == c1 && c1->rgba8[0] == 0x11 && c1->rgba8[1] == 0x22 &&
+              c1->rgba8[2] == 0x33 && tc.stats().hits == 1 && tc.stats().misses == 1,
+              "TextureCache detiles Thin1D guest surface and serves content-hashed LRU hit");
+
+        linear[0] = 0xEE;
+        gcn::tileSurface(linear.data(), tiled.data(), w, h, 4, gcn::TileMode::Thin1D, false);
+        mm.writeBytes(0x700000, tiled.data(), tiled.size());
+        const auto* c3 = tc.fetch(mm, tDesc);
+        CHECK(c3 != nullptr && c3->rgba8[0] == 0xEE && tc.stats().misses == 2,
+              "TextureCache detects modified guest texture memory and re-decodes cleanly");
+
+        // validateSpirvBinary rejects malformed SPIR-V modules cleanly
+        CHECK(!shader::validateSpirvBinary({shader::SpirvEmitter::kMagic, 0x00010300u, 0, 10, 0}).ok,
+              "validateSpirvBinary rejects missing OpEntryPoint");
+    }
+
+    // 20. GCN MIMG/MTBUF/VINTRP/FLAT decode + VS/PS textured/math SPIR-V 1.3 + DrawHook/ComputeHook
+    {
+        const u32 texShader[] = {
+            0xC8000000u,                         // VINTRP v_interp_p1_f32 v0, attr0.x
+            0xF0800000u, 0x00000404u,            // MIMG image_sample v4, v4, t#0
+            0x06000301u,                         // VOP2 v_add_f32
+            0x7E044000u,                         // VOP1 v_fract_f32 (op=32)
+            0xD0000000u | (340u << 17) | 1u, 0x00040200u, // VOP3 v_med3_f32
+            0xF800080Fu, 0x00000004u,            // EXP mrt0 v4 done
+            0xBF810000u,                         // s_endpgm
+        };
+        auto dec = analyzeGcnShader(reinterpret_cast<const u8*>(texShader), sizeof(texShader));
+        bool sawVintrp = false, sawMimg = false;
+        for (const auto& ins : dec.instructions) {
+            if (ins.encoding == "VINTRP") sawVintrp = true;
+            if (ins.encoding == "MIMG") sawMimg = true;
+        }
+        auto psSpv = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(texShader), sizeof(texShader),
+                                               shader::SpvStage::Fragment);
+        auto psChk = shader::validateSpirvBinary(psSpv.spirv);
+        auto glsl = translateGcnToGlsl(reinterpret_cast<const u8*>(texShader), sizeof(texShader));
+        CHECK(sawVintrp && sawMimg && psSpv.valid && psChk.ok && psSpv.bindings.size() == 1 &&
+              psSpv.bindings[0].kind == 2 && glsl.find("texture(u_tex0") != std::string::npos,
+              "GCN VINTRP + MIMG + VOP1/VOP3 lowered to valid SPIR-V 1.3 (SampledImage2D) & GLSL texture()");
+
+        const u32 vsMath[] = {
+            0x06000301u,              // v_add_f32
+            0xF80008CFu, 0x00000000u, // EXP POS0 (target=12) v0 done
+            0xBF810000u,              // s_endpgm
+        };
+        auto vsSpv = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(vsMath), sizeof(vsMath),
+                                               shader::SpvStage::Vertex);
+        CHECK(vsSpv.valid && vsSpv.outputMask == 0x3u,
+              "GCN VS emits valid SPIR-V 1.3 with matched Position + Color + UV outputs");
+
+        // LiverpoolVkBackend drawHook + computeHook + clearCaches check
+        MemoryManager mm;
+        mm.mapRegion(0x610000, 0x2000, MemProt::RW, "vk_hooks");
+        const u32 csPgm[] = { 0xE0000000u, 0x00000100u, 0xBF8A0000u, 0xBF810000u };
+        mm.writeBytes(0x610000, vsMath, sizeof(vsMath));
+        mm.writeBytes(0x610400, texShader, sizeof(texShader));
+        mm.writeBytes(0x610800, csPgm, sizeof(csPgm));
+        gpu::LiverpoolVkBackend vk(mm);
+        int drawHookHits = 0, csHookHits = 0;
+        vk.setDrawHook([](const gpu::PipelineKey&, const gpu::DrawCallState& d, const gcn::CachedTexture*, void* ud) -> bool {
+            if (d.vertexCount == 3) (*static_cast<int*>(ud))++;
+            return true;
+        }, &drawHookHits);
+        vk.setComputeHook([](u64, const shader::CompiledSpirvShader& cs, const gpu::ComputeDispatchState&, void* ud) -> bool {
+            if (cs.valid) (*static_cast<int*>(ud))++;
+            return true;
+        }, &csHookHits);
+        GpuVertex tri[3] = { {0, 0.5f, 0.5f, 0xFFFFFFFFu}, {-0.5f, -0.5f, 0.5f, 0xFFFFFFFFu}, {0.5f, -0.5f, 0.5f, 0xFFFFFFFFu} };
+        gpu::DrawCallState d{};
+        d.vsPgmAddr = 0x610000; d.psPgmAddr = 0x610400; d.vertices = tri; d.vertexCount = 3;
+        CHECK(vk.executeDraw(d) && vk.executeDraw(d) && vk.executeCompute({0x610800, 2, 1, 1}) &&
+              drawHookHits == 2 && csHookHits == 1 && vk.backendStats().pipelineCacheHits == 1,
+              "LiverpoolVkBackend invokes drawHook/computeHook and tracks pipelineCacheHits");
+        vk.clearCaches();
+        CHECK(vk.cachedShaderCount() == 0 && vk.cachedPipelineCount() == 0,
+              "LiverpoolVkBackend::clearCaches wipes shader, texture, and pipeline caches cleanly");
+    }
+
+    // 21. LiverpoolGpu IT_DRAW_INDEX_OFFSET_2 + TRISTRIP + x86_lifter 0x66 guard & new ops + AudioMixer resampler
+    {
+        MemoryManager mm;
+        mm.mapRegion(0x540000, 0x4000, MemProt::RW, "pm4_off2");
+        GpuVertex verts[5] = {
+            {-0.9f, -0.9f, 0.5f, 0xFF000000u}, // skipped via indexOffset=1
+            {-0.5f, -0.5f, 0.5f, 0xFF00FF00u},
+            { 0.5f, -0.5f, 0.5f, 0xFF00FF00u},
+            {-0.5f,  0.5f, 0.5f, 0xFF00FF00u},
+            { 0.5f,  0.5f, 0.5f, 0xFF00FF00u},
+        };
+        u16 idxs[4] = {0, 1, 2, 3};
+        mm.writeBytes(0x541000, verts, sizeof(verts));
+        mm.writeBytes(0x542000, idxs, sizeof(idxs));
+        u32 dcb[] = {
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::CB_COLOR0_CLEAR_WORD0, 0xFF000000u,
+            pm4Type3Header(Pm4Opcode::IT_SET_UCONFIG_REG, 2), LiverpoolReg::VGT_PRIMITIVE_TYPE_UC, 6u, // TRISTRIP
+            pm4Type3Header(Pm4Opcode::IT_SET_SH_REG, 3), LiverpoolReg::SPI_SHADER_USER_DATA_VS0, 0x00541000u, 0u,
+            pm4Type3Header(Pm4Opcode::IT_DRAW_INDEX_OFFSET_2, 4), 1u /*indexOffset*/, 4u, 0x00542000u, 0u,
+        };
+        mm.writeBytes(0x540000, dcb, sizeof(dcb));
+        LiverpoolGpu gpu(mm);
+        gpu.resizeFramebuffer(160, 90);
+        gpu.submitCommandBuffer(0x540000, sizeof(dcb));
+        gpu.presentDirect();
+        std::vector<u8> fb; u32 fw = 0, fh = 0; u64 fid = 0;
+        gpu.copyFrontBuffer(fb, fw, fh, fid);
+        std::size_t center = (45u * 160u + 80u) * 4u;
+        CHECK(fb[center] == 0 && fb[center + 1] == 0xFF && gpu.stats().primitivesDrawn == 2,
+              "LiverpoolGpu IT_DRAW_INDEX_OFFSET_2 renders offset TRISTRIP quad accurately");
+
+        // x86_lifter rejects 66 0F 58 (ADDPD) cleanly so it cannot mis-lift as float ADDPS
+        mm.mapRegion(0x407000, 0x1000, MemProt::RWX, "lift_v8");
+        const u8 addPd[] = { 0x66, 0x0F, 0x58, 0xC1, 0xF4 };
+        mm.writeBytes(0x407000, addPd, sizeof(addPd));
+        auto pdBlk = jit::liftX86BlockToIr(mm, 0x407000, 8);
+        CHECK(pdBlk.endsWithFallback, "x86_lifter rejects 0x66 ADDPD instead of mis-lifting as ADDPS");
+
+        // Differential check: ALU rAX imm32 + IMUL r,r + ROR r,imm8 + MOVSXD r64,r32
+        const u8 v8Code[] = {
+            0xB8, 0x05, 0x00, 0x00, 0x00, // mov eax, 5
+            0x05, 0x03, 0x00, 0x00, 0x00, // add eax, 3  -> 8
+            0xBB, 0xFC, 0xFF, 0xFF, 0xFF, // mov ebx, -4
+            0x48, 0x63, 0xDB,             // movsxd rbx, ebx -> 0xFFFFFFFFFFFFFFFC
+            0x0F, 0xAF, 0xC3,             // imul eax, ebx -> -32 (0xFFFFFFE0)
+            0xC1, 0xC8, 0x04,             // ror eax, 4 -> 0x0FFFFFFE
+            0xF4,                         // hlt
+        };
+        mm.writeBytes(0x407100, v8Code, sizeof(v8Code));
+        X86_64Cpu ref(mm);
+        ref.reset(); ref.state().rip = 0x407100; ref.run(10);
+        auto v8Blk = jit::liftX86BlockToIr(mm, 0x407100, 16);
+        CpuState irSt{}; irSt.reset();
+        auto irRes = jit::executeIrBlock(v8Blk, irSt, mm);
+        CHECK(irRes.ok && !v8Blk.endsWithFallback &&
+              irSt.gpr[RAX] == ref.state().gpr[RAX] &&
+              irSt.gpr[RBX] == ref.state().gpr[RBX] &&
+              irSt.gpr[RAX] == 0x0FFFFFFEu,
+              "x86_lifter ADD EAX,imm32 + MOVSXD + IMUL r,r + ROR match X86_64Cpu bit-exact");
+
+        // AudioMixer resampler (24kHz -> 48kHz doubles frame count) & soft limiter
+        AudioMixer mixer;
+        mixer.setMasterVolume(1.0f);
+        f32 src24k[200]{};
+        for (int i = 0; i < 100; ++i) {
+            src24k[i * 2] = 2.5f; // overdrive should soft-limit <= 1.0f
+            src24k[i * 2 + 1] = std::numeric_limits<f32>::quiet_NaN();
+        }
+        std::size_t pushed = mixer.pushResampledStereo(src24k, 100, 24000);
+        f32 pulled[400]{};
+        mixer.pullFloatStereo(pulled, 200);
+        CHECK(pushed == 200 && std::isfinite(pulled[0]) && pulled[0] > 0.95f && pulled[0] <= 1.0f && pulled[1] == 0.0f,
+              "AudioMixer::pushResampledStereo doubles 24kHz->48kHz with NaN-safe soft-knee limiting");
+
+        // ir_optimizer folds NOT(const), NEG(const), x&0, x|x
+        jit::IrBlock ob{};
+        jit::ValueId c7 = ob.emit({jit::IrOp::Const64, jit::IrType::U64, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 7, 0, 8});
+        jit::ValueId c0 = ob.emit({jit::IrOp::Const64, jit::IrType::U64, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 0, 0, 8});
+        jit::ValueId a0 = ob.emit({jit::IrOp::And, jit::IrType::U64, jit::kInvalidValue, c7, c0, jit::kInvalidValue, 0, 0, 8});
+        jit::ValueId nv = ob.emit({jit::IrOp::Not, jit::IrType::U64, jit::kInvalidValue, c7, jit::kInvalidValue, jit::kInvalidValue, 0, 0, 8});
+        ob.emit({jit::IrOp::WriteGpr, jit::IrType::Void, jit::kInvalidValue, a0, jit::kInvalidValue, jit::kInvalidValue, 0, RAX, 8});
+        ob.emit({jit::IrOp::WriteGpr, jit::IrType::Void, jit::kInvalidValue, nv, jit::kInvalidValue, jit::kInvalidValue, 0, RBX, 8});
+        auto os = jit::optimizeIrBlock(ob);
+        CpuState optSt{}; optSt.reset();
+        jit::executeIrBlock(ob, optSt, mm);
+        CHECK(os.constantsFolded >= 2 && optSt.gpr[RAX] == 0 && optSt.gpr[RBX] == ~7ULL,
+              "ir_optimizer folds AND/NOT constants accurately");
+    }
+
+    // 22. Regression tests for review fixes (soft-knee continuity, JIT flags/fallbacks, GSHC v2, MIMG image_load, clearPipelineCaches, IMul fold, index overflow)
+    {
+        // AudioMixer C1-continuous soft-knee limiter around +-0.85 threshold
+        AudioMixer m;
+        m.setMasterVolume(1.0f);
+        f32 kneeIn[4] = {0.849f, -0.849f, 0.851f, -0.851f};
+        f32 kneeOut[4]{};
+        m.pushFloatStereo(kneeIn, 2);
+        m.pullFloatStereo(kneeOut, 2);
+        CHECK(std::fabs(kneeOut[2] - kneeOut[0]) < 0.01f &&
+              kneeOut[2] >= kneeOut[0] && kneeOut[2] <= 1.0f &&
+              std::fabs(kneeOut[3] - kneeOut[1]) < 0.01f &&
+              kneeOut[3] <= kneeOut[1] && kneeOut[3] >= -1.0f,
+              "AudioMixer soft-knee limiter is continuous & monotonic across +-0.85");
+
+        // x86_lifter: NEG computes exact CF/ZF/OF flags; 0x66 BSWAP/Jcc rejected; SHL->Jcc & INC->JC guarded
+        MemoryManager mm;
+        mm.mapRegion(0x408000, 0x2000, MemProt::RWX, "jit_reg");
+        const u8 negProg[] = {
+            0xB8, 0x00, 0x00, 0x00, 0x80, // mov eax, 0x80000000
+            0xF7, 0xD8,                   // neg eax -> 0x80000000, CF=1, OF=1, SF=1, ZF=0
+            0xF4
+        };
+        mm.writeBytes(0x408000, negProg, sizeof(negProg));
+        X86_64Cpu negRef(mm); negRef.reset(); negRef.state().rip = 0x408000; negRef.run(10);
+        auto negBlk = jit::liftX86BlockToIr(mm, 0x408000, 8);
+        CpuState negSt{}; negSt.reset();
+        jit::executeIrBlock(negBlk, negSt, mm);
+        CHECK(!negBlk.endsWithFallback && negSt.gpr[RAX] == negRef.state().gpr[RAX] &&
+              negSt.flag(RFlags::CF) == negRef.state().flag(RFlags::CF) &&
+              negSt.flag(RFlags::OF) == negRef.state().flag(RFlags::OF) &&
+              negSt.flag(RFlags::ZF) == negRef.state().flag(RFlags::ZF),
+              "x86_lifter NEG computes exact CF/OF/ZF flags matching X86_64Cpu");
+
+        const u8 bswap66[] = {0x66, 0x0F, 0xC8, 0xF4};
+        mm.writeBytes(0x408100, bswap66, sizeof(bswap66));
+        CHECK(jit::liftX86BlockToIr(mm, 0x408100, 4).endsWithFallback,
+              "x86_lifter rejects 0x66 BSWAP cleanly");
+
+        const u8 shlJne[] = {0x83, 0xC3, 0x01, 0xC1, 0xE0, 0x01, 0x75, 0xF8};
+        mm.writeBytes(0x408200, shlJne, sizeof(shlJne));
+        CHECK(jit::liftX86BlockToIr(mm, 0x408200, 8).endsWithFallback,
+              "x86_lifter guards SHL followed by JNE against stale flags");
+
+        const u8 incJc[] = {0xFF, 0xC0, 0x72, 0x04};
+        mm.writeBytes(0x408300, incJc, sizeof(incJc));
+        CHECK(jit::liftX86BlockToIr(mm, 0x408300, 8).endsWithFallback,
+              "x86_lifter guards INC followed by JC because INC preserves CF");
+
+        // AArch64 JIT: ComputeFlagsLogic emits ADDS XZR, Xn, #0 (clears C/V) & rejects ADD/TEST + JBE/JA
+        const u8 logicJa[] = {0x85, 0xC0, 0x77, 0x04}; // test eax, eax; ja +4
+        mm.writeBytes(0x408400, logicJa, sizeof(logicJa));
+        auto logicJaBlk = jit::liftX86BlockToIr(mm, 0x408400, 8);
+        jit::AArch64JitBackend a64(mm);
+        a64.init(1024 * 1024, false);
+        CHECK(a64.compileIrBlock(logicJaBlk, 1) == nullptr,
+              "AArch64JitBackend bails out on LOGIC/ADD + JA instead of emitting inverted HI");
+
+        const u8 logicTest[] = {0x85, 0xC0, 0x75, 0x04}; // test eax, eax; jne +4
+        mm.writeBytes(0x408500, logicTest, sizeof(logicTest));
+        auto logicNeBlk = jit::liftX86BlockToIr(mm, 0x408500, 8);
+        const auto* logicNeCb = a64.compileIrBlock(logicNeBlk, 1);
+        bool sawAddsZero = false;
+        if (logicNeCb) {
+            for (u32 w : logicNeCb->hostWords) {
+                if ((w & 0x7FFFFC1Fu) == 0x3100001Fu) sawAddsZero = true; // ADDS (W/X)ZR, reg, #0
+            }
+        }
+        CHECK(logicNeCb != nullptr && sawAddsZero,
+              "AArch64JitBackend lowers ComputeFlagsLogic with ADDS ZR, reg, #0 to clear C/V");
+
+        // MIMG image_load (op=0) must NOT declare a SampledImage2D binding or emit OpImageSampleImplicitLod
+        const u32 imgLoadShader[] = {0xF0000000u, 0x00000404u, 0xF800080Fu, 0x00000004u, 0xBF810000u};
+        auto imgLoadSpv = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(imgLoadShader), sizeof(imgLoadShader),
+                                                    shader::SpvStage::Fragment);
+        bool hasSampleOp = false;
+        for (std::size_t pos = 5; pos < imgLoadSpv.spirv.size();) {
+            u32 wc = imgLoadSpv.spirv[pos] >> 16;
+            if ((imgLoadSpv.spirv[pos] & 0xFFFFu) == 87u) hasSampleOp = true;
+            if (wc == 0) break;
+            pos += wc;
+        }
+        CHECK(imgLoadSpv.valid && imgLoadSpv.bindings.empty() && !hasSampleOp,
+              "GCN MIMG image_load does not falsely emit OpImageSampleImplicitLod or sampler binding");
+
+        // PersistentShaderCache v2 preserves reflection metadata & keeps existing cache on corrupt load
+        const std::string gshcPath = "test_valkyrie_v2.gshc";
+        const u32 csMeta[] = {0xD8000000u, 0x00000000u, 0xE0000000u, 0x00000100u, 0xBF8A0000u, 0xBF810000u};
+        auto csCompiled = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csMeta), sizeof(csMeta),
+                                                    shader::SpvStage::GLCompute);
+        shader::PersistentShaderCache sc;
+        sc.insert(csCompiled);
+        bool saved = sc.saveToFile(gshcPath);
+        shader::PersistentShaderCache sc2;
+        bool loaded = sc2.loadFromFile(gshcPath);
+        const auto* hit = sc2.find(csCompiled.contentHash, shader::SpvStage::GLCompute);
+        std::remove(gshcPath.c_str());
+        const std::string badPath = "test_valkyrie_corrupt.gshc";
+        {
+            std::ofstream ofs(badPath, std::ios::binary | std::ios::trunc);
+            u32 hdr[3] = {0x43485347u, 2u, 1u};
+            ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        }
+        bool badLoaded = sc2.loadFromFile(badPath);
+        std::remove(badPath.c_str());
+
+        // Reject invalid SpvStage bytes (1 and 99) and invalid binding kind in .gshc v2 without wiping live entries
+        auto writeBadGshc = [](const std::string& p, u8 st, u32 bindCount, u8 bindKind) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            u32 hdr[3] = {0x43485347u, 2u, 1u};
+            u64 fakeHash = 0xDEADBEEFULL;
+            u32 meta[8] = {64, 1, 1, 0, 0, 0, bindCount, 0};
+            ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+            ofs.write(reinterpret_cast<const char*>(&fakeHash), 8);
+            ofs.write(reinterpret_cast<const char*>(&st), 1);
+            ofs.write(reinterpret_cast<const char*>(meta), sizeof(meta));
+            for (u32 b = 0; b < bindCount; ++b) {
+                u32 zero = 0;
+                ofs.write(reinterpret_cast<const char*>(&zero), 4);
+                ofs.write(reinterpret_cast<const char*>(&zero), 4);
+                ofs.write(reinterpret_cast<const char*>(&bindKind), 1);
+                ofs.write(reinterpret_cast<const char*>(&zero), 4);
+            }
+        };
+        const std::string badStagePath = "test_valkyrie_badstage.gshc";
+        const std::string badStage1Path = "test_valkyrie_badstage1.gshc";
+        const std::string badBindPath = "test_valkyrie_badbind.gshc";
+        writeBadGshc(badStagePath, 99u, 0u, 0u);
+        writeBadGshc(badStage1Path, 1u, 0u, 0u);
+        writeBadGshc(badBindPath, static_cast<u8>(shader::SpvStage::Fragment), 1u, 99u);
+        bool badStageLoaded = sc2.loadFromFile(badStagePath);
+        bool badStage1Loaded = sc2.loadFromFile(badStage1Path);
+        bool badBindLoaded = sc2.loadFromFile(badBindPath);
+        std::remove(badStagePath.c_str());
+        std::remove(badStage1Path.c_str());
+        std::remove(badBindPath.c_str());
+
+        CHECK(saved && loaded && hit != nullptr && hit->bindings.size() == 2 &&
+              hit->workgroupSizeX == 64 && !badLoaded && !badStageLoaded &&
+              !badStage1Loaded && !badBindLoaded && sc2.size() == 1 &&
+              sc2.find(csCompiled.contentHash, shader::SpvStage::GLCompute) != nullptr,
+              "PersistentShaderCache v2 round-trips bindings/WG and rejects corrupt/invalid-stage/invalid-binding loads cleanly");
+
+        // AudioMixer::pushResampledStereo phase continuity (counts + sample values + reset + rate switch + tiny chunk)
+        {
+            AudioMixer rm;
+            rm.setMasterVolume(1.0f);
+            std::size_t totalOut = 0;
+            f32 chunk[200]{};
+            for (int c = 0; c < 10; ++c) {
+                for (int i = 0; i < 100; ++i) {
+                    f32 v = static_cast<f32>(c * 100 + i) * 0.0005f;
+                    chunk[i * 2 + 0] = v;
+                    chunk[i * 2 + 1] = -v;
+                }
+                totalOut += rm.pushResampledStereo(chunk, 100, 44100);
+            }
+            std::vector<f32> out44(totalOut * 2u, 0.0f);
+            rm.pullFloatStereo(out44.data(), totalOut);
+            // Output index 109 is first sample of chunk 1 at phase 0.14375 -> (100 + 0.14375) * 0.0005
+            const f32 expectedC1 = (100.0f + 0.14375f) * 0.0005f;
+            bool samplesContinuous = std::fabs(out44[109 * 2 + 0] - expectedC1) < 1e-4f &&
+                                     std::fabs(out44[109 * 2 + 1] + expectedC1) < 1e-4f &&
+                                     out44[totalOut * 2 - 2] > out44[109 * 2 + 0];
+            CHECK(totalOut == 1089u && samplesContinuous,
+                  "AudioMixer::pushResampledStereo preserves fractional phase & interpolated continuity across 44.1kHz->48kHz chunks");
+            rm.reset();
+            std::size_t afterReset = rm.pushResampledStereo(chunk, 100, 44100);
+            CHECK(afterReset == 109u,
+                  "AudioMixer::reset clears resampler phase cleanly");
+
+            // Exact frac==0.0 must not NaN-poison valid sample when neighbor is NaN
+            rm.reset();
+            f32 nanAdj[4] = {0.4f, -0.4f, std::numeric_limits<f32>::quiet_NaN(), std::numeric_limits<f32>::quiet_NaN()};
+            rm.pushResampledStereo(nanAdj, 2, 24000);
+            f32 nanOut[8]{};
+            rm.pullFloatStereo(nanOut, 4);
+            CHECK(std::fabs(nanOut[0] - 0.4f) < 1e-5f && std::fabs(nanOut[1] + 0.4f) < 1e-5f,
+                  "AudioMixer::pushResampledStereo preserves exact sample at frac==0 next to NaN");
+
+            // Tiny 1-frame chunk at 96kHz->48kHz skips every other chunk via carried phase
+            rm.reset();
+            f32 oneA[2] = {0.25f, -0.25f};
+            f32 oneB[2] = {0.75f, -0.75f};
+            f32 oneC[2] = {0.50f, -0.50f};
+            std::size_t o1 = rm.pushResampledStereo(oneA, 1, 96000);
+            std::size_t o2 = rm.pushResampledStereo(oneB, 1, 96000);
+            std::size_t o3 = rm.pushResampledStereo(oneC, 1, 96000);
+            CHECK(o1 == 1u && o2 == 0u && o3 == 1u,
+                  "AudioMixer::pushResampledStereo carries phase >= limit across 1-frame 96kHz->48kHz chunks");
+        }
+
+        // TextureCache::fetch() must keep a newly inserted texture alive even if it exceeds maxBytes_
+        {
+            MemoryManager tmm;
+            tmm.mapRegion(0x740000, 0x80000, MemProt::RW, "oversized_tex");
+            const u32 ow = 256, oh = 256; // 256 KiB RGBA8 > 64 KiB cache budget
+            std::vector<u8> pixels(static_cast<std::size_t>(ow) * oh * 4u, 0x42u);
+            pixels[0] = 0xDE; pixels[1] = 0xAD; pixels[2] = 0xBE; pixels[3] = 0xEF;
+            tmm.writeBytes(0x740000, pixels.data(), pixels.size());
+            gcn::ImageResourceDesc oDesc{};
+            oDesc.words[0] = static_cast<u32>(0x740000u >> 8);
+            oDesc.words[1] = (10u << 20); // RGBA8Unorm
+            oDesc.words[2] = (ow - 1u) | ((oh - 1u) << 14);
+            oDesc.words[3] = (8u << 20);  // Linear
+            gcn::TextureCache smallTc(64u * 1024u);
+            const auto* big = smallTc.fetch(tmm, oDesc);
+            CHECK(big != nullptr && big->rgba8.size() == pixels.size() &&
+                  big->rgba8[0] == 0xDE && big->rgba8[1] == 0xAD &&
+                  big->rgba8[2] == 0xBE && big->rgba8[3] == 0xEF &&
+                  smallTc.stats().entryCount == 1u,
+                  "TextureCache::fetch keeps oversized single entry valid instead of returning dangling pointer");
+        }
+
+        // LiverpoolVkBackend::clearPipelineCaches preserves shaders while re-invoking pipelineHook
+        mm.mapRegion(0x620000, 0x2000, MemProt::RW, "vk_repipe");
+        const u32 vsSimple[] = {0xBF810000u};
+        const u32 psSimple[] = {0xF800080Fu, 0x00000000u, 0xBF810000u};
+        mm.writeBytes(0x620000, vsSimple, sizeof(vsSimple));
+        mm.writeBytes(0x620400, psSimple, sizeof(psSimple));
+        gpu::LiverpoolVkBackend vkb(mm);
+        int pipeCalls = 0;
+        vkb.setPipelineHook([](const gpu::PipelineKey&, const shader::CompiledSpirvShader&,
+                               const shader::CompiledSpirvShader&, void* ud) -> bool {
+            (*static_cast<int*>(ud))++;
+            return true;
+        }, &pipeCalls);
+        gpu::DrawCallState dcall{}; dcall.vsPgmAddr = 0x620000; dcall.psPgmAddr = 0x620400;
+        vkb.executeDraw(dcall);
+        std::size_t shBefore = vkb.cachedShaderCount();
+        vkb.clearPipelineCaches();
+        vkb.executeDraw(dcall);
+        CHECK(pipeCalls == 2 && shBefore == 2 && vkb.cachedShaderCount() == 2,
+              "LiverpoolVkBackend::clearPipelineCaches keeps SPIR-V shaders and recompiles pipelines");
+
+        // ir_optimizer folds IMul by 0 and 1
+        jit::IrBlock mb{};
+        jit::ValueId mr = mb.emit({jit::IrOp::ReadGpr, jit::IrType::U64, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 0, RCX, 8});
+        jit::ValueId m0 = mb.emit({jit::IrOp::Const64, jit::IrType::U64, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 0, 0, 8});
+        jit::ValueId m1 = mb.emit({jit::IrOp::Const64, jit::IrType::U64, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, jit::kInvalidValue, 1, 0, 8});
+        jit::ValueId r0 = mb.emit({jit::IrOp::IMul, jit::IrType::U64, jit::kInvalidValue, m0, mr, jit::kInvalidValue, 0, 0, 8});
+        jit::ValueId r1 = mb.emit({jit::IrOp::IMul, jit::IrType::U64, jit::kInvalidValue, m1, mr, jit::kInvalidValue, 0, 0, 8});
+        mb.emit({jit::IrOp::WriteGpr, jit::IrType::Void, jit::kInvalidValue, r0, jit::kInvalidValue, jit::kInvalidValue, 0, RAX, 8});
+        mb.emit({jit::IrOp::WriteGpr, jit::IrType::Void, jit::kInvalidValue, r1, jit::kInvalidValue, jit::kInvalidValue, 0, RBX, 8});
+        auto mos = jit::optimizeIrBlock(mb);
+        CpuState mst{}; mst.reset(); mst.gpr[RCX] = 42;
+        jit::executeIrBlock(mb, mst, mm);
+        CHECK(mos.algebraicSimplified >= 2 && mst.gpr[RAX] == 0 && mst.gpr[RBX] == 42,
+              "ir_optimizer folds IMul identities (0*x and 1*x) accurately");
+
+        // LiverpoolGpu IT_DRAW_INDEX_OFFSET_2 skips 32-bit idx+offset wrap-around instead of reading vertex 0
+        mm.mapRegion(0x550000, 0x4000, MemProt::RW, "pm4_wrap");
+        GpuVertex wVerts[3] = {
+            {-0.9f, -0.9f, 0.5f, 0xFFFF0000u},
+            { 0.9f, -0.9f, 0.5f, 0xFFFF0000u},
+            { 0.0f,  0.9f, 0.5f, 0xFFFF0000u},
+        };
+        u32 wIdxs[3] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        mm.writeBytes(0x551000, wVerts, sizeof(wVerts));
+        mm.writeBytes(0x552000, wIdxs, sizeof(wIdxs));
+        u32 wdcb[] = {
+            pm4Type3Header(Pm4Opcode::IT_SET_CONTEXT_REG, 2), LiverpoolReg::CB_COLOR0_CLEAR_WORD0, 0xFF000000u,
+            pm4Type3Header(Pm4Opcode::IT_INDEX_TYPE, 1), 1u, // 32-bit indices
+            pm4Type3Header(Pm4Opcode::IT_SET_SH_REG, 3), LiverpoolReg::SPI_SHADER_USER_DATA_VS0, 0x00551000u, 0u,
+            pm4Type3Header(Pm4Opcode::IT_DRAW_INDEX_OFFSET_2, 4), 1u, 3u, 0x00552000u, 0u,
+        };
+        mm.writeBytes(0x550000, wdcb, sizeof(wdcb));
+        LiverpoolGpu wgpu(mm);
+        wgpu.resizeFramebuffer(64, 64);
+        wgpu.submitCommandBuffer(0x550000, sizeof(wdcb));
+        CHECK(wgpu.stats().primitivesDrawn == 0,
+              "LiverpoolGpu IT_DRAW_INDEX_OFFSET_2 guards 32-bit index+offset overflow");
     }
 }
 
@@ -2007,6 +2510,7 @@ void dumpSpirvForValidation(const std::string& outDir) {
         ofs.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 4));
     };
     const u32 vsCode[] = { 0xBF810000u };
+    const u32 vsMathCode[] = { 0x06000301u, 0xF80008CFu, 0x00000000u, 0xBF810000u };
     const u32 psCode[] = {
         (3u << 25) | (2u << 17) | (1u << 9) | (256u + 0u),
         0x7E040200u | (41u << 9),
@@ -2014,14 +2518,25 @@ void dumpSpirvForValidation(const std::string& outDir) {
         0xF800080Fu, 0x00000202u,
         0xBF810000u,
     };
+    const u32 psTexCode[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,
+        0x06000301u,
+        0x7E044000u,
+        0xD0000000u | (340u << 17) | 1u, 0x00040200u,
+        0xF800080Fu, 0x00000004u,
+        0xBF810000u,
+    };
     const u32 csCode[] = { 0xBF8A0000u, 0xBF810000u };
     const u32 csLdsMubuf[] = { 0xD8000000u, 0x00000000u, 0xE0000000u, 0x00000100u, 0xBF8A0000u, 0xBF810000u };
     writeSpv("valkyrie_vs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(vsCode), sizeof(vsCode), shader::SpvStage::Vertex).spirv);
+    writeSpv("valkyrie_vs_math.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(vsMathCode), sizeof(vsMathCode), shader::SpvStage::Vertex).spirv);
     writeSpv("valkyrie_ps.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psCode), sizeof(psCode), shader::SpvStage::Fragment).spirv);
+    writeSpv("valkyrie_ps_tex.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psTexCode), sizeof(psTexCode), shader::SpvStage::Fragment).spirv);
     writeSpv("valkyrie_cs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csCode), sizeof(csCode), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_cs_lds_mubuf.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csLdsMubuf), sizeof(csLdsMubuf), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_bcn_compute.spv", gcn::buildBcnDecompressComputeSpirv());
-    std::cout << "[spv] Dumped 5 SPIR-V 1.3 modules to " << outDir << "\n";
+    std::cout << "[spv] Dumped 7 SPIR-V 1.3 modules to " << outDir << "\n";
 }
 
 int main(int argc, char** argv) {

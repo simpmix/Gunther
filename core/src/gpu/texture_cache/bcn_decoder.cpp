@@ -97,6 +97,43 @@ inline u32 readBits(const u8* data, u32& bitPos, u32 count) {
 }
 
 void decodeBc7Block(const u8* blk, Color out[16]) {
+    static constexpr u8 kWeights2[4] = {0, 21, 43, 64};
+    static constexpr u8 kWeights4[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+
+    // Clean-room BC7 Mode 5 (1 subset, 2-bit rotation, 7-bit RGB + 8-bit A, separate 2-bit color/alpha indices).
+    if ((blk[0] & 0x3Fu) == 0x20u) {
+        u32 bp = 6;
+        u32 rot = readBits(blk, bp, 2);
+        auto exp7 = [](u8 v7) -> u8 { return static_cast<u8>((v7 << 1) | (v7 >> 6)); };
+        u8 r0 = exp7(static_cast<u8>(readBits(blk, bp, 7)));
+        u8 r1 = exp7(static_cast<u8>(readBits(blk, bp, 7)));
+        u8 g0 = exp7(static_cast<u8>(readBits(blk, bp, 7)));
+        u8 g1 = exp7(static_cast<u8>(readBits(blk, bp, 7)));
+        u8 b0 = exp7(static_cast<u8>(readBits(blk, bp, 7)));
+        u8 b1 = exp7(static_cast<u8>(readBits(blk, bp, 7)));
+        u8 a0 = static_cast<u8>(readBits(blk, bp, 8));
+        u8 a1 = static_cast<u8>(readBits(blk, bp, 8));
+        u32 cIdx[16]{};
+        u32 aIdx[16]{};
+        for (int i = 0; i < 16; ++i) cIdx[i] = (i == 0) ? readBits(blk, bp, 1) : readBits(blk, bp, 2);
+        for (int i = 0; i < 16; ++i) aIdx[i] = (i == 0) ? readBits(blk, bp, 1) : readBits(blk, bp, 2);
+        for (int i = 0; i < 16; ++i) {
+            u32 wc = kWeights2[cIdx[i] & 3u];
+            u32 wa = kWeights2[aIdx[i] & 3u];
+            Color c{
+                static_cast<u8>(((64u - wc) * r0 + wc * r1 + 32u) >> 6),
+                static_cast<u8>(((64u - wc) * g0 + wc * g1 + 32u) >> 6),
+                static_cast<u8>(((64u - wc) * b0 + wc * b1 + 32u) >> 6),
+                static_cast<u8>(((64u - wa) * a0 + wa * a1 + 32u) >> 6),
+            };
+            if (rot == 1u) std::swap(c.r, c.a);
+            else if (rot == 2u) std::swap(c.g, c.a);
+            else if (rot == 3u) std::swap(c.b, c.a);
+            out[i] = c;
+        }
+        return;
+    }
+
     // Full clean-room Mode 6 (1 subset, 7-bit RGB + 7-bit A + p-bit, 4-bit index) support
     // covers the vast majority of modern PS4 UI/albedo BC7 textures cleanly.
     if ((blk[0] & 0x7Fu) == 0x40u) {
@@ -114,7 +151,6 @@ void decodeBc7Block(const u8* blk, Color out[16]) {
         auto expand8 = [](u8 v7, u8 p) -> u8 { return static_cast<u8>((v7 << 1) | p); };
         Color c0{expand8(r0, p0), expand8(g0, p0), expand8(b0, p0), expand8(a0, p0)};
         Color c1{expand8(r1, p1), expand8(g1, p1), expand8(b1, p1), expand8(a1, p1)};
-        static constexpr u8 kWeights4[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
         for (int i = 0; i < 16; ++i) {
             u32 idx = (i == 0) ? readBits(blk, bp, 3) : readBits(blk, bp, 4);
             u32 w = kWeights4[idx & 15u];

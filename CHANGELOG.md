@@ -1,5 +1,20 @@
 # Changelog
 
+## [7.3.0] - 2026-12-31 — Engine Hardening, Texture Cache, Offscreen Vulkan 3D & UI Polish
+
+### Added & Hardened
+- **Vulkan Offscreen 3D, Fence Safety & Device Recreation (`vulkan_renderer.h/cpp`, `jni_bridge.cpp`):**
+  - Guarded all pre-submit `offscreenFencePending_` waits in `createDefaultTextureResources()`, `ensureGuestTexture()`, and `submitOffscreenDraw()` so `VK_TIMEOUT` / `VK_ERROR_DEVICE_LOST` skip the upload/draw safely without clearing `offscreenFencePending_` or resetting an in-flight command buffer; moved the guest-texture staging fence wait ahead of `vkMapMemory`, moved `submitOffscreenDraw()`'s wait ahead of `ensureGuestTexture()` to avoid double 500 ms stalls, and guarded `tmpBuf`/`tmpMem` teardown plus `vkMapMemory` success in `createDefaultTextureResources()`.
+  - Updated `VulkanRenderer::resizeSurface()` to report when `attachSurfaceLocked()` recreated (or tore down) the `VkDevice`, so `nativeSurfaceChanged()` clears `LiverpoolVkBackend` pipeline caches and reloads `gunther_vk.pcache` even on surface swaps without `nativeDetachSurface()`.
+- **Shader Recompiler, `.gshc` v2 Validation & `TextureCache` (`gcn_spirv_compiler.cpp`, `texture_cache.h/cpp`, `spirv_emitter.*`, `vulkan_gpu_backend.*`, `liverpool_gpu.cpp`):**
+  - Validated `SpvStage` (`{Vertex (0), Fragment (4), GLCompute (5)}`) and binding `kind` (`0..3`) in `PersistentShaderCache::loadFromFile()` before mutating `entries_`, with dedicated regression test coverage.
+  - Added dedicated `TextureCache` module (preserving oversized single entries in `fetch()` to avoid dangling returns), expanded GCN/SPIR-V 1.3 lowering, `MIMG`/`MUBUF` handling, and GPU backend telemetry.
+- **Audio Resampler Phase Continuity (`audio_mixer.h/cpp`):**
+  - Carried fractional phase across calls in `AudioMixer::pushResampledStereo()` (reset on rate change or `reset()`), avoided `NaN` neighbor poisoning at exact `frac == 0`, and held a single `ScopedOp` around the ring-buffer write via `pushFloatStereoUnchecked()`.
+- **Android UI & JIT/IR Refinements (`ui/`, `core/src/cpu/jit/`, `libSceGameModules.cpp`):**
+  - Upgraded `CartridgeArt`, `SparklineChart`, `EmulatorScreen`, `InspectorScreen`, `LibraryScreen`, `LogsScreen`, and `SettingsScreen` (including `7.3` header/banner alignment) alongside `x86_lifter`, `ir_optimizer`, `ir_interpreter`, and `aarch64_jit` hardening.
+- **Artifacts:** Verified `v7.2.0` release APK size was **`3.87 MiB`**; `v7.3.0` APK size is pending CI build.
+
 ## [7.2.0] - 2026-12-29 — Project Valkyrie Live (Tier-1 Hot-Loop JIT, Native `VkPipeline`, `LDS`/`MUBUF` SPIR-V & IMDCT ATRAC9)
 
 ### Added & Upgraded

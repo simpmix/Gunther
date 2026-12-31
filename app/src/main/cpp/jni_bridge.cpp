@@ -40,14 +40,72 @@ struct EngineHolder {
     std::mutex frameCvMutex_;
     std::condition_variable frameCv_;
     std::atomic<bool> frameReadyFlag_{false};
+    std::string cacheDir_;
+    std::vector<gunther::f32> drawVertScratch_;
 
     EngineHolder() : vkBackend(emulator.memory()), audioSink(emulator.audio()) {
         vkBackend.setPipelineHook([](const gunther::gpu::PipelineKey& key,
                                      const gunther::shader::CompiledSpirvShader& vs,
                                      const gunther::shader::CompiledSpirvShader& ps,
                                      void* ud) -> bool {
-            return static_cast<gunther::android::VulkanRenderer*>(ud)->compileGraphicsPipeline(
-                key.blendMode, key.cullMode, key.primitiveType, vs.spirv, ps.spirv);
+            const gunther::u32 vkPrim = (key.primitiveType == 13u) ? 4u : key.primitiveType;
+            return static_cast<gunther::android::VulkanRenderer*>(ud)->compileGraphicsPipelineKeyed(
+                gunther::gpu::LiverpoolVkBackend::hashPipelineKey(key),
+                key.blendMode, key.cullMode, key.depthControl, vkPrim,
+                vs.spirv, ps.spirv);
+        }, &renderer);
+        vkBackend.setDrawHook([](const gunther::gpu::PipelineKey& key,
+                                 const gunther::gpu::DrawCallState& draw,
+                                 const gunther::gcn::CachedTexture* tex0,
+                                 void* ud) -> bool {
+            auto* self = static_cast<EngineHolder*>(ud);
+            if (!draw.vertices || draw.vertexCount == 0) return false;
+            auto writeVert = [](gunther::f32* dst, const gunther::GpuVertex& v) {
+                dst[0] = v.x;
+                dst[1] = v.y;
+                dst[2] = v.z;
+                dst[3] = 1.0f;
+                dst[4] = static_cast<gunther::f32>(v.colorRGBA & 0xFFu) / 255.0f;
+                dst[5] = static_cast<gunther::f32>((v.colorRGBA >> 8) & 0xFFu) / 255.0f;
+                dst[6] = static_cast<gunther::f32>((v.colorRGBA >> 16) & 0xFFu) / 255.0f;
+                dst[7] = static_cast<gunther::f32>((v.colorRGBA >> 24) & 0xFFu) / 255.0f;
+            };
+            gunther::u32 outVertCount = draw.vertexCount;
+            if (key.primitiveType == 13u /* DI_PT_QUADLIST */) {
+                const gunther::u32 quads = draw.vertexCount / 4u;
+                if (quads == 0) return false;
+                outVertCount = quads * 6u;
+                self->drawVertScratch_.resize(static_cast<std::size_t>(outVertCount) * 8u);
+                for (gunther::u32 q = 0; q < quads; ++q) {
+                    const auto* qv = draw.vertices + static_cast<std::size_t>(q) * 4u;
+                    gunther::f32* dst = self->drawVertScratch_.data() + static_cast<std::size_t>(q) * 48u;
+                    writeVert(dst + 0, qv[0]);
+                    writeVert(dst + 8, qv[1]);
+                    writeVert(dst + 16, qv[2]);
+                    writeVert(dst + 24, qv[0]);
+                    writeVert(dst + 32, qv[2]);
+                    writeVert(dst + 40, qv[3]);
+                }
+            } else {
+                self->drawVertScratch_.resize(static_cast<std::size_t>(draw.vertexCount) * 8u);
+                for (gunther::u32 i = 0; i < draw.vertexCount; ++i) {
+                    writeVert(self->drawVertScratch_.data() + static_cast<std::size_t>(i) * 8u, draw.vertices[i]);
+                }
+            }
+            return self->renderer.submitOffscreenDraw(
+                gunther::gpu::LiverpoolVkBackend::hashPipelineKey(key),
+                self->drawVertScratch_.data(), outVertCount,
+                draw.viewportWidth, draw.viewportHeight,
+                tex0 ? tex0->rgba8.data() : nullptr,
+                tex0 ? tex0->width : 0u,
+                tex0 ? tex0->height : 0u,
+                tex0 ? tex0->contentHash : 0ULL);
+        }, this);
+        vkBackend.setComputeHook([](gunther::u64 csHash,
+                                    const gunther::shader::CompiledSpirvShader& cs,
+                                    const gunther::gpu::ComputeDispatchState&,
+                                    void* ud) -> bool {
+            return static_cast<gunther::android::VulkanRenderer*>(ud)->compileComputePipeline(csHash, cs.spirv);
         }, &renderer);
         emulator.gpu().setBackend(&vkBackend);
         emulator.setFrameReadyCallback([this]() {
@@ -68,10 +126,17 @@ struct EngineHolder {
     }
 
     ~EngineHolder() {
+        savePersistentCaches();
         emulator.setFrameReadyCallback(nullptr);
         stopPresenter();
         audioSink.stop();
         emulator.stop();
+    }
+
+    void savePersistentCaches() const {
+        if (cacheDir_.empty()) return;
+        vkBackend.saveShaderCache(cacheDir_ + "/gunther_shaders.gshc");
+        renderer.savePipelineCache(cacheDir_ + "/gunther_vk.pcache");
     }
 
     void startPresenter() {
@@ -148,6 +213,10 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeConfigure(
     cfg.dataRootDir = jstrToStd(env, dataDir);
     cfg.userName = jstrToStd(env, userName);
     if (cfg.userName.empty()) cfg.userName = "GuntherPlayer";
+    if (!cfg.dataRootDir.empty() && engine().cacheDir_ != cfg.dataRootDir) {
+        engine().cacheDir_ = cfg.dataRootDir;
+        engine().vkBackend.loadShaderCache(cfg.dataRootDir + "/gunther_shaders.gshc");
+    }
     engine().emulator.configure(cfg);
     if (cfg.audioEnabled) engine().audioSink.start();
     else engine().audioSink.stop();
@@ -196,6 +265,10 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeAttachSurface(
     if (win) {
         engine().renderer.attachSurface(win);
         ANativeWindow_release(win); // attachSurface holds its own ref
+        engine().vkBackend.clearPipelineCaches(); // New VkDevice has empty pipeline maps; recompile cleanly
+        if (!engine().cacheDir_.empty()) {
+            engine().renderer.loadPipelineCache(engine().cacheDir_ + "/gunther_vk.pcache");
+        }
         engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
         engine().startPresenter();
     }
@@ -207,8 +280,14 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSurfaceChanged(
     if (!surface) return;
     ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
     if (win) {
-        engine().renderer.resizeSurface(win);
+        const bool deviceRecreated = engine().renderer.resizeSurface(win);
         ANativeWindow_release(win);
+        if (deviceRecreated) {
+            engine().vkBackend.clearPipelineCaches(); // New VkDevice has empty pipeline maps; recompile cleanly
+            if (!engine().cacheDir_.empty()) {
+                engine().renderer.loadPipelineCache(engine().cacheDir_ + "/gunther_vk.pcache");
+            }
+        }
         engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
         engine().startPresenter();
     }
@@ -216,8 +295,10 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSurfaceChanged(
 
 JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeDetachSurface(JNIEnv*, jobject) {
+    engine().savePersistentCaches();
     engine().stopPresenter();
     engine().renderer.detachSurface();
+    engine().vkBackend.clearPipelineCaches();
 }
 
 JNIEXPORT void JNICALL
@@ -241,6 +322,7 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeResume(JNIEnv*, jobject) {
 JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeStop(JNIEnv*, jobject) {
     engine().emulator.stop();
+    engine().savePersistentCaches();
 }
 
 JNIEXPORT void JNICALL
@@ -285,6 +367,7 @@ JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env, jobject) {
     auto t = engine().emulator.telemetry();
     auto vi = engine().renderer.deviceInfo();
+    auto gs = engine().vkBackend.backendStats();
     auto finiteF = [](float v) -> float { return std::isfinite(v) ? v : 0.0f; };
     std::ostringstream ss;
     ss << "{"
@@ -339,6 +422,16 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env
        << "\"vkApi\":\"" << escapeJson(vi.apiVersion) << "\","
        << "\"vkFallback\":" << (vi.usingFallback ? "true" : "false") << ","
        << "\"vkPipelines\":" << vi.compiledPipelines << ","
+       << "\"vkComputePipelines\":" << vi.computePipelines << ","
+       << "\"vkOffscreenDraws\":" << vi.offscreenDraws << ","
+       << "\"vkOffscreenActive\":" << (vi.offscreenActive ? "true" : "false") << ","
+       << "\"vkShaderCache\":" << engine().vkBackend.cachedShaderCount() << ","
+       << "\"vkTexCacheHits\":" << gs.textureCacheHits << ","
+       << "\"vkTexDecoded\":" << gs.texturesDecoded << ","
+       << "\"vkBcnDecoded\":" << gs.bcnDecodedOnCpu << ","
+       << "\"vkVramKB\":" << (gs.vramUsedBytes / 1024) << ","
+       << "\"vkDrawsSubmitted\":" << gs.drawsSubmitted << ","
+       << "\"vkDispatchesSubmitted\":" << gs.dispatchesSubmitted << ","
        << "\"bcnNative\":\"" << (vi.supportsBcCompression ? "HW" : "SPIRV+CPU") << "\","
        << "\"jitBlocks\":" << engine().emulator.cpu().jitStats().compiledBlocks << ","
        << "\"jitHits\":" << engine().emulator.cpu().jitBlockHits() << ","
@@ -762,9 +855,68 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetResolutionScale(JNIEnv*, 
     engine().vkBackend.setResolutionScale(scale);
 }
 
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeClearShaderCache(JNIEnv*, jobject) {
+    engine().vkBackend.clearCaches();
+    engine().renderer.clearPipelines();
+    if (!engine().cacheDir_.empty()) {
+        std::remove((engine().cacheDir_ + "/gunther_shaders.gshc").c_str());
+        std::remove((engine().cacheDir_ + "/gunther_vk.pcache").c_str());
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeCompileSampleGcnToSpirv(JNIEnv* env, jobject) {
+    const gunther::u32 psSample[] = {
+        0xBE800380u, // s_mov_b32 s0, 0
+        0x06000301u, // v_add_f32 v0, v1, v1
+        0x10020300u, // v_mul_f32 v1, v0, v1
+        0x7E045101u, // v_sqrt_f32 v2, v1
+        0xF800080Fu, 0x00000000u, // exp mrt0 en=0xf v0 done
+        0xBF810000u, // s_endpgm
+    };
+    const gunther::u32 csSample[] = {
+        0xD8000000u, 0x00000000u, // DS
+        0xE0000000u, 0x00000100u, // MUBUF
+        0xBF8A0000u,              // s_barrier
+        0xBF810000u,              // s_endpgm
+    };
+    auto ps = gunther::shader::compileGcnToSpirv(
+        reinterpret_cast<const gunther::u8*>(psSample), sizeof(psSample), gunther::shader::SpvStage::Fragment);
+    auto cs = gunther::shader::compileGcnToSpirv(
+        reinterpret_cast<const gunther::u8*>(csSample), sizeof(csSample), gunther::shader::SpvStage::GLCompute);
+    auto psChk = gunther::shader::validateSpirvBinary(ps.spirv);
+    auto csChk = gunther::shader::validateSpirvBinary(cs.spirv);
+    std::ostringstream ss;
+    ss << "Gunther Direct GCN 1.1 -> SPIR-V 1.3 Compiler\n";
+    ss << "PS Module: " << (psChk.ok ? "VALID" : psChk.error)
+       << " | Words: " << ps.spirv.size()
+       << " (" << (ps.spirv.size() * 4) << " B)"
+       << " | Ops: " << psChk.instructionCount
+       << " | Src GCN: " << ps.sourceInstructions << "\n";
+    ss << "CS Module: " << (csChk.ok ? "VALID" : csChk.error)
+       << " | Words: " << cs.spirv.size()
+       << " (" << (cs.spirv.size() * 4) << " B)"
+       << " | Ops: " << csChk.instructionCount
+       << " | Bindings: " << cs.bindings.size()
+       << " | WG: " << cs.workgroupSizeX << "x" << cs.workgroupSizeY << "x" << cs.workgroupSizeZ << "\n\n";
+    ss << "--- PS SPIR-V Header + First 24 Words ---\n";
+    for (std::size_t i = 0; i < ps.spirv.size() && i < 24; ++i) {
+        if (i % 4 == 0) ss << gunther::toHex(static_cast<gunther::u64>(i * 4), 4) << ": ";
+        ss << gunther::toHex(ps.spirv[i], 8) << ((i % 4 == 3) ? "\n" : " ");
+    }
+    ss << "\n\n--- CS (LDS + MUBUF + s_barrier) First 16 Words ---\n";
+    for (std::size_t i = 0; i < cs.spirv.size() && i < 16; ++i) {
+        if (i % 4 == 0) ss << gunther::toHex(static_cast<gunther::u64>(i * 4), 4) << ": ";
+        ss << gunther::toHex(cs.spirv[i], 8) << ((i % 4 == 3) ? "\n" : " ");
+    }
+    return env->NewStringUTF(ss.str().c_str());
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetCapsJson(JNIEnv* env, jobject) {
     auto vk = engine().renderer.deviceInfo();
+    auto gs = engine().vkBackend.backendStats();
     auto& emu = engine().emulator;
     auto js = emu.cpu().jitStats();
     std::ostringstream ss;
@@ -775,6 +927,14 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetCapsJson(JNIEnv* env, job
        << "\"directBudgetBytes\":" << emu.memory().directMemoryBudget() << ","
        << "\"bcnNative\":\"" << (vk.supportsBcCompression ? "HW" : "SPIRV+CPU") << "\","
        << "\"vkPipelines\":" << vk.compiledPipelines << ","
+       << "\"vkComputePipelines\":" << vk.computePipelines << ","
+       << "\"vkOffscreenDraws\":" << vk.offscreenDraws << ","
+       << "\"vkShaderCache\":" << engine().vkBackend.cachedShaderCount() << ","
+       << "\"vkTexCacheHits\":" << gs.textureCacheHits << ","
+       << "\"vkTexDecoded\":" << gs.texturesDecoded << ","
+       << "\"vkBcnDecoded\":" << gs.bcnDecodedOnCpu << ","
+       << "\"vkVramKB\":" << (gs.vramUsedBytes / 1024) << ","
+       << "\"vkFailedShaders\":" << gs.failedShaders << ","
        << "\"jitBlocks\":" << js.compiledBlocks << ","
        << "\"jitHits\":" << emu.cpu().jitBlockHits() << ","
        << "\"jitNative\":" << (js.nativeExecEnabled ? "true" : "false")

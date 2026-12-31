@@ -11,9 +11,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -200,7 +202,7 @@ fun LibraryScreen(
                                     )
                                 }
                                 Text(
-                                    text = "VALKYRIE // 7.2",
+                                    text = "VALKYRIE // 7.3",
                                     style = MonoTabularStyle,
                                     color = ZincDim,
                                     fontSize = 9.5.sp,
@@ -290,14 +292,14 @@ fun LibraryScreen(
                         Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
                         StatusCell(
                             label = "VK PIPE",
-                            value = "${caps.vkPipelines} // ${caps.bcnNative}",
+                            value = "${caps.vkPipelines}G/${caps.vkComputePipelines}C",
                             modifier = Modifier.weight(1.15f)
                         )
                         Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
                         StatusCell(
-                            label = "HLE SYM",
-                            value = if (caps.hleSymbols > 0) "${caps.hleSymbols}" else "READY",
-                            modifier = Modifier.weight(0.85f)
+                            label = "SHD / TEX",
+                            value = "${caps.vkShaderCache} / ${caps.vkTexCacheHits}H",
+                            modifier = Modifier.weight(0.95f)
                         )
                         Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
                         StatusCell(
@@ -317,7 +319,7 @@ fun LibraryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "%02d READY  //  %s  //  PRX %d".format(titles.size, archBadge, caps.prxLoaded),
+                            text = "%02d READY  //  %s  //  HLE %d  PRX %d".format(titles.size, archBadge, caps.hleSymbols, caps.prxLoaded),
                             style = MonoTabularStyle,
                             color = TextMuted,
                             fontSize = 8.sp,
@@ -327,7 +329,7 @@ fun LibraryScreen(
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v7.2.0",
+                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v7.3.0",
                             style = MonoTabularStyle,
                             color = PureWhite,
                             fontSize = 8.5.sp,
@@ -541,22 +543,27 @@ fun LibraryScreen(
                             )
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
                         filters.forEach { f ->
                             val active = selectedFilter == f
+                            val cnt = if (f == "ALL") titles.size else titles.count { it.category == f }
                             Box(
                                 modifier = Modifier
                                     .background(if (active) PureWhite else SurfaceCard)
                                     .border(1.dp, if (active) PureWhite else Hairline, RoundedCornerShape(RadiusBadge))
                                     .clickable { selectedFilter = f }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    .padding(horizontal = 6.dp, vertical = 3.dp)
                             ) {
                                 Text(
-                                    text = f,
+                                    text = if (cnt > 0) "$f:$cnt" else f,
                                     style = MonoTabularStyle,
                                     color = if (active) VoidBlack else TextMuted,
-                                    fontSize = 8.5.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontSize = 7.8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
                                 )
                             }
                         }

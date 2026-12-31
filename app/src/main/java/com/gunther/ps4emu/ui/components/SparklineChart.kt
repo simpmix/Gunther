@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -83,16 +84,40 @@ fun SparklineChart(
             }
             val stepX = w / (safeValues.size - 1).coerceAtLeast(1)
             val path = Path()
+            val fillPath = Path()
+            var lastX = 0f
+            var lastY = h - 2f
             safeValues.forEachIndexed { idx, v ->
                 val x = idx * stepX
                 val y = h - ((v / maxVal).coerceIn(0f, 1f) * (h - 4f)) - 2f
-                if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                if (idx == 0) {
+                    path.moveTo(x, y)
+                    fillPath.moveTo(x, h)
+                    fillPath.lineTo(x, y)
+                } else {
+                    path.lineTo(x, y)
+                    fillPath.lineTo(x, y)
+                }
+                lastX = x
+                lastY = y
             }
+            fillPath.lineTo(lastX, h)
+            fillPath.close()
+            drawPath(
+                path = fillPath,
+                brush = Brush.verticalGradient(
+                    colors = listOf(PureWhite.copy(alpha = 0.22f), Color.Transparent),
+                    startY = 0f,
+                    endY = h
+                )
+            )
             drawPath(
                 path = path,
                 color = PureWhite,
-                style = Stroke(width = 2.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                style = Stroke(width = 2.0f, cap = StrokeCap.Round, join = StrokeJoin.Round)
             )
+            // Live sample anchor dot on trailing edge
+            drawCircle(color = PureWhite, radius = 2.6f, center = Offset(lastX, lastY))
         }
     }
 }

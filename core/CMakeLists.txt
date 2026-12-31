@@ -32,6 +32,7 @@ set(GUNTHER_CORE_SOURCES
     src/gpu/gcn_decoder.cpp
     src/gpu/texture_cache/gcn_tiling.cpp
     src/gpu/texture_cache/bcn_decoder.cpp
+    src/gpu/texture_cache/texture_cache.cpp
     src/gpu/shader_recompiler/spirv_emitter.cpp
     src/gpu/shader_recompiler/gcn_spirv_compiler.cpp
     src/hle/hle_registry.cpp

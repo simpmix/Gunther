@@ -123,14 +123,27 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
                 continue;
             }
         }
-        if ((ins.op == IrOp::Add || ins.op == IrOp::Or || ins.op == IrOp::Xor) &&
+        if ((ins.op == IrOp::Add || ins.op == IrOp::Sub || ins.op == IrOp::Or || ins.op == IrOp::Xor) &&
             cb != constMap.end() && cb->second == 0 && ins.a != kInvalidValue) {
             aliasMap[ins.dst] = ins.a;
             ins.dead = true;
             stats.algebraicSimplified++;
             continue;
         }
-        if (ins.op == IrOp::Mul && cb != constMap.end() && cb->second == 0) {
+        if ((ins.op == IrOp::Add || ins.op == IrOp::Or || ins.op == IrOp::Xor) &&
+            ca != constMap.end() && ca->second == 0 && ins.b != kInvalidValue) {
+            aliasMap[ins.dst] = ins.b;
+            ins.dead = true;
+            stats.algebraicSimplified++;
+            continue;
+        }
+        if ((ins.op == IrOp::And || ins.op == IrOp::Or) && ins.a == ins.b && ins.a != kInvalidValue) {
+            aliasMap[ins.dst] = ins.a;
+            ins.dead = true;
+            stats.algebraicSimplified++;
+            continue;
+        }
+        if (ins.op == IrOp::And && ((cb != constMap.end() && cb->second == 0) || (ca != constMap.end() && ca->second == 0))) {
             ins.op = IrOp::Const64;
             ins.a = ins.b = kInvalidValue;
             ins.imm = 0;
@@ -138,10 +151,34 @@ IrOptStats optimizeIrBlock(IrBlock& block) {
             stats.algebraicSimplified++;
             continue;
         }
-        if (ins.op == IrOp::Mul && cb != constMap.end() && cb->second == 1 && ins.a != kInvalidValue) {
+        if ((ins.op == IrOp::Mul || ins.op == IrOp::IMul) &&
+            ((cb != constMap.end() && cb->second == 0) || (ca != constMap.end() && ca->second == 0))) {
+            ins.op = IrOp::Const64;
+            ins.a = ins.b = kInvalidValue;
+            ins.imm = 0;
+            constMap[ins.dst] = 0;
+            stats.algebraicSimplified++;
+            continue;
+        }
+        if ((ins.op == IrOp::Mul || ins.op == IrOp::IMul) && cb != constMap.end() && cb->second == 1 && ins.a != kInvalidValue) {
             aliasMap[ins.dst] = ins.a;
             ins.dead = true;
             stats.algebraicSimplified++;
+            continue;
+        }
+        if ((ins.op == IrOp::Mul || ins.op == IrOp::IMul) && ca != constMap.end() && ca->second == 1 && ins.b != kInvalidValue) {
+            aliasMap[ins.dst] = ins.b;
+            ins.dead = true;
+            stats.algebraicSimplified++;
+            continue;
+        }
+        if (ca != constMap.end() && (ins.op == IrOp::Not || ins.op == IrOp::Neg)) {
+            u64 out = (ins.op == IrOp::Not) ? ((~ca->second) & mask) : ((0ULL - ca->second) & mask);
+            ins.op = IrOp::Const64;
+            ins.a = ins.b = kInvalidValue;
+            ins.imm = out;
+            constMap[ins.dst] = out;
+            stats.constantsFolded++;
             continue;
         }
     }

@@ -171,6 +171,13 @@ IrExecResult executeIrBlock(const IrBlock& block, CpuState& state, MemoryManager
                 else vals[ins.dst] = static_cast<u32>(static_cast<i32>(getVal(ins.a)) >> sh);
                 break;
             }
+            case IrOp::Ror: {
+                u32 bits = (ins.byteSize == 8) ? 64u : 32u;
+                u32 sh = static_cast<u32>(getVal(ins.b)) & (bits - 1u);
+                u64 v = maskSize(getVal(ins.a), ins.byteSize);
+                vals[ins.dst] = (sh == 0) ? v : maskSize((v >> sh) | (v << (bits - sh)), ins.byteSize);
+                break;
+            }
             case IrOp::Bswap: {
                 if (ins.byteSize == 8) {
                     u64 v = getVal(ins.a);

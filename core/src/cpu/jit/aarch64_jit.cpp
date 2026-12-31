@@ -79,11 +79,15 @@ public:
             reg = free_.back();
             free_.pop_back();
         } else {
-            reg = static_cast<u8>(id % 8u);
+            // Do not silently clobber live caller-saved GPRs; signal fallback to interpreter.
+            overflowed_ = true;
+            reg = kRegTmp0;
         }
         assigned_[id] = reg;
         return reg;
     }
+
+    bool overflowed() const { return overflowed_; }
 
     void expire(std::size_t curIdx) {
         for (auto it = assigned_.begin(); it != assigned_.end();) {
@@ -101,6 +105,7 @@ private:
     std::vector<u8> free_;
     std::unordered_map<ValueId, u8> assigned_;
     std::unordered_map<ValueId, std::size_t> lastUse_;
+    bool overflowed_ = false;
 };
 
 void emitMaterializeRflags(AArch64Emitter& em, bool isSub) {
@@ -210,6 +215,8 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
     LinearRegAlloc ra;
     ra.analyze(block);
     bool lastFlagsSub = false;
+    bool flagsValid = false;
+    bool needsFallback = false;
     bool hasLiveBranch = false;
     std::size_t branchPatchIdx = 0;
     u8 branchCc = 0;
@@ -306,18 +313,23 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
             case IrOp::ComputeFlagsAdd:
                 em.addReg(kXzr, ra.get(ins.a), ra.get(ins.b), is64, true);
                 lastFlagsSub = false;
+                flagsValid = true;
                 emitMaterializeRflags(em, false);
                 break;
 
             case IrOp::ComputeFlagsSub:
                 em.subReg(kXzr, ra.get(ins.a), ra.get(ins.b), is64, true);
                 lastFlagsSub = true;
+                flagsValid = true;
                 emitMaterializeRflags(em, true);
                 break;
 
             case IrOp::ComputeFlagsLogic:
-                em.andReg(kXzr, ra.get(ins.c), ra.get(ins.c), is64, true);
+                // Use ADDS XZR, Xc, #0 so ARM64 NZCV.C and NZCV.V are cleared to 0 (matching x86 TEST/AND/OR/XOR)
+                // while ANDS would leak stale C/V bits into RFLAGS and subsequent conditional branches.
+                em.addsImm(kXzr, ra.get(ins.c), 0, is64);
                 lastFlagsSub = false;
+                flagsValid = true;
                 emitMaterializeRflags(em, false);
                 break;
 
@@ -407,6 +419,11 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 break;
 
             case IrOp::BranchIf:
+                if (!flagsValid || (!lastFlagsSub && ((ins.reg & 0xFu) == 0x6u || (ins.reg & 0xFu) == 0x7u))) {
+                    // Do not branch on stale NZCV, nor emit ARM64 LS/HI after ADD/LOGIC (where C is not inverted).
+                    needsFallback = true;
+                    break;
+                }
                 hasLiveBranch = true;
                 branchCc = ins.reg;
                 branchTaken = ins.imm;
@@ -446,6 +463,10 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
     u16 stepCost = static_cast<u16>(std::min<u32>(block.guestInstCount > 0 ? block.guestInstCount : 1u, 4095u));
     em.subsImm(kRegFuel, kRegFuel, stepCost, true);
     em.emitEpilogue();
+    if (ra.overflowed() || needsFallback) {
+        // Signal compileIrBlock() to stay on the safe interpreter path for this block.
+        em = AArch64Emitter{};
+    }
 }
 
 const CompiledBlock* AArch64JitBackend::compileIrBlock(IrBlock& block, u64 codeGen) {
@@ -453,6 +474,9 @@ const CompiledBlock* AArch64JitBackend::compileIrBlock(IrBlock& block, u64 codeG
     AArch64Emitter em;
     lowerIrToAArch64(block, em);
     const std::size_t bytes = em.byteSize();
+    if (bytes == 0) {
+        return nullptr;
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (arena_.valid()) {

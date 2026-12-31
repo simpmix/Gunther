@@ -614,10 +614,10 @@ fun EmulatorScreen(
                         }
                         DrawerBtn(
                             label = "SCL ${"%.2f".format(effectiveResScale)}x",
-                            active = effectiveResScale < 0.99f,
+                            active = kotlin.math.abs(effectiveResScale - 1.0f) > 0.02f,
                             modifier = Modifier.weight(1f)
                         ) {
-                            val stops = listOf(0.50f, 0.75f, 0.85f, 1.00f)
+                            val stops = listOf(0.50f, 0.75f, 1.00f, 1.25f)
                             val curIdx = stops.indexOfFirst { kotlin.math.abs(it - settings.resolutionScale) < 0.02f }
                             val nextScale = stops[(curIdx + 1) % stops.size]
                             onUpdateSettings(settings.copy(resolutionScale = nextScale))
@@ -843,11 +843,12 @@ fun EmulatorScreen(
                     Text("STAB ${telemetry.stability}% [$gradeLetter]", style = MonoTabularStyle, color = OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                 }
 
-                // Frame budget bar vs 16.6ms (60Hz) target
-                val budgetFrac = (profiler.avgMs / 16.67f).coerceIn(0.02f, 1f)
+                // Dynamic frame budget bar vs target refresh period
+                val targetMs = 1000f / settings.targetFps.coerceAtLeast(15)
+                val budgetFrac = (profiler.avgMs / targetMs).coerceIn(0.02f, 1f)
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("FRAME BUDGET (16.6ms)", style = MonoTabularStyle, color = ZincDim, fontSize = 8.sp)
+                        Text("FRAME BUDGET (${"%.1f".format(targetMs)}ms)", style = MonoTabularStyle, color = ZincDim, fontSize = 8.sp)
                         Text("p95 ${"%.1f".format(profiler.p95Ms)} | 1%L ${"%.0f".format(telemetry.onePctLowFps)} FPS", style = MonoTabularStyle, color = PureWhite, fontSize = 8.sp)
                     }
                     Box(modifier = Modifier.fillMaxWidth().height(5.dp).background(SurfaceElevated)) {
@@ -859,7 +860,7 @@ fun EmulatorScreen(
                     label = "FRAME MS",
                     values = profiler.frameMs,
                     readout = "avg ${"%.1f".format(profiler.avgMs)} | jit ${"%.1f".format(profiler.jitterMs)}",
-                    targetValue = 1000f / settings.targetFps.coerceAtLeast(15)
+                    targetValue = targetMs
                 )
                 SparklineChart(
                     label = "CPU MIPS",
@@ -867,12 +868,18 @@ fun EmulatorScreen(
                     readout = "${"%.1f".format(telemetry.mips)} MIPS"
                 )
 
-                // Audio peak VU bar
+                // Audio peak VU bar with -12 dB (0.25) / -6 dB (0.50) linear reference ticks
                 val peak = telemetry.audioPeak.coerceIn(0f, 1f)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("AUDIO VU", style = MonoTabularStyle, color = ZincDim, fontSize = 8.sp)
-                    Box(modifier = Modifier.weight(1f).height(4.dp).background(SurfaceElevated)) {
+                    Box(modifier = Modifier.weight(1f).height(5.dp).background(SurfaceElevated)) {
                         Box(modifier = Modifier.fillMaxWidth(peak).fillMaxHeight().background(PureWhite))
+                        Box(modifier = Modifier.fillMaxWidth(0.25f).fillMaxHeight().align(Alignment.CenterStart)) {
+                            Box(modifier = Modifier.width(1.dp).fillMaxHeight().align(Alignment.CenterEnd).background(VoidBlack.copy(alpha = 0.7f)))
+                        }
+                        Box(modifier = Modifier.fillMaxWidth(0.50f).fillMaxHeight().align(Alignment.CenterStart)) {
+                            Box(modifier = Modifier.width(1.dp).fillMaxHeight().align(Alignment.CenterEnd).background(VoidBlack.copy(alpha = 0.7f)))
+                        }
                     }
                     Text("${(peak * 100).toInt()}%", style = MonoTabularStyle, color = OffWhite, fontSize = 8.sp)
                 }
@@ -887,7 +894,8 @@ fun EmulatorScreen(
                 Text(
                     text = "JIT   $jitMode | ${telemetry.jitBlocks} BLK | ${telemetry.jitHits} HIT | CACHE ${if (telemetry.decodeCacheOn) "${"%.1f".format(telemetry.cacheHitPct)}%" else "OFF"}\n" +
                         "GPU   ${telemetry.vkDevice} (${telemetry.vkApi}${if (telemetry.vkFallback) " SW" else ""})\n" +
-                        "VK    PIPE ${telemetry.vkPipelines} | BCn ${telemetry.bcnNative} | SCL ${"%.2f".format(effectiveResScale)}x | FUSED ${telemetry.fusedOps}\n" +
+                        "VK    ${telemetry.vkPipelines}G/${telemetry.vkComputePipelines}C | SH ${telemetry.vkShaderCache} | OFF ${telemetry.vkOffscreenDraws} | TEX ${telemetry.vkTexCacheHits}H\n" +
+                        "BCn   ${telemetry.bcnNative} (${telemetry.vkVramKB}K) | SCL ${"%.2f".format(effectiveResScale)}x | FUSED ${telemetry.fusedOps}\n" +
                         "PM4   ${telemetry.pm4Packets} | DRW ${telemetry.drawCalls} | PRM ${telemetry.primitives}$vibTag\n" +
                         "HLE   ${telemetry.hleCalls}$hleSymCount | PRX ${caps.prxLoaded} | THR ${telemetry.threads} | RWND ${telemetry.rewindCount}",
                     style = MonoTabularStyle,
@@ -957,7 +965,7 @@ fun EmulatorScreen(
                 ) {
                     ValkyrieEmblem(state = ValkyrieState.SCAN, size = 96.dp)
                     Text(
-                        text = "VALKYRIE 7.2 // BOOTING",
+                        text = "VALKYRIE 7.3 // BOOTING",
                         style = MonoTabularStyle,
                         color = ZincDim,
                         fontSize = 10.sp,

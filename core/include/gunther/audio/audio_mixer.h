@@ -30,6 +30,9 @@ public:
     std::size_t pushS16Stereo(const i16* samples, std::size_t frameCount);
     // Push mono S16 PCM samples (upmixed to stereo)
     std::size_t pushS16Mono(const i16* samples, std::size_t frameCount);
+    // Push interleaved stereo float samples from an arbitrary sample rate (e.g. 44100/32000/24000 Hz)
+    // linearly resampled to 48 kHz for pitch-accurate AAudio playback.
+    std::size_t pushResampledStereo(const f32* samples, std::size_t frameCount, u32 srcSampleRate);
 
     // Pull interleaved stereo float samples for AAudio / host output
     std::size_t pullFloatStereo(f32* outSamples, std::size_t frameCount);
@@ -39,6 +42,8 @@ public:
     f32 peakLevel() const;
 
 private:
+    std::size_t pushFloatStereoUnchecked(const f32* samples, std::size_t frameCount);
+
     std::vector<f32> ring_; // kBufferFrames * kChannels
     std::atomic<std::size_t> writeIdx_{0};
     std::atomic<std::size_t> readIdx_{0};
@@ -50,6 +55,8 @@ private:
     std::atomic<u32> activeOps_{0};
     f32 lastSampleL_ = 0.0f;
     f32 lastSampleR_ = 0.0f;
+    f64 resamplePhase_ = 0.0;
+    u32 resampleSrcRate_ = 0;
 };
 
 } // namespace gunther

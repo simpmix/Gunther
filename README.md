@@ -5,7 +5,7 @@
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v7.2.0-000000)
+![Version](https://img.shields.io/badge/release-v7.3.0-000000)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
@@ -50,7 +50,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layout, `.gstate` v2
 
 ---
 
-## Features & Highlights (`v7.2.0`)
+## Features & Highlights (`v7.3.0`)
+
+### Hardening, `TextureCache`, Offscreen Vulkan 3D & UI Polish (`v7.2.0` → `v7.3.0`)
+- **Vulkan Offscreen Fence & Device-Recreation Safety (`vulkan_renderer.h/cpp`, `jni_bridge.cpp`):** Guards pre-submit `offscreenFencePending_` waits in texture uploads and offscreen draws so non-`VK_SUCCESS` waits skip cleanly without resetting in-flight command buffers, and reports `VkDevice` recreation from `resizeSurface()` so `nativeSurfaceChanged()` clears `LiverpoolVkBackend` pipeline caches and reloads `gunther_vk.pcache`.
+- **`.gshc` v2 Stage Validation, `TextureCache` & Audio Resampler (`gcn_spirv_compiler.cpp`, `texture_cache.h/cpp`, `audio_mixer.h/cpp`):** Validates `SpvStage` in `PersistentShaderCache::loadFromFile()` before mutating live cache entries, adds dedicated `TextureCache` and expanded GCN/SPIR-V 1.3 lowering, and carries fractional phase across chunks in `AudioMixer::pushResampledStereo()`.
+- **UI & Release Artifacts:** Upgrades `CartridgeArt`, `SparklineChart`, and core screens alongside JIT/IR hardening. Verified `v7.2.0` release APK was **`3.87 MiB`** (`v7.3.0` APK size pending CI build).
 
 ### Project Valkyrie Live (`v7.1.0` → `v7.2.0`)
 - **Live Tier-1 AArch64 Hot-Loop JIT (`x86_64_cpu.cpp`, `aarch64_jit.cpp`, `x86_lifter.cpp`):** Lazily initializes and executes compiled ARMv8-A + NEON blocks directly inside `X86_64Cpu::runBatch()` on `__aarch64__` hosts with exact `codeGen` SMC invalidation, fuel-underflow and `touchesMemory`/parity guards, plus `MOV r,imm32`, `MOVZX`, and `BSWAP` lifting — verified live under `qemu-aarch64` in CI.
@@ -121,7 +126,7 @@ Verified with **109/109** passing host C++20 tests (`gunther_tests`). Latest `v6
 
 ## Installing on Android
 
-1. Download the latest APK from [GitHub Releases](https://github.com/simpmix/Gunther/releases/latest), or build `v7.2.0` from source below.
+1. Download the latest APK from [GitHub Releases](https://github.com/simpmix/Gunther/releases/latest), or build `v7.3.0` from source below.
 2. Install on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`) via your file manager or ADB:
    ```bash
    adb install -r app-release.apk

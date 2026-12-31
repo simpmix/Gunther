@@ -113,7 +113,7 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("VALKYRIE 7.2 // ACTIVE", style = MonoTabularStyle, color = VoidBlack.copy(alpha = 0.6f), fontSize = 7.5.sp, fontWeight = FontWeight.Bold)
+                    Text("VALKYRIE 7.3 // ACTIVE", style = MonoTabularStyle, color = VoidBlack.copy(alpha = 0.6f), fontSize = 7.5.sp, fontWeight = FontWeight.Bold)
                     Text(
                         text = archInfo.lineSequence().firstOrNull().orEmpty(),
                         style = MonoTabularStyle,
@@ -188,7 +188,7 @@ fun SettingsScreen(
                 }
                 Text("VULKAN RESOLUTION SCALE", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(0.5f to "0.50x", 0.75f to "0.75x", 0.85f to "0.85x", 1.0f to "1.00x").forEach { (sc, lbl) ->
+                    listOf(0.5f to "0.50x", 0.75f to "0.75x", 1.0f to "1.00x", 1.25f to "1.25x").forEach { (sc, lbl) ->
                         MonoSegment(lbl, kotlin.math.abs(settings.resolutionScale - sc) < 0.02f, Modifier.weight(1f)) {
                             onUpdateSettings(settings.copy(resolutionScale = sc))
                         }
@@ -355,6 +355,52 @@ fun SettingsScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .background(VoidBlack)
+                        .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
+                        .padding(horizontal = 9.dp, vertical = 7.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "SHADERS: ${caps.vkShaderCache} MOD | PIPE: ${caps.vkPipelines}G/${caps.vkComputePipelines}C | OFFSCR: ${caps.vkOffscreenDraws}",
+                            style = MonoTabularStyle,
+                            color = PureWhite,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "TEX CACHE: ${caps.vkTexDecoded} DEC / ${caps.vkTexCacheHits} HIT | BCn: ${caps.bcnNative} (${caps.vkVramKB} KiB)",
+                            style = MonoTabularStyle,
+                            color = TextMuted,
+                            fontSize = 8.2.sp
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SurfaceElevated)
+                        .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
+                        .clickable {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { EmulatorBridge.nativeClearShaderCache() }
+                                notice = "SHADER CACHE CLEARED"
+                            }
+                        }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "CLEAR SHADER + PIPELINE CACHE",
+                        style = MonoTabularStyle,
+                        color = PureWhite,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
                         .background(PureWhite)
                         .clickable {
                             if (!benchRunning) {
@@ -451,7 +497,7 @@ fun SettingsScreen(
                         ValkyrieEmblem(state = ValkyrieState.NOMINAL, size = 70.dp)
                     }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("GUNTHER v7.2.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
+                        Text("GUNTHER v7.3.0", color = PureWhite, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                         Text(
                             text = "PROJECT VALKYRIE — clean-room C++20 Orbis OS engine with Tier-1 AArch64 JIT, GCN 1.1 → SPIR-V 1.3 Vulkan pipeline, OrbisArena, BCn/ATRAC9, and ${if (caps.hleSymbols > 0) "${caps.hleSymbols} HLE symbols" else "30+ HLE modules"}.",
                             color = TextMuted,

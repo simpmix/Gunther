@@ -62,6 +62,8 @@ object EmulatorBridge {
     external fun nativeComputeNid(symbolName: String): String
     external fun nativeAnalyzeSampleGcn(): String
     external fun nativeTranslateSampleGcnToGlsl(): String
+    external fun nativeCompileSampleGcnToSpirv(): String
+    external fun nativeClearShaderCache()
     external fun nativeGetMemoryMapText(): String
     external fun nativeGetVulkanInfo(): String
     external fun nativeSetFilterLinear(linear: Boolean)

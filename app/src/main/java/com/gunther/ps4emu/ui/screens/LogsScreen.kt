@@ -27,11 +27,19 @@ import com.gunther.ps4emu.ui.components.ValkyrieState
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.delay
 
+private fun isWarnOrErrLine(line: String): Boolean =
+    line.contains("[WARN]", ignoreCase = true) ||
+        line.contains("[ERROR]", ignoreCase = true) ||
+        line.contains("[ERR]", ignoreCase = true) ||
+        line.contains("FAULT", ignoreCase = true)
+
 private enum class LogFilter(val label: String) {
     ALL("ALL"),
+    GPU("GPU/VK"),
+    JIT("JIT"),
     HLE("HLE"),
-    WARN_ERR("WARN/ERR"),
-    STDOUT("STDOUT")
+    WARN_ERR("ERR/W"),
+    STDOUT("OUT")
 }
 
 @Composable
@@ -66,18 +74,32 @@ fun LogsScreen() {
     val lines = remember(filter, search, rawLogs, rawHle, rawStdout) {
         val base = when (filter) {
             LogFilter.ALL -> rawLogs.lines()
-            LogFilter.HLE -> rawHle.lines()
-            LogFilter.WARN_ERR -> rawLogs.lines().filter {
-                it.contains("[WARN]", ignoreCase = true) ||
-                    it.contains("[ERROR]", ignoreCase = true) ||
-                    it.contains("[ERR]", ignoreCase = true) ||
-                    it.contains("FAULT", ignoreCase = true)
+            LogFilter.GPU -> rawLogs.lines().filter {
+                it.contains("[gpu]", ignoreCase = true) ||
+                    it.contains("vulkan", ignoreCase = true) ||
+                    it.contains("spir", ignoreCase = true) ||
+                    it.contains("gcn", ignoreCase = true) ||
+                    it.contains("shader", ignoreCase = true) ||
+                    it.contains("tex", ignoreCase = true) ||
+                    it.contains("pm4", ignoreCase = true) ||
+                    it.contains("video", ignoreCase = true)
             }
+            LogFilter.JIT -> rawLogs.lines().filter {
+                it.contains("[jit]", ignoreCase = true) ||
+                    it.contains("dynir", ignoreCase = true) ||
+                    it.contains("aarch64", ignoreCase = true)
+            }
+            LogFilter.HLE -> rawHle.lines()
+            LogFilter.WARN_ERR -> rawLogs.lines().filter(::isWarnOrErrLine)
             LogFilter.STDOUT -> rawStdout.lines()
         }.filter { it.isNotBlank() }
 
         val q = search.trim()
         if (q.isEmpty()) base else base.filter { it.contains(q, ignoreCase = true) }
+    }
+
+    val warnErrCount = remember(rawLogs) {
+        rawLogs.lines().count(::isWarnOrErrLine)
     }
 
     LaunchedEffect(lines.size, autoScroll) {
@@ -132,6 +154,23 @@ fun LogsScreen() {
                             Text(notice ?: "", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                         }
                     }
+                    if (warnErrCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(RadiusBadge))
+                                .background(PureWhite)
+                                .clickable { filter = LogFilter.WARN_ERR }
+                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "$warnErrCount!",
+                                style = MonoTabularStyle,
+                                color = VoidBlack,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Black
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(RadiusBadge))
@@ -173,9 +212,10 @@ fun LogsScreen() {
                             text = f.label,
                             style = MonoTabularStyle,
                             color = if (sel) VoidBlack else TextMuted,
-                            fontSize = 9.5.sp,
+                            fontSize = 8.5.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
+                            letterSpacing = 0.2.sp,
+                            maxLines = 1
                         )
                     }
                     if (idx < LogFilter.entries.lastIndex) {
@@ -263,6 +303,8 @@ fun LogsScreen() {
                             text = when (filter) {
                                 LogFilter.STDOUT -> "NO STDOUT STREAM YET"
                                 LogFilter.WARN_ERR -> "CLEAN BUFFER // 0 FAULTS"
+                                LogFilter.GPU -> "NO GPU / VULKAN EVENTS YET"
+                                LogFilter.JIT -> "NO JIT COMPILER EVENTS YET"
                                 LogFilter.HLE -> "NO HLE CALLS RECORDED"
                                 LogFilter.ALL -> "LOG BUFFER EMPTY"
                             },

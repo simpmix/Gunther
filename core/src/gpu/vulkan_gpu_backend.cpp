@@ -12,12 +12,39 @@ LiverpoolVkBackend::LiverpoolVkBackend(MemoryManager& mem) : mem_(mem) {
     stats_.deviceLabel = "Liverpool-VK (SPIR-V 1.3)";
 }
 
+u64 LiverpoolVkBackend::hashPipelineKey(const PipelineKey& k) {
+    return static_cast<u64>(PipelineKeyHash{}(k));
+}
+
 void LiverpoolVkBackend::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     pipelineCache_.clear();
+    computePipelineCache_.clear();
     stats_.pendingPipelines = 0;
-    stats_.texturesDecoded = 0;
-    stats_.bcnDecodedOnCpu = 0;
+    stats_.drawsSubmitted = 0;
+    stats_.offscreenDraws = 0;
+    stats_.dispatchesSubmitted = 0;
+    stats_.pipelineCacheHits = 0;
+}
+
+void LiverpoolVkBackend::clearPipelineCaches() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pipelineCache_.clear();
+    computePipelineCache_.clear();
+    stats_.pendingPipelines = 0;
+}
+
+void LiverpoolVkBackend::clearCaches() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pipelineCache_.clear();
+    computePipelineCache_.clear();
+    shaderCache_.clear();
+    texCache_.clear();
+    f32 keepScale = stats_.resolutionScale;
+    stats_ = GpuBackendStats{};
+    stats_.kind = BackendKind::VulkanHw;
+    stats_.deviceLabel = "Liverpool-VK (SPIR-V 1.3)";
+    stats_.resolutionScale = keepScale;
 }
 
 void LiverpoolVkBackend::setResolutionScale(f32 scale) {
@@ -31,6 +58,18 @@ void LiverpoolVkBackend::setPipelineHook(CompilePipelineHook hook, void* userDat
     hookUser_ = userData;
 }
 
+void LiverpoolVkBackend::setDrawHook(SubmitDrawHook hook, void* userData) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    drawHook_ = hook;
+    drawHookUser_ = userData;
+}
+
+void LiverpoolVkBackend::setComputeHook(CompileComputeHook hook, void* userData) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    computeHook_ = hook;
+    computeHookUser_ = userData;
+}
+
 const shader::CompiledSpirvShader* LiverpoolVkBackend::getOrCompileStage(VAddr pgmAddr, shader::SpvStage stage) {
     if (pgmAddr == 0) return nullptr;
     u8 code[4096]{};
@@ -42,7 +81,10 @@ const shader::CompiledSpirvShader* LiverpoolVkBackend::getOrCompileStage(VAddr p
         return cached;
     }
     auto compiled = shader::compileGcnToSpirv(code, got, stage);
-    if (!compiled.valid) return nullptr;
+    if (!compiled.valid) {
+        stats_.failedShaders++;
+        return nullptr;
+    }
     stats_.compiledShaders++;
     shaderCache_.insert(compiled);
     return shaderCache_.find(compiled.contentHash, stage);
@@ -54,6 +96,16 @@ bool LiverpoolVkBackend::executeDraw(const DrawCallState& draw) {
     const auto* ps = getOrCompileStage(draw.psPgmAddr, shader::SpvStage::Fragment);
     if (!vs || !ps) return false;
 
+    const gcn::CachedTexture* tex0 = nullptr;
+    if (draw.textures[0].valid()) {
+        tex0 = texCache_.fetch(mem_, draw.textures[0]);
+        auto ts = texCache_.stats();
+        stats_.texturesDecoded = ts.misses;
+        stats_.textureCacheHits = ts.hits;
+        stats_.bcnDecodedOnCpu = ts.bcnDecoded;
+        stats_.vramUsedBytes = ts.usedBytes;
+    }
+
     PipelineKey key{};
     key.vsHash = vs->contentHash;
     key.psHash = ps->contentHash;
@@ -62,29 +114,60 @@ bool LiverpoolVkBackend::executeDraw(const DrawCallState& draw) {
     key.depthControl = draw.depthControl;
     key.primitiveType = draw.primitiveType;
 
+    bool pipeOk = true;
     auto it = pipelineCache_.find(key);
     if (it == pipelineCache_.end()) {
-        bool ok = true;
+        stats_.pendingPipelines++;
         if (pipelineHook_) {
-            ok = pipelineHook_(key, *vs, *ps, hookUser_);
+            pipeOk = pipelineHook_(key, *vs, *ps, hookUser_);
         }
-        pipelineCache_[key] = ok;
-        return ok;
+        pipelineCache_[key] = pipeOk;
+        stats_.pendingPipelines = stats_.pendingPipelines > 0 ? (stats_.pendingPipelines - 1) : 0;
+    } else {
+        stats_.pipelineCacheHits++;
+        pipeOk = it->second;
     }
-    return it->second;
+
+    stats_.drawsSubmitted++;
+    if (pipeOk && drawHook_ && draw.vertices && draw.vertexCount > 0) {
+        if (drawHook_(key, draw, tex0, drawHookUser_)) {
+            stats_.offscreenDraws++;
+        }
+    }
+    return pipeOk;
 }
 
 bool LiverpoolVkBackend::executeCompute(const ComputeDispatchState& dispatch) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto* cs = getOrCompileStage(dispatch.csPgmAddr, shader::SpvStage::GLCompute);
-    return cs != nullptr;
+    if (!cs) return false;
+
+    bool csOk = true;
+    auto it = computePipelineCache_.find(cs->contentHash);
+    if (it == computePipelineCache_.end()) {
+        if (computeHook_) {
+            csOk = computeHook_(cs->contentHash, *cs, dispatch, computeHookUser_);
+        }
+        computePipelineCache_[cs->contentHash] = csOk;
+    } else {
+        stats_.pipelineCacheHits++;
+        csOk = it->second;
+    }
+    stats_.dispatchesSubmitted++;
+    return csOk;
 }
 
 void LiverpoolVkBackend::flushAndSync() {}
 
 GpuBackendStats LiverpoolVkBackend::backendStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return stats_;
+    GpuBackendStats out = stats_;
+    auto ts = texCache_.stats();
+    out.texturesDecoded = ts.misses;
+    out.textureCacheHits = ts.hits;
+    out.bcnDecodedOnCpu = ts.bcnDecoded;
+    out.vramUsedBytes = ts.usedBytes;
+    return out;
 }
 
 bool LiverpoolVkBackend::loadShaderCache(const std::string& path) {
@@ -102,9 +185,18 @@ std::size_t LiverpoolVkBackend::cachedPipelineCount() const {
     return pipelineCache_.size();
 }
 
+std::size_t LiverpoolVkBackend::cachedComputePipelineCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return computePipelineCache_.size();
+}
+
 std::size_t LiverpoolVkBackend::cachedShaderCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return shaderCache_.size();
+}
+
+gcn::TextureCacheStats LiverpoolVkBackend::textureCacheStats() const {
+    return texCache_.stats();
 }
 
 } // namespace gunther::gpu

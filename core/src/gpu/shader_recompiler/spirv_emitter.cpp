@@ -6,6 +6,7 @@ namespace gunther::shader {
 
 namespace {
 // SPIR-V 1.3 Opcodes
+constexpr u16 OpName                    = 5;
 constexpr u16 OpCapability              = 17;
 constexpr u16 OpExtInstImport           = 11;
 constexpr u16 OpExtInst                 = 12;
@@ -17,6 +18,7 @@ constexpr u16 OpTypeBool                = 20;
 constexpr u16 OpTypeInt                 = 21;
 constexpr u16 OpTypeFloat               = 22;
 constexpr u16 OpTypeVector              = 23;
+constexpr u16 OpTypeMatrix              = 24;
 constexpr u16 OpTypeImage               = 25;
 constexpr u16 OpTypeSampledImage        = 27;
 constexpr u16 OpTypeArray               = 28;
@@ -24,7 +26,10 @@ constexpr u16 OpTypeRuntimeArray        = 29;
 constexpr u16 OpTypeStruct              = 30;
 constexpr u16 OpTypePointer             = 32;
 constexpr u16 OpTypeFunction            = 33;
+constexpr u16 OpConstantTrue            = 41;
+constexpr u16 OpConstantFalse           = 42;
 constexpr u16 OpConstant                = 43;
+constexpr u16 OpConstantComposite       = 44;
 constexpr u16 OpFunction                = 54;
 constexpr u16 OpFunctionEnd             = 56;
 constexpr u16 OpVariable                = 59;
@@ -33,9 +38,13 @@ constexpr u16 OpStore                   = 62;
 constexpr u16 OpAccessChain             = 65;
 constexpr u16 OpDecorate                = 71;
 constexpr u16 OpMemberDecorate          = 72;
+constexpr u16 OpVectorShuffle           = 79;
 constexpr u16 OpCompositeConstruct      = 80;
 constexpr u16 OpCompositeExtract        = 81;
 constexpr u16 OpImageSampleImplicitLod  = 87;
+constexpr u16 OpImageSampleExplicitLod  = 88;
+constexpr u16 OpBitcast                 = 124;
+constexpr u16 OpSelect                  = 169;
 constexpr u16 OpControlBarrier          = 224;
 constexpr u16 OpLoopMerge               = 246;
 constexpr u16 OpSelectionMerge          = 247;
@@ -82,6 +91,14 @@ void SpirvEmitter::setOriginUpperLeft(SpvId fnId) {
     pushOp(secExecMode_, OpExecutionMode, {fnId, 7u /*OriginUpperLeft*/});
 }
 
+void SpirvEmitter::setName(SpvId id, const std::string& name) {
+    if (name.empty()) return;
+    std::vector<u32> ops = {id};
+    auto nw = encodeString(name);
+    ops.insert(ops.end(), nw.begin(), nw.end());
+    pushOp(secNames_, OpName, ops);
+}
+
 void SpirvEmitter::decorateLocation(SpvId id, u32 location) {
     pushOp(secDecorations_, OpDecorate, {id, 30u /*Location*/, location});
 }
@@ -105,6 +122,11 @@ void SpirvEmitter::decorateArrayStride(SpvId arrayTypeId, u32 stride) {
 
 void SpirvEmitter::decorateMemberOffset(SpvId structTypeId, u32 member, u32 byteOffset) {
     pushOp(secDecorations_, OpMemberDecorate, {structTypeId, member, 35u /*Offset*/, byteOffset});
+}
+
+void SpirvEmitter::decorateMatrixStride(SpvId structTypeId, u32 member, u32 stride, bool colMajor) {
+    pushOp(secDecorations_, OpMemberDecorate, {structTypeId, member, colMajor ? 5u /*ColMajor*/ : 4u /*RowMajor*/});
+    pushOp(secDecorations_, OpMemberDecorate, {structTypeId, member, 7u /*MatrixStride*/, stride});
 }
 
 SpvId SpirvEmitter::typeVoid() {
@@ -142,14 +164,28 @@ SpvId SpirvEmitter::typeInt(u32 bits, bool isSigned) {
 }
 
 SpvId SpirvEmitter::typeVector(SpvId elemType, u32 count) {
+    u64 key = (static_cast<u64>(elemType) << 32) | count;
+    auto it = vecTypeCache_.find(key);
+    if (it != vecTypeCache_.end()) return it->second;
     SpvId id = allocId();
     pushOp(secTypesConsts_, OpTypeVector, {id, elemType, count});
+    vecTypeCache_[key] = id;
+    return id;
+}
+
+SpvId SpirvEmitter::typeMatrix(SpvId colVecType, u32 cols) {
+    SpvId id = allocId();
+    pushOp(secTypesConsts_, OpTypeMatrix, {id, colVecType, cols});
     return id;
 }
 
 SpvId SpirvEmitter::typePointer(SpvStorageClass sc, SpvId pointeeType) {
+    u64 key = (static_cast<u64>(sc) << 32) | pointeeType;
+    auto it = ptrTypeCache_.find(key);
+    if (it != ptrTypeCache_.end()) return it->second;
     SpvId id = allocId();
     pushOp(secTypesConsts_, OpTypePointer, {id, static_cast<u32>(sc), pointeeType});
+    ptrTypeCache_[key] = id;
     return id;
 }
 
@@ -194,26 +230,60 @@ SpvId SpirvEmitter::typeRuntimeArray(SpvId elemType) {
     return id;
 }
 
+SpvId SpirvEmitter::constBool(bool val) {
+    SpvId t = typeBool();
+    if (val) {
+        if (!trueId_) {
+            trueId_ = allocId();
+            pushOp(secTypesConsts_, OpConstantTrue, {t, trueId_});
+        }
+        return trueId_;
+    }
+    if (!falseId_) {
+        falseId_ = allocId();
+        pushOp(secTypesConsts_, OpConstantFalse, {t, falseId_});
+    }
+    return falseId_;
+}
+
 SpvId SpirvEmitter::constU32(u32 val) {
+    auto it = u32ConstCache_.find(val);
+    if (it != u32ConstCache_.end()) return it->second;
     SpvId t = typeInt(32, false);
     SpvId id = allocId();
     pushOp(secTypesConsts_, OpConstant, {t, id, val});
+    u32ConstCache_[val] = id;
     return id;
 }
 
 SpvId SpirvEmitter::constI32(i32 val) {
+    u32 bits = static_cast<u32>(val);
+    auto it = i32ConstCache_.find(bits);
+    if (it != i32ConstCache_.end()) return it->second;
     SpvId t = typeInt(32, true);
     SpvId id = allocId();
-    pushOp(secTypesConsts_, OpConstant, {t, id, static_cast<u32>(val)});
+    pushOp(secTypesConsts_, OpConstant, {t, id, bits});
+    i32ConstCache_[bits] = id;
     return id;
 }
 
 SpvId SpirvEmitter::constF32(f32 val) {
-    SpvId t = typeFloat(32);
-    SpvId id = allocId();
     u32 bits = 0;
     std::memcpy(&bits, &val, 4);
+    auto it = f32ConstCache_.find(bits);
+    if (it != f32ConstCache_.end()) return it->second;
+    SpvId t = typeFloat(32);
+    SpvId id = allocId();
     pushOp(secTypesConsts_, OpConstant, {t, id, bits});
+    f32ConstCache_[bits] = id;
+    return id;
+}
+
+SpvId SpirvEmitter::constComposite(SpvId compositeType, const std::vector<SpvId>& constituents) {
+    SpvId id = allocId();
+    std::vector<u32> ops = {compositeType, id};
+    ops.insert(ops.end(), constituents.begin(), constituents.end());
+    pushOp(secTypesConsts_, OpConstantComposite, ops);
     return id;
 }
 
@@ -259,6 +329,20 @@ void SpirvEmitter::emitCompositeExtract(SpvId resType, SpvId resId, SpvId compos
     pushOp(secFunctions_, OpCompositeExtract, {resType, resId, composite, index});
 }
 
+void SpirvEmitter::emitVectorShuffle(SpvId resType, SpvId resId, SpvId vec1, SpvId vec2, const std::vector<u32>& comps) {
+    std::vector<u32> ops = {resType, resId, vec1, vec2};
+    ops.insert(ops.end(), comps.begin(), comps.end());
+    pushOp(secFunctions_, OpVectorShuffle, ops);
+}
+
+void SpirvEmitter::emitBitcast(SpvId resType, SpvId resId, SpvId operand) {
+    pushOp(secFunctions_, OpBitcast, {resType, resId, operand});
+}
+
+void SpirvEmitter::emitSelect(SpvId resType, SpvId resId, SpvId cond, SpvId objTrue, SpvId objFalse) {
+    pushOp(secFunctions_, OpSelect, {resType, resId, cond, objTrue, objFalse});
+}
+
 void SpirvEmitter::emitBinary(u16 opcode, SpvId resType, SpvId resId, SpvId a, SpvId b) {
     pushOp(secFunctions_, opcode, {resType, resId, a, b});
 }
@@ -275,6 +359,10 @@ void SpirvEmitter::emitGlslExt(u32 extOpcode, SpvId resType, SpvId resId, const 
 
 void SpirvEmitter::emitImageSampleImplicit(SpvId resType, SpvId resId, SpvId sampledImage, SpvId uv) {
     pushOp(secFunctions_, OpImageSampleImplicitLod, {resType, resId, sampledImage, uv});
+}
+
+void SpirvEmitter::emitImageSampleExplicitLod(SpvId resType, SpvId resId, SpvId sampledImage, SpvId uv, SpvId lod) {
+    pushOp(secFunctions_, OpImageSampleExplicitLod, {resType, resId, sampledImage, uv, 2u /*Lod*/, lod});
 }
 
 void SpirvEmitter::emitControlBarrier(SpvId execScope, SpvId memScope, SpvId semantics) {
@@ -303,7 +391,7 @@ void SpirvEmitter::emitLoopMerge(SpvId mergeLabel, SpvId continueLabel, u32 cont
 
 std::vector<u32> SpirvEmitter::finalize() const {
     std::vector<u32> out;
-    out.reserve(5 + secEntry_.size() + secExecMode_.size() + secDecorations_.size() +
+    out.reserve(5 + secEntry_.size() + secExecMode_.size() + secNames_.size() + secDecorations_.size() +
                 secTypesConsts_.size() + secGlobals_.size() + secFunctions_.size() + 16);
 
     // 5-word SPIR-V header
@@ -327,6 +415,7 @@ std::vector<u32> SpirvEmitter::finalize() const {
 
     out.insert(out.end(), secEntry_.begin(), secEntry_.end());
     out.insert(out.end(), secExecMode_.begin(), secExecMode_.end());
+    out.insert(out.end(), secNames_.begin(), secNames_.end());
     out.insert(out.end(), secDecorations_.begin(), secDecorations_.end());
     out.insert(out.end(), secTypesConsts_.begin(), secTypesConsts_.end());
     out.insert(out.end(), secGlobals_.begin(), secGlobals_.end());
@@ -337,20 +426,62 @@ std::vector<u32> SpirvEmitter::finalize() const {
 SpirvCheckResult validateSpirvBinary(const std::vector<u32>& words) {
     if (words.size() < 5) return {false, 0, "SPIR-V binary shorter than 5-word header"};
     if (words[0] != SpirvEmitter::kMagic) return {false, 0, "Invalid SPIR-V magic"};
+    if (words[1] < 0x00010000u || words[1] > 0x00010600u) return {false, 0, "Unsupported SPIR-V version"};
     u32 bound = words[3];
     if (bound == 0) return {false, 0, "SPIR-V ID bound is zero"};
     std::size_t pos = 5;
     u32 count = 0;
+    u32 entryPoints = 0;
+    bool inFunction = false;
+    bool inBlock = false;
+    u32 labelsInFunc = 0;
     while (pos < words.size()) {
         u32 wordCount = words[pos] >> 16;
         u16 opcode = static_cast<u16>(words[pos] & 0xFFFFu);
         if (wordCount == 0 || pos + wordCount > words.size()) {
             return {false, count, "Truncated or zero-length SPIR-V instruction"};
         }
-        (void)opcode;
+        if (opcode == OpEntryPoint) entryPoints++;
+        else if (opcode == OpFunction) {
+            if (inFunction) return {false, count, "Nested OpFunction"};
+            if (wordCount < 5 || words[pos + 1] == 0 || words[pos + 1] >= bound ||
+                words[pos + 2] == 0 || words[pos + 2] >= bound ||
+                words[pos + 4] == 0 || words[pos + 4] >= bound) {
+                return {false, count, "Invalid OpFunction ID"};
+            }
+            inFunction = true;
+            inBlock = false;
+            labelsInFunc = 0;
+        } else if (opcode == OpLabel) {
+            if (!inFunction) return {false, count, "OpLabel outside function"};
+            if (inBlock) return {false, count, "Unterminated basic block before OpLabel"};
+            if (wordCount < 2 || words[pos + 1] == 0 || words[pos + 1] >= bound) {
+                return {false, count, "Invalid OpLabel ID"};
+            }
+            inBlock = true;
+            labelsInFunc++;
+        } else if (opcode == OpReturn || opcode == OpBranch || opcode == OpBranchConditional) {
+            if (!inBlock) return {false, count, "Terminator outside basic block"};
+            inBlock = false;
+        } else if (opcode == OpFunctionEnd) {
+            if (!inFunction) return {false, count, "Unmatched OpFunctionEnd"};
+            if (inBlock) return {false, count, "Unterminated basic block at OpFunctionEnd"};
+            if (labelsInFunc == 0) return {false, count, "OpFunction missing entry OpLabel"};
+            inFunction = false;
+        } else if (opcode == OpTypeVoid || opcode == OpTypeBool || opcode == OpTypeInt ||
+                   opcode == OpTypeFloat || opcode == OpTypeVector || opcode == OpTypeMatrix ||
+                   opcode == OpTypeImage || opcode == OpTypeSampledImage || opcode == OpTypeArray ||
+                   opcode == OpTypeRuntimeArray || opcode == OpTypeStruct || opcode == OpTypePointer ||
+                   opcode == OpTypeFunction) {
+            if (wordCount < 2 || words[pos + 1] == 0 || words[pos + 1] >= bound) {
+                return {false, count, "Invalid OpType result ID"};
+            }
+        }
         pos += wordCount;
         count++;
     }
+    if (inFunction) return {false, count, "Unclosed OpFunction"};
+    if (entryPoints == 0) return {false, count, "Missing OpEntryPoint"};
     return {true, count, {}};
 }
 

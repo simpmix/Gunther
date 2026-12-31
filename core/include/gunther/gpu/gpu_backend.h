@@ -26,6 +26,12 @@ struct DrawCallState {
     u32 blendMode = 0;
     u32 depthControl = 0;
     u32 cullMode = 0;
+    u32 viewportWidth = 640;
+    u32 viewportHeight = 360;
+    const GpuVertex* vertices = nullptr;
+    u32 vertexCount = 0;
+    const u8* indexData = nullptr;
+    u32 indexCount = 0;
     gcn::BufferResourceDesc vertexBuffers[4]{};
     gcn::ImageResourceDesc textures[4]{};
 };
@@ -40,9 +46,15 @@ struct ComputeDispatchState {
 struct GpuBackendStats {
     BackendKind kind = BackendKind::Software;
     u64 compiledShaders = 0;
+    u64 failedShaders = 0;
     u64 shaderCacheHits = 0;
+    u64 pipelineCacheHits = 0;
     u64 pendingPipelines = 0;
+    u64 drawsSubmitted = 0;
+    u64 offscreenDraws = 0;
+    u64 dispatchesSubmitted = 0;
     u64 texturesDecoded = 0;
+    u64 textureCacheHits = 0;
     u64 bcnDecodedOnCpu = 0;
     u64 vramUsedBytes = 0;
     f32 resolutionScale = 1.0f;

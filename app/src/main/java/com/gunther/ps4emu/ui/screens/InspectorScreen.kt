@@ -72,6 +72,7 @@ fun InspectorScreen(
     var gcnMode by remember { mutableStateOf("DISASM") }
     var gcnReport by remember { mutableStateOf("") }
     var glslReport by remember { mutableStateOf("") }
+    var spirvReport by remember { mutableStateOf("") }
     var memMapReport by remember { mutableStateOf("") }
     var memMode by remember { mutableStateOf("MAP") }
     var hexAddrInput by remember { mutableStateOf("0x400000") }
@@ -378,7 +379,7 @@ fun InspectorScreen(
                                     .fillMaxWidth()
                                     .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
                             ) {
-                                listOf("DISASM", "GLSL 450").forEachIndexed { i, mode ->
+                                listOf("DISASM", "GLSL 450", "SPIR-V 1.3").forEachIndexed { i, mode ->
                                     val sel = gcnMode == mode
                                     Box(
                                         modifier = Modifier
@@ -388,22 +389,27 @@ fun InspectorScreen(
                                                 gcnMode = mode
                                                 if (mode == "DISASM" && gcnReport.isEmpty()) gcnReport = EmulatorBridge.nativeAnalyzeSampleGcn()
                                                 if (mode == "GLSL 450" && glslReport.isEmpty()) glslReport = EmulatorBridge.nativeTranslateSampleGcnToGlsl()
+                                                if (mode == "SPIR-V 1.3" && spirvReport.isEmpty()) spirvReport = EmulatorBridge.nativeCompileSampleGcnToSpirv()
                                             }
                                             .padding(vertical = 7.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Text(mode, style = MonoTabularStyle, color = if (sel) VoidBlack else OffWhite, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                        Text(mode, style = MonoTabularStyle, color = if (sel) VoidBlack else OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                                     }
-                                    if (i == 0) Box(Modifier.width(1.dp).height(28.dp).background(HairlineStrong))
+                                    if (i < 2) Box(Modifier.width(1.dp).height(28.dp).background(HairlineStrong))
                                 }
                             }
-                            val textToShow = if (gcnMode == "DISASM") {
-                                gcnReport.ifEmpty { EmulatorBridge.nativeAnalyzeSampleGcn().also { gcnReport = it } }
-                            } else {
-                                glslReport.ifEmpty { EmulatorBridge.nativeTranslateSampleGcnToGlsl().also { glslReport = it } }
+                            val textToShow = when (gcnMode) {
+                                "DISASM" -> gcnReport.ifEmpty { EmulatorBridge.nativeAnalyzeSampleGcn().also { gcnReport = it } }
+                                "GLSL 450" -> glslReport.ifEmpty { EmulatorBridge.nativeTranslateSampleGcnToGlsl().also { glslReport = it } }
+                                else -> spirvReport.ifEmpty { EmulatorBridge.nativeCompileSampleGcnToSpirv().also { spirvReport = it } }
                             }
                             NumberedCodeBox(
-                                title = if (gcnMode == "DISASM") "SEA ISLANDS / LIVERPOOL ISA" else "LIFTED GLSL 450 FRAGMENT",
+                                title = when (gcnMode) {
+                                    "DISASM" -> "SEA ISLANDS / LIVERPOOL ISA"
+                                    "GLSL 450" -> "LIFTED GLSL 450 FRAGMENT"
+                                    else -> "BINARY SPIR-V 1.3 (VULKAN 1.1)"
+                                },
                                 content = textToShow,
                                 onCopy = {
                                     clipboard.setText(AnnotatedString(textToShow))
@@ -560,12 +566,14 @@ fun InspectorScreen(
                         }
 
                         // Live Project Valkyrie Subsystem Capabilities Matrix
-                        LabPanel("VALKYRIE 7.2 RUNTIME SUBSYSTEMS") {
+                        LabPanel("VALKYRIE RUNTIME SUBSYSTEMS") {
                             val rows = listOf(
                                 Triple("HLE SYMBOLS", "${caps.hleSymbols}", "PRX LOADED: ${caps.prxLoaded}"),
                                 Triple("ORBIS ARENA", if (caps.arenaActive) "ACTIVE" else "SPARSE", caps.directBudgetLabel),
                                 Triple("TIER-1 JIT", if (caps.jitNative) "AARCH64" else "DYNIR", "${caps.jitBlocks} BLK / ${caps.jitHits} HIT"),
-                                Triple("VK PIPELINES", "${caps.vkPipelines}", "BCn: ${caps.bcnNative}")
+                                Triple("VK PIPELINES", "${caps.vkPipelines}G / ${caps.vkComputePipelines}C", "BCn: ${caps.bcnNative}"),
+                                Triple("SHADER CACHE", "${caps.vkShaderCache} MOD", "FAIL: ${caps.vkFailedShaders}"),
+                                Triple("OFFSCREEN VK", "${caps.vkOffscreenDraws} DRW", "TEX HIT: ${caps.vkTexCacheHits} (${caps.vkVramKB}K)")
                             )
                             rows.forEachIndexed { idx, (k, v, extra) ->
                                 Row(
