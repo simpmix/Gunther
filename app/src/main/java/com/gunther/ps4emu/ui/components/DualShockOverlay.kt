@@ -1,5 +1,8 @@
 package com.gunther.ps4emu.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,7 +16,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -23,6 +25,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -34,14 +37,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.PadButton
 import com.gunther.ps4emu.ui.theme.MonoTabularStyle
+import com.gunther.ps4emu.ui.theme.MotionTokens
 import com.gunther.ps4emu.ui.theme.P
 import com.gunther.ps4emu.ui.theme.SlantRectShape
 import kotlin.math.hypot
 
 /**
- * Chamfered octagonal button silhouette evoking Persona comic-sharp hardware controls.
+ * Chamfered octagonal button silhouette tuned for low-profile high-contrast touch play.
  */
-private class OctagonShape(private val cutFraction: Float = 0.28f) : Shape {
+private class OctagonShape(private val cutFraction: Float = 0.25f) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
         val cx = size.width * cutFraction
         val cy = size.height * cutFraction
@@ -60,7 +64,7 @@ private class OctagonShape(private val cutFraction: Float = 0.28f) : Shape {
     }
 }
 
-private val PadOctagon = OctagonShape(0.27f)
+private val PadOctagon = OctagonShape(0.25f)
 
 @Composable
 fun DualShockOverlay(
@@ -80,7 +84,7 @@ fun DualShockOverlay(
             .alpha(opacity.coerceIn(0.2f, 1.0f))
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        // Slanted shoulder triggers, bold scePadSetLightBar strip & hardware gamepad tag
+        // Low-profile shoulder triggers, subtle scePadSetLightBar strip & hardware gamepad indicator
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -89,56 +93,44 @@ fun DualShockOverlay(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PadSlantButton("L2", PadButton.L2, palette.primary, hapticsEnabled, onButtonChange, width = 58.dp)
-                PadSlantButton("L1", PadButton.L1, palette.cyan, hapticsEnabled, onButtonChange, width = 52.dp)
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                PadSlantButton("L2", PadButton.L2, palette.primary, hapticsEnabled, onButtonChange, width = 56.dp)
+                PadSlantButton("L1", PadButton.L1, palette.cyan, hapticsEnabled, onButtonChange, width = 50.dp)
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Box(
                     modifier = Modifier
-                        .width(84.dp)
-                        .height(7.dp)
-                        .drawBehind {
-                            val s = 4.dp.toPx()
-                            val p = Path().apply {
-                                moveTo(s + 2f, 2f)
-                                lineTo(size.width + 2f, 2f)
-                                lineTo(size.width - s + 2f, size.height + 2f)
-                                lineTo(2f, size.height + 2f)
-                                close()
-                            }
-                            drawPath(p, palette.inkDark)
-                        }
-                        .clip(SlantRectShape(4.dp))
+                        .width(78.dp)
+                        .height(5.dp)
+                        .clip(SlantRectShape(2.5.dp))
                         .background(lightBarColor)
-                        .border(1.4.dp, palette.ink, SlantRectShape(4.dp))
+                        .border(1.dp, palette.ink.copy(alpha = 0.5f), SlantRectShape(2.5.dp))
                 )
                 if (connectedGamepads > 0) {
                     Box(
                         modifier = Modifier
-                            .clip(SlantRectShape(4.dp))
-                            .background(palette.yellow)
-                            .border(1.dp, palette.inkDark, SlantRectShape(4.dp))
+                            .clip(SlantRectShape(2.5.dp))
+                            .background(palette.yellow.copy(alpha = 0.92f))
                             .padding(horizontal = 6.dp, vertical = 1.dp)
                     ) {
                         Text(
-                            text = "HW PAD x$connectedGamepads",
+                            text = "HW PAD ×$connectedGamepads",
                             style = MonoTabularStyle,
                             color = palette.inkDark,
-                            fontSize = 7.5.sp,
+                            fontSize = 7.2.sp,
                             letterSpacing = 0.6.sp,
                             fontWeight = FontWeight.Black
                         )
                     }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PadSlantButton("R1", PadButton.R1, palette.cyan, hapticsEnabled, onButtonChange, width = 52.dp)
-                PadSlantButton("R2", PadButton.R2, palette.primary, hapticsEnabled, onButtonChange, width = 58.dp)
+            Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                PadSlantButton("R1", PadButton.R1, palette.cyan, hapticsEnabled, onButtonChange, width = 50.dp)
+                PadSlantButton("R2", PadButton.R2, palette.primary, hapticsEnabled, onButtonChange, width = 56.dp)
             }
         }
 
-        // Bottom angular Persona DualShock control clusters
+        // Bottom sleek matte DualShock clusters
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -152,22 +144,22 @@ fun DualShockOverlay(
                 verticalAlignment = Alignment.Bottom
             ) {
                 DPadCluster(hapticsEnabled, onButtonChange)
-                AnalogStickPad(label = "L3", accentColor = palette.cyan, size = 90.dp, onStickChange = onLeftStickChange)
+                AnalogStickPad(label = "L3", accentColor = palette.cyan, size = 88.dp, onStickChange = onLeftStickChange)
             }
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.padding(bottom = 8.dp)
             ) {
-                PadSlantButton("PAD", PadButton.TOUCHPAD, palette.yellow, hapticsEnabled, onButtonChange, width = 48.dp, height = 25.dp)
-                PadSlantButton("OPT", PadButton.OPTIONS, palette.magenta, hapticsEnabled, onButtonChange, width = 48.dp, height = 25.dp)
+                PadSlantButton("PAD", PadButton.TOUCHPAD, palette.yellow, hapticsEnabled, onButtonChange, width = 46.dp, height = 24.dp)
+                PadSlantButton("OPT", PadButton.OPTIONS, palette.magenta, hapticsEnabled, onButtonChange, width = 46.dp, height = 24.dp)
             }
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
-                AnalogStickPad(label = "R3", accentColor = palette.magenta, size = 90.dp, onStickChange = onRightStickChange)
+                AnalogStickPad(label = "R3", accentColor = palette.magenta, size = 88.dp, onStickChange = onRightStickChange)
                 FaceButtonCluster(hapticsEnabled, onButtonChange)
             }
         }
@@ -179,22 +171,22 @@ private enum class PadGlyph { UP, DOWN, LEFT, RIGHT, TRIANGLE, CIRCLE, CROSS, SQ
 @Composable
 private fun DPadCluster(hapticsEnabled: Boolean, onButtonChange: (Int, Boolean) -> Unit) {
     val palette = P
-    Box(modifier = Modifier.size(124.dp), contentAlignment = Alignment.Center) {
-        PadGlyphOctagonButton(PadGlyph.UP, PadButton.UP, palette.ink, hapticsEnabled, onButtonChange, 41.dp, Modifier.align(Alignment.TopCenter))
-        PadGlyphOctagonButton(PadGlyph.DOWN, PadButton.DOWN, palette.ink, hapticsEnabled, onButtonChange, 41.dp, Modifier.align(Alignment.BottomCenter))
-        PadGlyphOctagonButton(PadGlyph.LEFT, PadButton.LEFT, palette.ink, hapticsEnabled, onButtonChange, 41.dp, Modifier.align(Alignment.CenterStart))
-        PadGlyphOctagonButton(PadGlyph.RIGHT, PadButton.RIGHT, palette.ink, hapticsEnabled, onButtonChange, 41.dp, Modifier.align(Alignment.CenterEnd))
+    Box(modifier = Modifier.size(122.dp), contentAlignment = Alignment.Center) {
+        PadGlyphOctagonButton(PadGlyph.UP, PadButton.UP, palette.ink, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.TopCenter))
+        PadGlyphOctagonButton(PadGlyph.DOWN, PadButton.DOWN, palette.ink, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.BottomCenter))
+        PadGlyphOctagonButton(PadGlyph.LEFT, PadButton.LEFT, palette.ink, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.CenterStart))
+        PadGlyphOctagonButton(PadGlyph.RIGHT, PadButton.RIGHT, palette.ink, hapticsEnabled, onButtonChange, 40.dp, Modifier.align(Alignment.CenterEnd))
     }
 }
 
 @Composable
 private fun FaceButtonCluster(hapticsEnabled: Boolean, onButtonChange: (Int, Boolean) -> Unit) {
     val palette = P
-    Box(modifier = Modifier.size(128.dp), contentAlignment = Alignment.Center) {
-        PadGlyphOctagonButton(PadGlyph.TRIANGLE, PadButton.TRIANGLE, palette.yellow, hapticsEnabled, onButtonChange, 43.dp, Modifier.align(Alignment.TopCenter))
-        PadGlyphOctagonButton(PadGlyph.CROSS, PadButton.CROSS, palette.cyan, hapticsEnabled, onButtonChange, 43.dp, Modifier.align(Alignment.BottomCenter))
-        PadGlyphOctagonButton(PadGlyph.SQUARE, PadButton.SQUARE, palette.magenta, hapticsEnabled, onButtonChange, 43.dp, Modifier.align(Alignment.CenterStart))
-        PadGlyphOctagonButton(PadGlyph.CIRCLE, PadButton.CIRCLE, palette.primaryBright, hapticsEnabled, onButtonChange, 43.dp, Modifier.align(Alignment.CenterEnd))
+    Box(modifier = Modifier.size(126.dp), contentAlignment = Alignment.Center) {
+        PadGlyphOctagonButton(PadGlyph.TRIANGLE, PadButton.TRIANGLE, palette.yellow, hapticsEnabled, onButtonChange, 42.dp, Modifier.align(Alignment.TopCenter))
+        PadGlyphOctagonButton(PadGlyph.CROSS, PadButton.CROSS, palette.cyan, hapticsEnabled, onButtonChange, 42.dp, Modifier.align(Alignment.BottomCenter))
+        PadGlyphOctagonButton(PadGlyph.SQUARE, PadButton.SQUARE, palette.magenta, hapticsEnabled, onButtonChange, 42.dp, Modifier.align(Alignment.CenterStart))
+        PadGlyphOctagonButton(PadGlyph.CIRCLE, PadButton.CIRCLE, palette.primaryBright, hapticsEnabled, onButtonChange, 42.dp, Modifier.align(Alignment.CenterEnd))
     }
 }
 
@@ -212,104 +204,129 @@ private fun PadGlyphOctagonButton(
     val haptics = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
 
-    val fgIdle = if (accentColor == palette.ink) palette.ink else accentColor
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = MotionTokens.detentSpring(),
+        label = "pad_scale"
+    )
+    val pulseScale by animateFloatAsState(
+        targetValue = if (pressed) 1.24f else 0.92f,
+        animationSpec = tween(durationMillis = if (pressed) 110 else 180, easing = MotionTokens.EaseOutCrisp),
+        label = "pad_ring_scale"
+    )
+    val pulseAlpha by animateFloatAsState(
+        targetValue = if (pressed) 0.42f else 0f,
+        animationSpec = tween(durationMillis = if (pressed) 90 else 180),
+        label = "pad_ring_alpha"
+    )
+    val bg by animateColorAsState(
+        targetValue = if (pressed) accentColor else Color(0x9E08080D),
+        animationSpec = tween(durationMillis = 80),
+        label = "pad_bg"
+    )
+    val fgIdle = if (accentColor == palette.ink) palette.ink.copy(alpha = 0.88f) else accentColor
     val fgPressed = if (accentColor == palette.yellow || accentColor == palette.cyan || accentColor == palette.ink) {
         palette.inkDark
     } else palette.onPrimary
 
     Box(
-        modifier = modifier
-            .size(size)
-            .drawBehind {
-                val c = size.toPx() * 0.27f
-                val ox = if (pressed) 1.dp.toPx() else 2.5.dp.toPx()
-                val oy = if (pressed) 1.dp.toPx() else 2.5.dp.toPx()
-                val p = Path().apply {
-                    moveTo(c + ox, oy)
-                    lineTo(this@drawBehind.size.width - c + ox, oy)
-                    lineTo(this@drawBehind.size.width + ox, c + oy)
-                    lineTo(this@drawBehind.size.width + ox, this@drawBehind.size.height - c + oy)
-                    lineTo(this@drawBehind.size.width - c + ox, this@drawBehind.size.height + oy)
-                    lineTo(c + ox, this@drawBehind.size.height + oy)
-                    lineTo(ox, this@drawBehind.size.height - c + oy)
-                    lineTo(ox, c + oy)
-                    close()
-                }
-                drawPath(p, if (pressed) palette.ink else palette.inkDark.copy(alpha = 0.85f))
-            }
-            .clip(PadOctagon)
-            .background(if (pressed) accentColor else Color(0xCC060608))
-            .border(
-                width = if (pressed) 2.2.dp else 1.6.dp,
-                color = if (pressed) palette.ink else accentColor.copy(alpha = 0.88f),
-                shape = PadOctagon
-            )
-            .pointerInput(mask) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    pressed = true
-                    if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onButtonChange(mask, true)
-                    waitForUpOrCancellation()
-                    pressed = false
-                    onButtonChange(mask, false)
-                }
-            },
+        modifier = modifier.size(size),
         contentAlignment = Alignment.Center
     ) {
-        val fg = if (pressed) fgPressed else fgIdle
-        Canvas(modifier = Modifier.size(size * 0.44f)) {
-            val w = this.size.width
-            val h = this.size.height
-            val cx = w * 0.5f
-            val cy = h * 0.5f
-            val sw = 2.2.dp.toPx()
-            val stroke = Stroke(width = sw, cap = StrokeCap.Square, join = StrokeJoin.Miter)
-            when (glyph) {
-                PadGlyph.TRIANGLE -> {
-                    val p = Path().apply {
-                        moveTo(cx, h * 0.08f)
-                        lineTo(w * 0.92f, h * 0.90f)
-                        lineTo(w * 0.08f, h * 0.90f)
-                        close()
+        // Subtle expanding halo pulse on press
+        if (pulseAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = pulseScale
+                        scaleY = pulseScale
+                        alpha = pulseAlpha
                     }
-                    drawPath(p, color = fg, style = stroke)
+                    .border(1.5.dp, accentColor, PadOctagon)
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
                 }
-                PadGlyph.CIRCLE -> {
-                    drawCircle(color = fg, radius = minOf(w, h) * 0.40f, center = Offset(cx, cy), style = stroke)
-                }
-                PadGlyph.CROSS -> {
-                    val pad = w * 0.14f
-                    drawLine(fg, Offset(pad, pad), Offset(w - pad, h - pad), sw, StrokeCap.Square)
-                    drawLine(fg, Offset(w - pad, pad), Offset(pad, h - pad), sw, StrokeCap.Square)
-                }
-                PadGlyph.SQUARE -> {
-                    val pad = w * 0.14f
-                    drawRect(fg, topLeft = Offset(pad, pad), size = Size(w - pad * 2, h - pad * 2), style = stroke)
-                }
-                PadGlyph.UP -> {
-                    val p = Path().apply {
-                        moveTo(cx, h * 0.16f); lineTo(w * 0.86f, h * 0.80f); lineTo(w * 0.14f, h * 0.80f); close()
+                .clip(PadOctagon)
+                .background(bg)
+                .border(
+                    width = if (pressed) 1.6.dp else 1.dp,
+                    color = if (pressed) palette.ink.copy(alpha = 0.9f) else accentColor.copy(alpha = 0.56f),
+                    shape = PadOctagon
+                )
+                .pointerInput(mask) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        pressed = true
+                        if (hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onButtonChange(mask, true)
+                        waitForUpOrCancellation()
+                        pressed = false
+                        onButtonChange(mask, false)
                     }
-                    drawPath(p, color = fg)
-                }
-                PadGlyph.DOWN -> {
-                    val p = Path().apply {
-                        moveTo(cx, h * 0.84f); lineTo(w * 0.86f, h * 0.20f); lineTo(w * 0.14f, h * 0.20f); close()
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            val fg = if (pressed) fgPressed else fgIdle
+            Canvas(modifier = Modifier.size(size * 0.42f)) {
+                val w = this.size.width
+                val h = this.size.height
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                val sw = 1.9.dp.toPx()
+                val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                when (glyph) {
+                    PadGlyph.TRIANGLE -> {
+                        val p = Path().apply {
+                            moveTo(cx, h * 0.10f)
+                            lineTo(w * 0.90f, h * 0.88f)
+                            lineTo(w * 0.10f, h * 0.88f)
+                            close()
+                        }
+                        drawPath(p, color = fg, style = stroke)
                     }
-                    drawPath(p, color = fg)
-                }
-                PadGlyph.LEFT -> {
-                    val p = Path().apply {
-                        moveTo(w * 0.16f, cy); lineTo(w * 0.80f, h * 0.14f); lineTo(w * 0.80f, h * 0.86f); close()
+                    PadGlyph.CIRCLE -> {
+                        drawCircle(color = fg, radius = minOf(w, h) * 0.39f, center = Offset(cx, cy), style = stroke)
                     }
-                    drawPath(p, color = fg)
-                }
-                PadGlyph.RIGHT -> {
-                    val p = Path().apply {
-                        moveTo(w * 0.84f, cy); lineTo(w * 0.20f, h * 0.14f); lineTo(w * 0.20f, h * 0.86f); close()
+                    PadGlyph.CROSS -> {
+                        val pad = w * 0.16f
+                        drawLine(fg, Offset(pad, pad), Offset(w - pad, h - pad), sw, StrokeCap.Round)
+                        drawLine(fg, Offset(w - pad, pad), Offset(pad, h - pad), sw, StrokeCap.Round)
                     }
-                    drawPath(p, color = fg)
+                    PadGlyph.SQUARE -> {
+                        val pad = w * 0.16f
+                        drawRect(fg, topLeft = Offset(pad, pad), size = Size(w - pad * 2, h - pad * 2), style = stroke)
+                    }
+                    PadGlyph.UP -> {
+                        val p = Path().apply {
+                            moveTo(cx, h * 0.18f); lineTo(w * 0.84f, h * 0.78f); lineTo(w * 0.16f, h * 0.78f); close()
+                        }
+                        drawPath(p, color = fg)
+                    }
+                    PadGlyph.DOWN -> {
+                        val p = Path().apply {
+                            moveTo(cx, h * 0.82f); lineTo(w * 0.84f, h * 0.22f); lineTo(w * 0.16f, h * 0.22f); close()
+                        }
+                        drawPath(p, color = fg)
+                    }
+                    PadGlyph.LEFT -> {
+                        val p = Path().apply {
+                            moveTo(w * 0.18f, cy); lineTo(w * 0.78f, h * 0.16f); lineTo(w * 0.78f, h * 0.84f); close()
+                        }
+                        drawPath(p, color = fg)
+                    }
+                    PadGlyph.RIGHT -> {
+                        val p = Path().apply {
+                            moveTo(w * 0.82f, cy); lineTo(w * 0.22f, h * 0.16f); lineTo(w * 0.22f, h * 0.84f); close()
+                        }
+                        drawPath(p, color = fg)
+                    }
                 }
             }
         }
@@ -323,13 +340,23 @@ private fun PadSlantButton(
     accentColor: Color,
     hapticsEnabled: Boolean,
     onButtonChange: (Int, Boolean) -> Unit,
-    width: Dp = 56.dp,
-    height: Dp = 28.dp
+    width: Dp = 54.dp,
+    height: Dp = 26.dp
 ) {
     val palette = P
     val haptics = LocalHapticFeedback.current
     var pressed by remember { mutableStateOf(false) }
-    val shape = remember { SlantRectShape(6.dp) }
+    val shape = remember { SlantRectShape(3.5.dp) }
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.93f else 1f,
+        animationSpec = MotionTokens.detentSpring(),
+        label = "pad_sl_scale"
+    )
+    val bg by animateColorAsState(
+        targetValue = if (pressed) accentColor else Color(0xA608080D),
+        animationSpec = tween(durationMillis = 80),
+        label = "pad_sl_bg"
+    )
     val pressedFg = if (accentColor == palette.yellow || accentColor == palette.cyan || accentColor == palette.ink) {
         palette.inkDark
     } else palette.onPrimary
@@ -338,22 +365,13 @@ private fun PadSlantButton(
         modifier = Modifier
             .width(width)
             .height(height)
-            .drawBehind {
-                val s = 6.dp.toPx().coerceIn(0f, size.width * 0.25f)
-                val ox = 2.5.dp.toPx()
-                val oy = 2.5.dp.toPx()
-                val p = Path().apply {
-                    moveTo(s + ox, oy)
-                    lineTo(size.width + ox, oy)
-                    lineTo(size.width - s + ox, size.height + oy)
-                    lineTo(ox, size.height + oy)
-                    close()
-                }
-                drawPath(p, if (pressed) palette.ink else palette.inkDark.copy(alpha = 0.85f))
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
             }
             .clip(shape)
-            .background(if (pressed) accentColor else Color(0xCC060608))
-            .border(1.6.dp, if (pressed) palette.ink else accentColor.copy(alpha = 0.9f), shape)
+            .background(bg)
+            .border(1.dp, if (pressed) palette.ink else accentColor.copy(alpha = 0.62f), shape)
             .pointerInput(mask) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -370,9 +388,9 @@ private fun PadSlantButton(
         Text(
             text = label,
             style = MonoTabularStyle,
-            color = if (pressed) pressedFg else palette.ink,
-            fontSize = 10.sp,
-            letterSpacing = 1.sp,
+            color = if (pressed) pressedFg else palette.ink.copy(alpha = 0.92f),
+            fontSize = 9.5.sp,
+            letterSpacing = 0.9.sp,
             fontWeight = FontWeight.Black
         )
     }
@@ -389,14 +407,25 @@ private fun AnalogStickPad(
     var knob by remember { mutableStateOf(Offset.Zero) }
     var active by remember { mutableStateOf(false) }
 
+    val borderCol by animateColorAsState(
+        targetValue = if (active) accentColor else palette.ink.copy(alpha = 0.34f),
+        animationSpec = tween(100),
+        label = "stick_bdr"
+    )
+    val capRadiusScale by animateFloatAsState(
+        targetValue = if (active) 1.08f else 1f,
+        animationSpec = MotionTokens.detentSpring(),
+        label = "stick_cap"
+    )
+
     Box(
         modifier = Modifier
             .size(size)
             .clip(PadOctagon)
-            .background(Color(0xA6060608))
+            .background(Color(0x8808080D))
             .border(
-                width = if (active) 2.2.dp else 1.5.dp,
-                color = if (active) accentColor else palette.ink.copy(alpha = 0.55f),
+                width = if (active) 1.6.dp else 1.dp,
+                color = borderCol,
                 shape = PadOctagon
             )
             .pointerInput(Unit) {
@@ -440,44 +469,43 @@ private fun AnalogStickPad(
             val w = this.size.width
             val h = this.size.height
             val center = Offset(w / 2f, h / 2f)
-            val tickColor = if (active) accentColor else palette.ink.copy(alpha = 0.42f)
-            // Sharp directional crosshair ticks
-            drawLine(tickColor, Offset(center.x, 4f), Offset(center.x, 14f), 2f)
-            drawLine(tickColor, Offset(center.x, h - 14f), Offset(center.x, h - 4f), 2f)
-            drawLine(tickColor, Offset(4f, center.y), Offset(14f, center.y), 2f)
-            drawLine(tickColor, Offset(w - 14f, center.y), Offset(w - 4f, center.y), 2f)
-            // Diamond deadzone reticle
-            val dr = this.size.minDimension * 0.30f
-            val diamond = Path().apply {
-                moveTo(center.x, center.y - dr)
-                lineTo(center.x + dr, center.y)
-                lineTo(center.x, center.y + dr)
-                lineTo(center.x - dr, center.y)
-                close()
-            }
-            drawPath(diamond, tickColor.copy(alpha = 0.4f), style = Stroke(width = 1.2f))
-
-            // Thumb cap with solid offset shadow & accent rim
-            val capR = this.size.minDimension * 0.22f
-            val capPos = center + knob
-            drawCircle(color = palette.inkDark, radius = capR, center = capPos + Offset(2.5f, 2.5f))
+            val tickColor = if (active) accentColor.copy(alpha = 0.85f) else palette.ink.copy(alpha = 0.28f)
+            // Subtle directional crosshair ticks
+            drawLine(tickColor, Offset(center.x, 5f), Offset(center.x, 12f), 1.4f)
+            drawLine(tickColor, Offset(center.x, h - 12f), Offset(center.x, h - 5f), 1.4f)
+            drawLine(tickColor, Offset(5f, center.y), Offset(12f, center.y), 1.4f)
+            drawLine(tickColor, Offset(w - 12f, center.y), Offset(w - 5f, center.y), 1.4f)
+            // Restrained circular travel ring
             drawCircle(
-                color = if (active) accentColor else palette.surfaceElevated,
+                color = tickColor.copy(alpha = if (active) 0.45f else 0.24f),
+                radius = this.size.minDimension * 0.31f,
+                center = center,
+                style = Stroke(width = 1f)
+            )
+
+            // Thumb cap with subtle halo when active
+            val capR = this.size.minDimension * 0.21f * capRadiusScale
+            val capPos = center + knob
+            if (active) {
+                drawCircle(color = accentColor.copy(alpha = 0.24f), radius = capR * 1.32f, center = capPos)
+            }
+            drawCircle(
+                color = if (active) accentColor else palette.surfaceElevated.copy(alpha = 0.92f),
                 radius = capR,
                 center = capPos
             )
             drawCircle(
-                color = if (active) palette.ink else accentColor.copy(alpha = 0.85f),
+                color = if (active) palette.ink else accentColor.copy(alpha = 0.65f),
                 radius = capR,
                 center = capPos,
-                style = Stroke(width = 2.4f)
+                style = Stroke(width = 1.6f)
             )
         }
         Text(
             text = label,
             style = MonoTabularStyle,
-            color = if (active) palette.inkDark else palette.ink.copy(alpha = 0.7f),
-            fontSize = 8.5.sp,
+            color = if (active) palette.inkDark else palette.ink.copy(alpha = 0.65f),
+            fontSize = 8.sp,
             fontWeight = FontWeight.Black
         )
     }

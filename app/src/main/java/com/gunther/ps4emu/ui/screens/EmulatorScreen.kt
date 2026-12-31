@@ -8,9 +8,14 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -36,6 +41,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -59,6 +65,8 @@ import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.Telemetry
 import com.gunther.ps4emu.native.ValkyrieCaps
 import com.gunther.ps4emu.platform.ControllerManager
+import com.gunther.ps4emu.ui.audio.LocalUiSfx
+import com.gunther.ps4emu.ui.audio.SfxType
 import com.gunther.ps4emu.ui.components.DualShockOverlay
 import com.gunther.ps4emu.ui.components.SparklineChart
 import com.gunther.ps4emu.ui.components.ValkyrieEmblem
@@ -85,6 +93,7 @@ fun EmulatorScreen(
     onUpdateSettings: (EmulatorSettings) -> Unit
 ) {
     val palette = P
+    val sfx = LocalUiSfx.current
     var telemetry by remember { mutableStateOf(Telemetry()) }
     var profiler by remember { mutableStateOf(ProfilerData()) }
     var showDebugger by remember { mutableStateOf(false) }
@@ -109,13 +118,20 @@ fun EmulatorScreen(
     val autoSavePath = remember(activeTitle) { SettingsStore.autoSavePath(context, activeTitle) }
     val thumbPath = remember(activeTitle) { SettingsStore.thumbPath(context, activeTitle) }
 
+    val errMsg = errorBanner ?: telemetry.fault.ifEmpty { null }
+    LaunchedEffect(errMsg) {
+        if (errMsg != null) {
+            sfx?.play(SfxType.ERROR)
+        }
+    }
+
     fun refreshSlots() {
         slots = SettingsStore.listSaveSlots(context, activeTitle)
     }
 
     LaunchedEffect(activeTitle) {
         refreshSlots()
-        delay(320)
+        delay(280)
         showBootFlash = false
     }
 
@@ -153,7 +169,12 @@ fun EmulatorScreen(
     }
 
     BackHandler {
-        if (showDrawer) showDrawer = false else exitBack()
+        if (showDrawer) {
+            sfx?.play(SfxType.BACK)
+            showDrawer = false
+        } else {
+            exitBack()
+        }
     }
 
     val targetOrientation = remember(settings.orientationMode, manualLandscape) {
@@ -229,12 +250,16 @@ fun EmulatorScreen(
         else -> "F"
     }
 
-    val stateAccent = when {
-        fastForwarding -> palette.yellow
-        telemetry.state == 4 -> palette.danger
-        paused -> palette.magenta
-        else -> palette.cyan
-    }
+    val stateAccent by animateColorAsState(
+        targetValue = when {
+            fastForwarding -> palette.yellow
+            telemetry.state == 4 -> palette.danger
+            paused -> palette.magenta
+            else -> palette.cyan
+        },
+        animationSpec = tween(MotionTokens.FAST_MS),
+        label = "emu_state_col"
+    )
 
     Box(
         modifier = Modifier
@@ -268,7 +293,7 @@ fun EmulatorScreen(
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val step = 3.dp.toPx()
                 var y = 0f
-                val scanColor = Color.Black.copy(alpha = 0.22f)
+                val scanColor = Color.Black.copy(alpha = 0.20f)
                 while (y < size.height) {
                     drawLine(scanColor, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
                     y += step
@@ -276,27 +301,29 @@ fun EmulatorScreen(
             }
         }
 
-        // Sharp Persona corner viewfinder ticks
+        // Restrained corner viewfinder ticks
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(start = 6.dp, end = 6.dp, top = 48.dp, bottom = 6.dp)
         ) {
-            CornerRegistrationTicks(color = palette.primary.copy(alpha = 0.45f), armDp = 12f, strokeDp = 1.8f)
+            CornerRegistrationTicks(color = palette.primary.copy(alpha = 0.28f), armDp = 10f, strokeDp = 1.2f)
         }
 
-        // Compact corner telemetry pill
-        if (settings.compactHud && !showDebugger) {
+        // Sleek compact corner telemetry pill
+        AnimatedVisibility(
+            visible = settings.compactHud && !showDebugger,
+            enter = fadeIn(tween(MotionTokens.FAST_MS)),
+            exit = fadeOut(tween(MotionTokens.FAST_MS)),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = 10.dp, top = 50.dp)
+        ) {
             Column(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(start = 10.dp, top = 50.dp)
-                    .drawBehind {
-                        drawRect(palette.primary, Offset(2.5.dp.toPx(), 2.5.dp.toPx()), size)
-                    }
-                    .background(Color(0xE0060608))
-                    .border(1.4.dp, palette.ink)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .background(Color(0xD808080C))
+                    .border(1.dp, palette.borderStrong)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 val jitTag = when {
@@ -306,17 +333,17 @@ fun EmulatorScreen(
                 }
                 val scaleTag = "%.2fx".format(effectiveResScale)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("${"%.0f".format(telemetry.fps)} FPS", style = MonoTabularStyle, color = palette.cyan, fontSize = 8.5.sp, fontWeight = FontWeight.Black)
-                    Text("$jitTag $scaleTag", style = MonoTabularStyle, color = palette.magenta, fontSize = 8.sp, fontWeight = FontWeight.Black)
-                    Text("1%L ${"%.0f".format(telemetry.onePctLowFps)}", style = MonoTabularStyle, color = palette.yellow, fontSize = 8.sp, fontWeight = FontWeight.Black)
+                    Text("${"%.0f".format(telemetry.fps)} FPS", style = MonoTabularStyle, color = palette.cyan, fontSize = 8.2.sp, fontWeight = FontWeight.Black)
+                    Text("$jitTag $scaleTag", style = MonoTabularStyle, color = palette.magenta, fontSize = 7.8.sp, fontWeight = FontWeight.Bold)
+                    Text("1%L ${"%.0f".format(telemetry.onePctLowFps)}", style = MonoTabularStyle, color = palette.yellow, fontSize = 7.8.sp, fontWeight = FontWeight.Bold)
                 }
                 val peak = telemetry.audioPeak.coerceIn(0f, 1f)
                 val vuCol = if (peak > 0.78f) palette.danger else if (peak > 0.48f) palette.yellow else palette.cyan
-                PersonaStatBar(fraction = peak, fillColor = vuCol, height = 4.dp, modifier = Modifier.width(128.dp))
+                PersonaStatBar(fraction = peak, fillColor = vuCol, height = 3.5.dp, modifier = Modifier.width(126.dp))
             }
         }
 
-        // Stylized angular Persona DualShock 4 overlay
+        // Refined DualShock 4 touch overlay
         if (settings.showTouchControls) {
             DualShockOverlay(
                 opacity = settings.touchOpacity,
@@ -337,12 +364,12 @@ fun EmulatorScreen(
             )
         }
 
-        // Crisp high-contrast Persona top bar + diagonal slash rule
+        // Sleek translucent top bar + thin blade rule
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .background(Color(0xEB060608))
+                .background(Color(0xE008080D))
         ) {
             Row(
                 modifier = Modifier
@@ -357,15 +384,15 @@ fun EmulatorScreen(
                     modifier = Modifier.weight(1f, fill = true)
                 ) {
                     IconButton(onClick = { exitBack() }, modifier = Modifier.size(36.dp)) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = palette.ink, modifier = Modifier.size(20.dp))
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = palette.ink, modifier = Modifier.size(19.dp))
                     }
                     Column(modifier = Modifier.padding(end = 6.dp)) {
                         Text(
                             text = if (activeTitle.isNotEmpty()) activeTitle else telemetry.appName.ifEmpty { "GUNTHER" },
                             color = palette.ink,
-                            fontSize = 12.sp,
+                            fontSize = 11.8.sp,
                             fontWeight = FontWeight.Black,
-                            letterSpacing = 0.5.sp,
+                            letterSpacing = 0.4.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -374,66 +401,74 @@ fun EmulatorScreen(
                                 text = if (fastForwarding) "TURBO" else telemetry.stateLabel,
                                 style = MonoTabularStyle,
                                 color = stateAccent,
-                                fontSize = 8.2.sp,
+                                fontSize = 8.sp,
                                 fontWeight = FontWeight.Black
                             )
                             Text(
                                 text = "${"%.0f".format(telemetry.fps)} FPS",
                                 style = MonoTabularStyle,
                                 color = palette.cyan,
-                                fontSize = 8.2.sp,
-                                fontWeight = FontWeight.Black
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
                             )
                             Text(
                                 text = "${"%.1f".format(telemetry.mips)} MIPS",
                                 style = MonoTabularStyle,
                                 color = palette.magenta,
-                                fontSize = 8.2.sp,
-                                fontWeight = FontWeight.Bold
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = "[$gradeLetter]",
+                                text = gradeLetter,
                                 style = MonoTabularStyle,
                                 color = palette.yellow,
-                                fontSize = 8.2.sp,
-                                fontWeight = FontWeight.Black
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    // Hold-to-Fast-Forward Acid Yellow Turbo Slant Pill
+                    val ffScale by animateFloatAsState(
+                        targetValue = if (fastForwarding) 0.94f else 1f,
+                        animationSpec = MotionTokens.detentSpring(),
+                        label = "ff_scale"
+                    )
+                    // Hold-to-Fast-Forward turbo pill
                     Box(
                         modifier = Modifier
-                            .clip(SlantRectShape(5.dp))
+                            .graphicsLayer { scaleX = ffScale; scaleY = ffScale }
+                            .clip(SlantRectShape(3.dp))
                             .background(if (fastForwarding) palette.yellow else palette.surfaceElevated)
-                            .border(1.4.dp, if (fastForwarding) palette.ink else palette.yellow, SlantRectShape(5.dp))
+                            .border(1.dp, if (fastForwarding) palette.yellow else palette.yellow.copy(alpha = 0.55f), SlantRectShape(3.dp))
                             .pointerInput(settings.speedMultiplier) {
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
                                     fastForwarding = true
                                     if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    sfx?.play(SfxType.TAP)
                                     EmulatorBridge.nativeSetSpeed(0f)
                                     waitForUpOrCancellation()
                                     fastForwarding = false
                                     EmulatorBridge.nativeSetSpeed(settings.speedMultiplier)
                                 }
                             }
-                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                            .padding(horizontal = 8.dp, vertical = 4.5.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = "FF▸",
                             style = MonoTabularStyle,
                             color = if (fastForwarding) palette.inkDark else palette.yellow,
-                            fontSize = 9.sp,
+                            fontSize = 8.6.sp,
                             fontWeight = FontWeight.Black
                         )
                     }
                     TopIconButton(
                         onClick = {
                             if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            sfx?.play(if (paused) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
                             if (paused) EmulatorBridge.nativeResume() else EmulatorBridge.nativePause()
                         },
                         active = paused,
@@ -443,13 +478,14 @@ fun EmulatorScreen(
                             if (paused) Icons.Default.PlayArrow else GuntherIcons.Pause,
                             contentDescription = "Pause/Resume",
                             tint = if (paused) Color.White else palette.ink,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                     TopIconButton(
                         onClick = {
                             val err = EmulatorBridge.nativeRewind(1)
                             val left = EmulatorBridge.nativeGetRewindCount()
+                            if (err.isEmpty()) sfx?.play(SfxType.BACK) else sfx?.play(SfxType.ERROR)
                             statusPill = if (err.isEmpty()) "REWOUND ($left LEFT)" else err.uppercase()
                         },
                         active = false,
@@ -459,11 +495,15 @@ fun EmulatorScreen(
                             GuntherIcons.Rewind,
                             contentDescription = "Rewind",
                             tint = if (telemetry.rewindCount > 0) palette.cyan else palette.textDim,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                     TopIconButton(
-                        onClick = { showDebugger = !showDebugger },
+                        onClick = {
+                            val next = !showDebugger
+                            sfx?.play(if (next) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
+                            showDebugger = next
+                        },
                         active = showDebugger,
                         activeColor = palette.cyan
                     ) {
@@ -471,13 +511,15 @@ fun EmulatorScreen(
                             GuntherIcons.BugReport,
                             contentDescription = "HUD",
                             tint = if (showDebugger) palette.inkDark else palette.textMuted,
-                            modifier = Modifier.size(17.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                     TopIconButton(
                         onClick = {
-                            refreshSlots()
-                            showDrawer = !showDrawer
+                            val next = !showDrawer
+                            sfx?.play(if (next) SfxType.TAB else SfxType.BACK)
+                            if (next) refreshSlots()
+                            showDrawer = next
                         },
                         active = showDrawer,
                         activeColor = palette.primary
@@ -486,222 +528,254 @@ fun EmulatorScreen(
                             if (showDrawer) GuntherIcons.Close else GuntherIcons.MoreVert,
                             contentDescription = "Controls Drawer",
                             tint = if (showDrawer) palette.onPrimary else palette.ink,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                 }
             }
-            PersonaSlashDivider(height = 3.dp, stripeColor = palette.primary, baseColor = palette.inkDark)
+            PersonaSlashDivider(height = 2.dp, stripeColor = palette.primary, baseColor = palette.border)
 
-            // Animated slide-down Quick Control Drawer
+            // Smooth slide-down Quick Control Drawer
             AnimatedVisibility(
                 visible = showDrawer,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
+                enter = expandVertically(tween(MotionTokens.TAB_MS, easing = MotionTokens.EaseOutCrisp)) + fadeIn(tween(MotionTokens.FAST_MS)),
+                exit = shrinkVertically(tween(MotionTokens.FAST_MS, easing = MotionTokens.EaseStandard)) + fadeOut(tween(MotionTokens.FAST_MS))
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xF507070B))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // Multi-Slot Save State Selector (S0..S3)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                Column {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xF208080D))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("SLOT", style = MonoTabularStyle, color = palette.yellow, fontSize = 8.5.sp, fontWeight = FontWeight.Black, modifier = Modifier.width(38.dp))
-                        (0..3).forEach { sIdx ->
-                            val info = slots.firstOrNull { it.slot == sIdx }
-                            val occupied = info?.exists == true
-                            val sel = selectedSlot == sIdx
-                            PersonaTabChip(
-                                label = if (occupied) "S$sIdx ● ${info?.sizeKB ?: 0}K" else "S$sIdx ○",
-                                selected = sel,
-                                activeColor = palette.yellow,
-                                inactiveColor = if (occupied) palette.surfaceElevated else palette.inkDark,
-                                fontSize = 8.2.sp,
-                                verticalPadding = 5.dp,
-                                horizontalPadding = 3.dp,
-                                slantDp = 4.dp,
-                                modifier = Modifier.weight(1f),
-                                onClick = { selectedSlot = sIdx }
-                            )
+                        // Multi-Slot Save State Selector (S0..S3)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text("SLOT", style = MonoTabularStyle, color = palette.yellow, fontSize = 8.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(38.dp))
+                            (0..3).forEach { sIdx ->
+                                val info = slots.firstOrNull { it.slot == sIdx }
+                                val occupied = info?.exists == true
+                                val sel = selectedSlot == sIdx
+                                PersonaTabChip(
+                                    label = if (occupied) "S$sIdx ● ${info?.sizeKB ?: 0}K" else "S$sIdx ○",
+                                    selected = sel,
+                                    activeColor = palette.yellow,
+                                    inactiveColor = if (occupied) palette.surfaceElevated else palette.inkDark,
+                                    fontSize = 8.sp,
+                                    verticalPadding = 5.dp,
+                                    horizontalPadding = 3.dp,
+                                    slantDp = 2.5.dp,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        sfx?.play(SfxType.TAP)
+                                        selectedSlot = sIdx
+                                    }
+                                )
+                            }
                         }
-                    }
 
-                    // Row 1: Core state & slot actions
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        DrawerBtn("SAVE S$selectedSlot", Modifier.weight(1f), active = true, accent = palette.primary) {
-                            scope.launch {
-                                saveThumbnailQuietly()
-                                val err = withContext(Dispatchers.IO) { EmulatorBridge.nativeSaveState(statePath) }
+                        // Row 1: Core state & slot actions
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            DrawerBtn("SAVE S$selectedSlot", Modifier.weight(1f), active = true, accent = palette.primary) {
+                                scope.launch {
+                                    saveThumbnailQuietly()
+                                    val err = withContext(Dispatchers.IO) { EmulatorBridge.nativeSaveState(statePath) }
+                                    refreshSlots()
+                                    sfx?.play(if (err.isEmpty()) SfxType.CONFIRM else SfxType.ERROR)
+                                    statusPill = if (err.isEmpty()) "SAVED S$selectedSlot" else "SAVE ERR: $err"
+                                }
+                            }
+                            DrawerBtn("LOAD S$selectedSlot", Modifier.weight(1f), accent = palette.cyan) {
+                                scope.launch {
+                                    val err = withContext(Dispatchers.IO) { EmulatorBridge.nativeLoadState(statePath) }
+                                    sfx?.play(if (err.isEmpty()) SfxType.CONFIRM else SfxType.ERROR)
+                                    statusPill = if (err.isEmpty()) "LOADED S$selectedSlot" else "LOAD ERR: $err"
+                                    showDrawer = false
+                                }
+                            }
+                            DrawerBtn("DEL S$selectedSlot", Modifier.weight(0.75f), accent = palette.danger) {
+                                sfx?.play(SfxType.BACK)
+                                try { File(statePath).delete() } catch (_: Exception) {}
                                 refreshSlots()
-                                statusPill = if (err.isEmpty()) "SAVED S$selectedSlot" else "SAVE ERR: $err"
+                                statusPill = "CLEARED S$selectedSlot"
+                            }
+                            DrawerBtn("STEP", Modifier.weight(0.65f), accent = palette.magenta) {
+                                sfx?.play(SfxType.TAP)
+                                EmulatorBridge.nativeStepOnce()
+                                statusPill = "STEP +1"
                             }
                         }
-                        DrawerBtn("LOAD S$selectedSlot", Modifier.weight(1f), accent = palette.cyan) {
-                            scope.launch {
-                                val err = withContext(Dispatchers.IO) { EmulatorBridge.nativeLoadState(statePath) }
-                                statusPill = if (err.isEmpty()) "LOADED S$selectedSlot" else "LOAD ERR: $err"
-                                showDrawer = false
-                            }
-                        }
-                        DrawerBtn("DEL S$selectedSlot", Modifier.weight(0.75f), accent = palette.danger) {
-                            try { File(statePath).delete() } catch (_: Exception) {}
-                            refreshSlots()
-                            statusPill = "CLEARED S$selectedSlot"
-                        }
-                        DrawerBtn("STEP", Modifier.weight(0.65f), accent = palette.magenta) {
-                            EmulatorBridge.nativeStepOnce()
-                            statusPill = "STEP +1"
-                        }
-                    }
 
-                    // Row 2: Speed segmented bar
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Text("SPEED", style = MonoTabularStyle, color = palette.cyan, fontSize = 8.5.sp, fontWeight = FontWeight.Black, modifier = Modifier.width(38.dp))
-                        listOf(0.5f to "0.5x", 1.0f to "1x", 2.0f to "2x", 0.0f to "MAX").forEach { (spd, lbl) ->
-                            val sel = settings.speedMultiplier == spd
-                            PersonaTabChip(
-                                label = lbl,
-                                selected = sel,
-                                activeColor = if (spd == 0f) palette.yellow else palette.cyan,
-                                fontSize = 8.8.sp,
-                                verticalPadding = 5.dp,
-                                slantDp = 4.dp,
+                        // Row 2: Speed segmented bar
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text("SPEED", style = MonoTabularStyle, color = palette.cyan, fontSize = 8.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(38.dp))
+                            listOf(0.5f to "0.5x", 1.0f to "1x", 2.0f to "2x", 0.0f to "MAX").forEach { (spd, lbl) ->
+                                val sel = settings.speedMultiplier == spd
+                                PersonaTabChip(
+                                    label = lbl,
+                                    selected = sel,
+                                    activeColor = if (spd == 0f) palette.yellow else palette.cyan,
+                                    fontSize = 8.4.sp,
+                                    verticalPadding = 5.dp,
+                                    slantDp = 2.5.dp,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        sfx?.play(SfxType.TAP)
+                                        onUpdateSettings(settings.copy(speedMultiplier = spd))
+                                        statusPill = "SPEED $lbl"
+                                    }
+                                )
+                            }
+                        }
+
+                        // Row 3: Quick display toggles
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            DrawerBtn(if (settings.filterLinear) "LINEAR" else "NEAREST", Modifier.weight(1f), active = settings.filterLinear, accent = palette.cyan) {
+                                val next = !settings.filterLinear
+                                sfx?.play(if (next) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
+                                onUpdateSettings(settings.copy(filterLinear = next))
+                                statusPill = if (next) "LINEAR FILTER" else "NEAREST FILTER"
+                            }
+                            DrawerBtn(if (settings.crtScanlines) "CRT: ON" else "CRT: OFF", Modifier.weight(1f), active = settings.crtScanlines, accent = palette.yellow) {
+                                val next = !settings.crtScanlines
+                                sfx?.play(if (next) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
+                                onUpdateSettings(settings.copy(crtScanlines = next))
+                            }
+                            DrawerBtn(if (settings.compactHud) "PILL: ON" else "PILL: OFF", Modifier.weight(1f), active = settings.compactHud, accent = palette.cyan) {
+                                val next = !settings.compactHud
+                                sfx?.play(if (next) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
+                                onUpdateSettings(settings.copy(compactHud = next))
+                            }
+                            DrawerBtn(if (settings.showTouchControls) "PAD: ON" else "PAD: OFF", Modifier.weight(1f), active = settings.showTouchControls, accent = palette.magenta) {
+                                val next = !settings.showTouchControls
+                                sfx?.play(if (next) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
+                                onUpdateSettings(settings.copy(showTouchControls = next))
+                            }
+                            DrawerBtn(if (targetOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) "ROT: L" else "ROT: P", Modifier.weight(0.85f), accent = palette.yellow) {
+                                sfx?.play(SfxType.TAP)
+                                val isLand = (targetOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+                                manualLandscape = !isLand
+                                statusPill = if (!isLand) "LANDSCAPE LOCK" else "PORTRAIT LOCK"
+                            }
+                        }
+
+                        // Row 4: Valkyrie Engine Controls
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            DrawerBtn(if (settings.jitEnabled) "JIT: ON" else "JIT: OFF", Modifier.weight(1f), active = settings.jitEnabled, accent = palette.magenta) {
+                                val next = !settings.jitEnabled
+                                sfx?.play(if (next) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
+                                onUpdateSettings(settings.copy(jitEnabled = next))
+                                statusPill = if (next) "TIER-1 JIT ON" else "INTERPRETER ONLY"
+                            }
+                            DrawerBtn("SCL ${"%.2f".format(effectiveResScale)}x", Modifier.weight(1f), active = kotlin.math.abs(effectiveResScale - 1.0f) > 0.02f, accent = palette.cyan) {
+                                sfx?.play(SfxType.TAP)
+                                val stops = listOf(0.50f, 0.75f, 1.00f, 1.25f)
+                                val curIdx = stops.indexOfFirst { kotlin.math.abs(it - settings.resolutionScale) < 0.02f }
+                                val nextScale = stops[(curIdx + 1) % stops.size]
+                                onUpdateSettings(settings.copy(resolutionScale = nextScale))
+                                statusPill = "RES SCALE ${"%.2f".format(nextScale)}x"
+                            }
+                            DrawerBtn(if (settings.motionEnabled) "GYRO: ON" else "GYRO: OFF", Modifier.weight(1f), active = settings.motionEnabled, accent = palette.yellow) {
+                                val next = !settings.motionEnabled
+                                sfx?.play(if (next) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
+                                onUpdateSettings(settings.copy(motionEnabled = next))
+                                statusPill = if (next) "6-AXIS GYRO ON" else "6-AXIS GYRO OFF"
+                            }
+                            DrawerBtn(if (settings.thermalGovernorEnabled) "ADPF: ON" else "ADPF: OFF", Modifier.weight(1f), active = settings.thermalGovernorEnabled, accent = palette.primary) {
+                                val next = !settings.thermalGovernorEnabled
+                                sfx?.play(if (next) SfxType.TOGGLE_ON else SfxType.TOGGLE_OFF)
+                                onUpdateSettings(settings.copy(thermalGovernorEnabled = next))
+                                statusPill = if (next) "THERMAL GOV ON" else "THERMAL GOV OFF"
+                            }
+                        }
+
+                        // Row 5: Cold Reset + Quit
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PersonaActionButton(
+                                label = "COLD RESET",
+                                backgroundColor = palette.surfaceElevated,
+                                contentColor = palette.yellow,
+                                borderColor = palette.yellow.copy(alpha = 0.55f),
+                                verticalPadding = 7.dp,
                                 modifier = Modifier.weight(1f),
+                                leading = {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, tint = palette.yellow, modifier = Modifier.size(13.dp))
+                                },
                                 onClick = {
-                                    onUpdateSettings(settings.copy(speedMultiplier = spd))
-                                    statusPill = "SPEED $lbl"
+                                    sfx?.play(SfxType.BACK)
+                                    EmulatorBridge.nativeReset()
+                                    statusPill = "COLD RESET"
+                                    showDrawer = false
                                 }
                             )
+                            PersonaActionButton(
+                                label = "QUIT TO DECK",
+                                backgroundColor = palette.primary,
+                                contentColor = palette.onPrimary,
+                                borderColor = palette.primaryBright.copy(alpha = 0.6f),
+                                verticalPadding = 7.dp,
+                                modifier = Modifier.weight(1f),
+                                onClick = { exitBack() }
+                            )
                         }
                     }
-
-                    // Row 3: Quick display toggles
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        DrawerBtn(if (settings.filterLinear) "LINEAR" else "NEAREST", Modifier.weight(1f), active = settings.filterLinear, accent = palette.cyan) {
-                            onUpdateSettings(settings.copy(filterLinear = !settings.filterLinear))
-                            statusPill = if (!settings.filterLinear) "LINEAR FILTER" else "NEAREST FILTER"
-                        }
-                        DrawerBtn(if (settings.crtScanlines) "CRT: ON" else "CRT: OFF", Modifier.weight(1f), active = settings.crtScanlines, accent = palette.yellow) {
-                            onUpdateSettings(settings.copy(crtScanlines = !settings.crtScanlines))
-                        }
-                        DrawerBtn(if (settings.compactHud) "PILL: ON" else "PILL: OFF", Modifier.weight(1f), active = settings.compactHud, accent = palette.cyan) {
-                            onUpdateSettings(settings.copy(compactHud = !settings.compactHud))
-                        }
-                        DrawerBtn(if (settings.showTouchControls) "PAD: ON" else "PAD: OFF", Modifier.weight(1f), active = settings.showTouchControls, accent = palette.magenta) {
-                            onUpdateSettings(settings.copy(showTouchControls = !settings.showTouchControls))
-                        }
-                        DrawerBtn(if (targetOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) "ROT: L" else "ROT: P", Modifier.weight(0.85f), accent = palette.yellow) {
-                            val isLand = (targetOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
-                            manualLandscape = !isLand
-                            statusPill = if (!isLand) "LANDSCAPE LOCK" else "PORTRAIT LOCK"
-                        }
-                    }
-
-                    // Row 4: Valkyrie Engine Controls
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        DrawerBtn(if (settings.jitEnabled) "JIT: ON" else "JIT: OFF", Modifier.weight(1f), active = settings.jitEnabled, accent = palette.magenta) {
-                            val next = !settings.jitEnabled
-                            onUpdateSettings(settings.copy(jitEnabled = next))
-                            statusPill = if (next) "TIER-1 JIT ON" else "INTERPRETER ONLY"
-                        }
-                        DrawerBtn("SCL ${"%.2f".format(effectiveResScale)}x", Modifier.weight(1f), active = kotlin.math.abs(effectiveResScale - 1.0f) > 0.02f, accent = palette.cyan) {
-                            val stops = listOf(0.50f, 0.75f, 1.00f, 1.25f)
-                            val curIdx = stops.indexOfFirst { kotlin.math.abs(it - settings.resolutionScale) < 0.02f }
-                            val nextScale = stops[(curIdx + 1) % stops.size]
-                            onUpdateSettings(settings.copy(resolutionScale = nextScale))
-                            statusPill = "RES SCALE ${"%.2f".format(nextScale)}x"
-                        }
-                        DrawerBtn(if (settings.motionEnabled) "GYRO: ON" else "GYRO: OFF", Modifier.weight(1f), active = settings.motionEnabled, accent = palette.yellow) {
-                            val next = !settings.motionEnabled
-                            onUpdateSettings(settings.copy(motionEnabled = next))
-                            statusPill = if (next) "6-AXIS GYRO ON" else "6-AXIS GYRO OFF"
-                        }
-                        DrawerBtn(if (settings.thermalGovernorEnabled) "ADPF: ON" else "ADPF: OFF", Modifier.weight(1f), active = settings.thermalGovernorEnabled, accent = palette.primary) {
-                            val next = !settings.thermalGovernorEnabled
-                            onUpdateSettings(settings.copy(thermalGovernorEnabled = next))
-                            statusPill = if (next) "THERMAL GOV ON" else "THERMAL GOV OFF"
-                        }
-                    }
-
-                    // Row 5: Cold Reset + Quit
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PersonaActionButton(
-                            label = "COLD RESET",
-                            backgroundColor = palette.inkDark,
-                            contentColor = palette.yellow,
-                            borderColor = palette.yellow,
-                            verticalPadding = 7.dp,
-                            modifier = Modifier.weight(1f),
-                            leading = {
-                                Icon(Icons.Default.Refresh, contentDescription = null, tint = palette.yellow, modifier = Modifier.size(13.dp))
-                            },
-                            onClick = {
-                                EmulatorBridge.nativeReset()
-                                statusPill = "COLD RESET"
-                                showDrawer = false
-                            }
-                        )
-                        PersonaActionButton(
-                            label = "QUIT TO DECK",
-                            backgroundColor = palette.primary,
-                            contentColor = palette.onPrimary,
-                            borderColor = palette.ink,
-                            verticalPadding = 7.dp,
-                            modifier = Modifier.weight(1f),
-                            onClick = { exitBack() }
-                        )
-                    }
+                    PersonaSlashDivider(height = 2.dp, stripeColor = palette.yellow, baseColor = palette.border)
                 }
-                PersonaSlashDivider(height = 3.dp, stripeColor = palette.yellow, baseColor = palette.inkDark)
             }
         }
 
-        // Bold Persona transient status pill
-        if (statusPill != null) {
+        // Animated transient status pill
+        AnimatedVisibility(
+            visible = statusPill != null,
+            enter = fadeIn(tween(120)) + scaleIn(tween(160, easing = MotionTokens.EaseOutCrisp), initialScale = 0.92f),
+            exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.94f),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 56.dp)
+        ) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 56.dp)
+                    .clip(SlantRectShape(3.dp))
                     .drawBehind {
-                        drawRect(palette.primary, Offset(2.5.dp.toPx(), 2.5.dp.toPx()), size)
+                        drawRect(palette.primary.copy(alpha = 0.7f), Offset(2.dp.toPx(), 2.dp.toPx()), size)
                     }
                     .background(palette.yellow)
-                    .border(1.6.dp, palette.inkDark)
-                    .padding(horizontal = 14.dp, vertical = 5.dp)
+                    .padding(horizontal = 13.dp, vertical = 5.dp)
             ) {
                 Text(
                     text = statusPill ?: "",
                     style = MonoTabularStyle,
                     color = palette.inkDark,
-                    fontSize = 9.5.sp,
-                    letterSpacing = 1.sp,
+                    fontSize = 9.sp,
+                    letterSpacing = 0.9.sp,
                     fontWeight = FontWeight.Black
                 )
             }
         }
 
-        // Persona Fault Recovery Sheet
-        val errMsg = errorBanner ?: telemetry.fault.ifEmpty { null }
-        if (errMsg != null) {
+        // Animated Fault Recovery Sheet
+        AnimatedVisibility(
+            visible = errMsg != null,
+            enter = fadeIn(tween(180)) + scaleIn(tween(220, easing = MotionTokens.EaseOutCrisp), initialScale = 0.94f),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
             PersonaPanel(
-                containerColor = Color(0xF5080608),
+                containerColor = Color(0xF50A080C),
                 borderColor = palette.danger,
-                shadowColor = palette.yellow,
-                shadowOffsetX = 5.dp,
-                shadowOffsetY = 5.dp,
-                borderWidth = 2.dp,
+                shadowColor = palette.danger.copy(alpha = 0.35f),
+                shadowOffsetX = 3.dp,
+                shadowOffsetY = 3.dp,
+                borderWidth = 1.2.dp,
                 modifier = Modifier
-                    .align(Alignment.Center)
                     .padding(20.dp)
                     .widthIn(max = 380.dp)
             ) {
@@ -712,25 +786,25 @@ fun EmulatorScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(66.dp)
+                                .size(62.dp)
                                 .background(palette.inkDark)
-                                .border(1.8.dp, palette.danger),
+                                .border(1.dp, palette.danger.copy(alpha = 0.7f)),
                             contentAlignment = Alignment.Center
                         ) {
-                            ValkyrieEmblem(state = ValkyrieState.FAULT, size = 58.dp)
+                            ValkyrieEmblem(state = ValkyrieState.FAULT, size = 54.dp)
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Box(
                                 modifier = Modifier
-                                    .clip(SlantRectShape(4.dp))
+                                    .clip(SlantRectShape(2.5.dp))
                                     .background(palette.danger)
                                     .padding(horizontal = 7.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = "RUNTIME FAULT // ${telemetry.rip}",
+                                    text = "RUNTIME FAULT  ·  ${telemetry.rip}",
                                     style = MonoTabularStyle,
                                     color = Color.White,
-                                    fontSize = 8.8.sp,
+                                    fontSize = 8.4.sp,
                                     fontWeight = FontWeight.Black
                                 )
                             }
@@ -739,8 +813,8 @@ fun EmulatorScreen(
                                 text = ValkyrieReadouts.pick(ValkyrieState.FAULT, telemetry.rip.hashCode()),
                                 style = MonoTabularStyle,
                                 color = palette.yellow,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold
+                                fontSize = 9.2.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                     }
@@ -748,35 +822,40 @@ fun EmulatorScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(palette.inkDark)
-                            .border(1.2.dp, palette.borderStrong)
+                            .border(1.dp, palette.border)
                             .padding(8.dp)
                     ) {
-                        Text(errMsg, style = MonoTabularStyle, color = palette.ink, fontSize = 10.sp, lineHeight = 14.sp)
+                        Text(errMsg ?: "", style = MonoTabularStyle, color = palette.ink, fontSize = 9.6.sp, lineHeight = 14.sp)
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         if (telemetry.rewindCount > 0) {
                             DrawerBtn("REWIND", Modifier.weight(1f), active = true, accent = palette.yellow) {
                                 val err = EmulatorBridge.nativeRewind(1)
+                                sfx?.play(if (err.isEmpty()) SfxType.BACK else SfxType.ERROR)
                                 statusPill = if (err.isEmpty()) "REWOUND" else err.uppercase()
                             }
                         } else if (File(statePath).exists()) {
                             DrawerBtn("LOAD S$selectedSlot", Modifier.weight(1f), active = true, accent = palette.yellow) {
                                 scope.launch {
                                     val err = withContext(Dispatchers.IO) { EmulatorBridge.nativeLoadState(statePath) }
+                                    sfx?.play(if (err.isEmpty()) SfxType.CONFIRM else SfxType.ERROR)
                                     statusPill = if (err.isEmpty()) "LOADED S$selectedSlot" else err.uppercase()
                                 }
                             }
                         }
                         DrawerBtn("RESET", Modifier.weight(0.85f), accent = palette.primary) {
+                            sfx?.play(SfxType.BACK)
                             EmulatorBridge.nativeReset()
                             statusPill = "COLD RESET"
                         }
                         DrawerBtn("COPY", Modifier.weight(0.75f), accent = palette.cyan) {
+                            sfx?.play(SfxType.TAP)
                             val rpt = "Title: $activeTitle\nRIP: ${telemetry.rip}\nFault: $errMsg\n\n${EmulatorBridge.nativeGetDiagnosticsText()}"
                             clipboard.setText(AnnotatedString(rpt))
                             statusPill = "COPIED"
                         }
                         DrawerBtn("SHARE", Modifier.weight(0.85f), accent = palette.magenta) {
+                            sfx?.play(SfxType.TAP)
                             val rpt = "Gunther Crash Report\nTitle: $activeTitle\nRIP: ${telemetry.rip}\nFault: $errMsg\n\n${EmulatorBridge.nativeGetDiagnosticsText()}"
                             try {
                                 val send = Intent(Intent.ACTION_SEND).apply {
@@ -792,19 +871,21 @@ fun EmulatorScreen(
             }
         }
 
-        // Enhanced Vivid Telemetry HUD with color-coded sparklines & HP/SP meters
-        if (showDebugger) {
+        // Animated Live Telemetry HUD
+        AnimatedVisibility(
+            visible = showDebugger,
+            enter = fadeIn(tween(MotionTokens.FAST_MS)) + scaleIn(tween(MotionTokens.TAB_MS, easing = MotionTokens.EaseOutCrisp), initialScale = 0.96f),
+            exit = fadeOut(tween(MotionTokens.FAST_MS)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 48.dp, end = 6.dp)
+        ) {
             Column(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 48.dp, end = 6.dp)
                     .width(304.dp)
                     .heightIn(max = 415.dp)
-                    .drawBehind {
-                        drawRect(palette.primary, Offset(3.dp.toPx(), 3.dp.toPx()), size)
-                    }
-                    .background(Color(0xF006060A))
-                    .border(1.8.dp, palette.ink)
+                    .background(Color(0xEC08080D))
+                    .border(1.dp, palette.borderStrong)
                     .verticalScroll(rememberScrollState())
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(7.dp)
@@ -823,19 +904,19 @@ fun EmulatorScreen(
                             },
                             size = 24.dp
                         )
-                        Text("VALKYRIE // LIVE", style = MonoTabularStyle, color = palette.ink, fontSize = 9.5.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Black)
+                        Text("VALKYRIE // LIVE", style = MonoTabularStyle, color = palette.ink, fontSize = 9.2.sp, letterSpacing = 1.sp, fontWeight = FontWeight.Bold)
                     }
                     Box(
                         modifier = Modifier
-                            .clip(SlantRectShape(4.dp))
+                            .clip(SlantRectShape(2.5.dp))
                             .background(palette.yellow)
-                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                            .padding(horizontal = 6.dp, vertical = 1.5.dp)
                     ) {
-                        Text("STAB ${telemetry.stability}% [$gradeLetter]", style = MonoTabularStyle, color = palette.inkDark, fontSize = 8.2.sp, fontWeight = FontWeight.Black)
+                        Text("STAB ${telemetry.stability}% [$gradeLetter]", style = MonoTabularStyle, color = palette.inkDark, fontSize = 7.8.sp, fontWeight = FontWeight.Black)
                     }
                 }
 
-                // Dynamic frame budget bar (Cyan -> Yellow -> Danger)
+                // Smooth animated frame budget bar
                 val targetMs = 1000f / settings.targetFps.coerceAtLeast(15)
                 val budgetFrac = (profiler.avgMs / targetMs).coerceIn(0.02f, 1f)
                 val budgetColor = when {
@@ -845,10 +926,10 @@ fun EmulatorScreen(
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("BUDGET (${"%.1f".format(targetMs)}ms)", style = MonoTabularStyle, color = budgetColor, fontSize = 8.sp, fontWeight = FontWeight.Black)
-                        Text("p95 ${"%.1f".format(profiler.p95Ms)} | 1%L ${"%.0f".format(telemetry.onePctLowFps)} FPS", style = MonoTabularStyle, color = palette.ink, fontSize = 8.sp)
+                        Text("BUDGET (${"%.1f".format(targetMs)}ms)", style = MonoTabularStyle, color = budgetColor, fontSize = 7.8.sp, fontWeight = FontWeight.Bold)
+                        Text("p95 ${"%.1f".format(profiler.p95Ms)} | 1%L ${"%.0f".format(telemetry.onePctLowFps)} FPS", style = MonoTabularStyle, color = palette.textMuted, fontSize = 7.8.sp)
                     }
-                    PersonaStatBar(fraction = budgetFrac, fillColor = budgetColor, height = 7.dp)
+                    PersonaStatBar(fraction = budgetFrac, fillColor = budgetColor, height = 5.5.dp)
                 }
 
                 SparklineChart(
@@ -865,15 +946,15 @@ fun EmulatorScreen(
                     accentColor = palette.magenta
                 )
 
-                // Audio peak VU bar
+                // Smooth animated audio peak VU bar
                 val peak = telemetry.audioPeak.coerceIn(0f, 1f)
                 val vuColor = if (peak > 0.78f) palette.danger else if (peak > 0.48f) palette.yellow else palette.cyan
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("VU", style = MonoTabularStyle, color = palette.yellow, fontSize = 8.sp, fontWeight = FontWeight.Black)
+                    Text("VU", style = MonoTabularStyle, color = palette.yellow, fontSize = 7.8.sp, fontWeight = FontWeight.Bold)
                     Box(modifier = Modifier.weight(1f)) {
-                        PersonaStatBar(fraction = peak, fillColor = vuColor, height = 6.dp)
+                        PersonaStatBar(fraction = peak, fillColor = vuColor, height = 5.dp)
                     }
-                    Text("${(peak * 100).toInt()}%", style = MonoTabularStyle, color = palette.ink, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                    Text("${(peak * 100).toInt()}%", style = MonoTabularStyle, color = palette.textMuted, fontSize = 7.8.sp, fontWeight = FontWeight.Bold)
                 }
 
                 val jitMode = when {
@@ -891,18 +972,18 @@ fun EmulatorScreen(
                         "PM4   ${telemetry.pm4Packets} | DRW ${telemetry.drawCalls} | PRM ${telemetry.primitives}$vibTag\n" +
                         "HLE   ${telemetry.hleCalls}$hleSymCount | PRX ${caps.prxLoaded} | THR ${telemetry.threads} | RWND ${telemetry.rewindCount}",
                     style = MonoTabularStyle,
-                    color = palette.ink.copy(alpha = 0.92f),
-                    fontSize = 8.2.sp,
-                    lineHeight = 12.sp
+                    color = palette.ink.copy(alpha = 0.88f),
+                    fontSize = 8.sp,
+                    lineHeight = 11.8.sp
                 )
-                PersonaSlashDivider(height = 2.dp, stripeColor = palette.cyan, baseColor = palette.inkDark)
-                Text("REGISTERS", style = MonoTabularStyle, color = palette.yellow, fontSize = 8.5.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Black)
+                PersonaSlashDivider(height = 2.dp, stripeColor = palette.cyan, baseColor = palette.border)
+                Text("REGISTERS", style = MonoTabularStyle, color = palette.yellow, fontSize = 8.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         text = "RIP ${telemetry.rip}\nRAX ${telemetry.rax}\nRCX ${telemetry.rcx}\nRDI ${telemetry.rdi}",
                         style = MonoTabularStyle,
                         color = palette.cyan,
-                        fontSize = 8.2.sp,
+                        fontSize = 8.sp,
                         lineHeight = 11.5.sp,
                         modifier = Modifier.weight(1f)
                     )
@@ -910,7 +991,7 @@ fun EmulatorScreen(
                         text = "RSP ${telemetry.rsp}\nRBX ${telemetry.rbx}\nRDX ${telemetry.rdx}\nRSI ${telemetry.rsi}",
                         style = MonoTabularStyle,
                         color = palette.magenta,
-                        fontSize = 8.2.sp,
+                        fontSize = 8.sp,
                         lineHeight = 11.5.sp,
                         modifier = Modifier.weight(1f)
                     )
@@ -920,30 +1001,30 @@ fun EmulatorScreen(
                         text = "▸ ${telemetry.disasm}",
                         style = MonoTabularStyle,
                         color = palette.yellow,
-                        fontSize = 8.5.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 8.2.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
                 if (hleTrace.isNotEmpty()) {
                     Box(Modifier.fillMaxWidth().height(1.dp).background(palette.border))
-                    Text("RECENT HLE", style = MonoTabularStyle, color = palette.cyan, fontSize = 8.5.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Black)
-                    Text(hleTrace, style = MonoTabularStyle, color = palette.ink.copy(alpha = 0.9f), fontSize = 8.sp, lineHeight = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("RECENT HLE", style = MonoTabularStyle, color = palette.cyan, fontSize = 8.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
+                    Text(hleTrace, style = MonoTabularStyle, color = palette.ink.copy(alpha = 0.86f), fontSize = 7.8.sp, lineHeight = 11.sp, fontFamily = FontFamily.Monospace)
                 }
                 if (logsText.isNotEmpty()) {
                     Box(Modifier.fillMaxWidth().height(1.dp).background(palette.border))
-                    Text("LOGS", style = MonoTabularStyle, color = palette.magenta, fontSize = 8.5.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Black)
-                    Text(logsText, style = MonoTabularStyle, color = palette.textMuted, fontSize = 8.sp, lineHeight = 10.5.sp, fontFamily = FontFamily.Monospace)
+                    Text("LOGS", style = MonoTabularStyle, color = palette.magenta, fontSize = 8.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
+                    Text(logsText, style = MonoTabularStyle, color = palette.textMuted, fontSize = 7.8.sp, lineHeight = 10.5.sp, fontFamily = FontFamily.Monospace)
                 }
             }
         }
 
-        // Dramatic 320ms Persona Boot Splash
+        // Crisp 280ms editorial boot splash
         AnimatedVisibility(
             visible = showBootFlash,
-            enter = fadeIn(),
-            exit = fadeOut()
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(220, easing = MotionTokens.EaseStandard)) + scaleOut(tween(220), targetScale = 1.04f)
         ) {
             Box(
                 modifier = Modifier
@@ -956,21 +1037,20 @@ fun EmulatorScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    ValkyrieEmblem(state = ValkyrieState.SCAN, size = 102.dp)
+                    ValkyrieEmblem(state = ValkyrieState.SCAN, size = 96.dp)
                     Box(
                         modifier = Modifier
-                            .clip(SlantRectShape(6.dp))
+                            .clip(SlantRectShape(3.5.dp))
                             .background(palette.primary)
-                            .border(1.4.dp, palette.ink, SlantRectShape(6.dp))
                             .padding(horizontal = 12.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = "VALKYRIE 7.3 // BOOTING",
+                            text = "VALKYRIE 7.3  ·  BOOTING",
                             style = MonoTabularStyle,
                             color = palette.onPrimary,
-                            fontSize = 10.sp,
+                            fontSize = 9.4.sp,
                             fontWeight = FontWeight.Black,
-                            letterSpacing = 1.6.sp
+                            letterSpacing = 1.4.sp
                         )
                     }
                     PersonaTitlePlate(
@@ -992,13 +1072,18 @@ private fun TopIconButton(
     content: @Composable () -> Unit
 ) {
     val palette = P
-    val shape = remember { SlantRectShape(4.dp) }
+    val shape = remember { SlantRectShape(3.dp) }
+    val bg by animateColorAsState(
+        targetValue = if (active) activeColor else Color.Transparent,
+        animationSpec = tween(MotionTokens.FAST_MS),
+        label = "top_btn_bg"
+    )
     Box(
         modifier = Modifier
             .size(34.dp)
             .clip(shape)
-            .background(if (active) activeColor else Color.Transparent)
-            .border(if (active) 1.4.dp else 0.dp, if (active) palette.ink else Color.Transparent, shape)
+            .background(bg)
+            .border(if (active) 1.dp else 0.dp, if (active) activeColor else Color.Transparent, shape)
             .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {
@@ -1017,12 +1102,22 @@ private fun DrawerBtn(
     val palette = P
     val actCol = if (accent == Color.Unspecified) palette.primary else accent
     val actFg = if (actCol == palette.yellow || actCol == palette.cyan || actCol == palette.ink) palette.inkDark else Color.White
-    val shape = remember { SlantRectShape(4.dp) }
+    val shape = remember { SlantRectShape(2.5.dp) }
+    val bg by animateColorAsState(
+        targetValue = if (active) actCol else palette.surface,
+        animationSpec = tween(MotionTokens.FAST_MS),
+        label = "drw_bg"
+    )
+    val bdr by animateColorAsState(
+        targetValue = if (active) actCol else palette.borderStrong,
+        animationSpec = tween(MotionTokens.FAST_MS),
+        label = "drw_bdr"
+    )
     Box(
         modifier = modifier
             .clip(shape)
-            .background(if (active) actCol else palette.surface)
-            .border(1.3.dp, if (active) palette.ink else actCol.copy(alpha = 0.72f), shape)
+            .background(bg)
+            .border(1.dp, bdr, shape)
             .clickable { onClick() }
             .padding(vertical = 7.dp, horizontal = 4.dp),
         contentAlignment = Alignment.Center
@@ -1031,8 +1126,8 @@ private fun DrawerBtn(
             text = label,
             style = MonoTabularStyle,
             color = if (active) actFg else palette.ink,
-            fontSize = 8.2.sp,
-            fontWeight = FontWeight.Black,
+            fontSize = 8.sp,
+            fontWeight = FontWeight.Bold,
             maxLines = 1
         )
     }

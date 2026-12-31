@@ -440,6 +440,7 @@ data class EmulatorSettings(
     val masterVolume: Float = 0.85f,
     val touchOpacity: Float = 0.72f,
     val hapticsEnabled: Boolean = true,
+    val uiSfxEnabled: Boolean = true,
     val showTouchControls: Boolean = true,
     val filterLinear: Boolean = true,
     val rewindEnabled: Boolean = true,
@@ -542,6 +543,7 @@ object SettingsStore {
             masterVolume = p.getFloat("masterVolume", 0.85f),
             touchOpacity = p.getFloat("touchOpacity", 0.72f),
             hapticsEnabled = p.getBoolean("hapticsEnabled", true),
+            uiSfxEnabled = p.getBoolean("uiSfxEnabled", true),
             showTouchControls = p.getBoolean("showTouchControls", true),
             filterLinear = p.getBoolean("filterLinear", true),
             rewindEnabled = p.getBoolean("rewindEnabled", true),
@@ -572,6 +574,7 @@ object SettingsStore {
             .putFloat("masterVolume", s.masterVolume)
             .putFloat("touchOpacity", s.touchOpacity)
             .putBoolean("hapticsEnabled", s.hapticsEnabled)
+            .putBoolean("uiSfxEnabled", s.uiSfxEnabled)
             .putBoolean("showTouchControls", s.showTouchControls)
             .putBoolean("filterLinear", s.filterLinear)
             .putBoolean("rewindEnabled", s.rewindEnabled)

@@ -1,5 +1,8 @@
 package com.gunther.ps4emu.ui.theme
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
@@ -7,6 +10,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -18,9 +22,9 @@ import androidx.compose.ui.unit.dp
 
 /**
  * Three handcrafted live Persona-inspired high-contrast palettes:
- * - PHANTOM (P5): Phantom Crimson, Pitch Black, Stark White, Electric Cyan, Acid Yellow, Hot Magenta
- * - VELVET (P3): Electric Cobalt, Deep Midnight, Stark White, Aqua Cyan, Signal Gold
- * - MIDNIGHT (P4): TV Signal Yellow, Ink Black, Stark White, Neon Crimson, Electric Teal
+ * - PHANTOM (P5): Refined Crimson, Obsidian Ink, Crisp Off-White, Cyan, Warm Gold, Rose-Magenta
+ * - VELVET (P3): Deep Cobalt, Midnight Slate, Crisp White, Aqua Cyan, Signal Gold
+ * - MIDNIGHT (P4): Warm Signal Gold, Espresso Ink, Crisp White, Neon Crimson, Electric Teal
  */
 enum class PersonaThemePreset(
     val id: Int,
@@ -28,7 +32,7 @@ enum class PersonaThemePreset(
     val code: String,
     val tagline: String
 ) {
-    PHANTOM(0, "PHANTOM", "P5", "CRIMSON CUTOUT"),
+    PHANTOM(0, "PHANTOM", "P5", "CRIMSON EDGE"),
     VELVET(1, "VELVET", "P3", "COBALT ARC"),
     MIDNIGHT(2, "MIDNIGHT", "P4", "TV SIGNAL");
 
@@ -52,8 +56,8 @@ data class PersonaPalette(
     val textDim: Color,
     val border: Color,
     val borderStrong: Color,
-    val cyan: Color,      // FPS / Speed / HP feel
-    val magenta: Color,   // JIT / Cache / SP feel
+    val cyan: Color,      // FPS / Speed / Ready
+    val magenta: Color,   // JIT / Cache / System
     val yellow: Color,    // Active / Warning / Turbo
     val danger: Color,    // Fault / Error / Alert
     val slashPrimary: Color,
@@ -64,74 +68,74 @@ data class PersonaPalette(
 
 val PhantomPalette = PersonaPalette(
     preset = PersonaThemePreset.PHANTOM,
-    primary = Color(0xFFE60012),
-    primaryBright = Color(0xFFFF1A2E),
+    primary = Color(0xFFD91628),
+    primaryBright = Color(0xFFFF3346),
     onPrimary = Color(0xFFFFFFFF),
-    bg = Color(0xFF060608),
-    surface = Color(0xFF101016),
-    surfaceElevated = Color(0xFF191922),
-    ink = Color(0xFFFFFFFF),
-    inkDark = Color(0xFF060608),
-    textMuted = Color(0xFFD0D0DC),
-    textDim = Color(0xFF8C8C9E),
-    border = Color(0xFF333340),
-    borderStrong = Color(0xFFFFFFFF),
-    cyan = Color(0xFF00E5FF),
-    magenta = Color(0xFFFF2E88),
-    yellow = Color(0xFFFFE100),
-    danger = Color(0xFFFF1A2E),
-    slashPrimary = Color(0xFFE60012),
-    slashSecondary = Color(0xFF1A0508),
-    halftoneColor = Color(0xFFFF1A2E),
-    shadowColor = Color(0xFF000000)
+    bg = Color(0xFF08080B),
+    surface = Color(0xFF101117),
+    surfaceElevated = Color(0xFF181A22),
+    ink = Color(0xFFF3F3F7),
+    inkDark = Color(0xFF08080B),
+    textMuted = Color(0xFFB4B6C4),
+    textDim = Color(0xFF727587),
+    border = Color(0xFF252733),
+    borderStrong = Color(0xFF474B5E),
+    cyan = Color(0xFF2DD4E8),
+    magenta = Color(0xFFF04E8F),
+    yellow = Color(0xFFF6D23B),
+    danger = Color(0xFFFF3B4D),
+    slashPrimary = Color(0xFFD91628),
+    slashSecondary = Color(0xFF160A0D),
+    halftoneColor = Color(0xFFD91628),
+    shadowColor = Color(0xFF020204)
 )
 
 val VelvetPalette = PersonaPalette(
     preset = PersonaThemePreset.VELVET,
-    primary = Color(0xFF0A5CFF),
-    primaryBright = Color(0xFF2580FF),
+    primary = Color(0xFF256BFF),
+    primaryBright = Color(0xFF4D88FF),
     onPrimary = Color(0xFFFFFFFF),
-    bg = Color(0xFF040814),
-    surface = Color(0xFF0A142B),
-    surfaceElevated = Color(0xFF112247),
-    ink = Color(0xFFFFFFFF),
-    inkDark = Color(0xFF040814),
-    textMuted = Color(0xFFC4D7F7),
-    textDim = Color(0xFF7291C7),
-    border = Color(0xFF223C73),
-    borderStrong = Color(0xFFFFFFFF),
-    cyan = Color(0xFF00F0FF),
-    magenta = Color(0xFFB478FF),
-    yellow = Color(0xFFFFD400),
-    danger = Color(0xFFFF3860),
-    slashPrimary = Color(0xFF0A5CFF),
-    slashSecondary = Color(0xFF091B42),
-    halftoneColor = Color(0xFF00F0FF),
+    bg = Color(0xFF050914),
+    surface = Color(0xFF0C1427),
+    surfaceElevated = Color(0xFF13203D),
+    ink = Color(0xFFF2F6FF),
+    inkDark = Color(0xFF050914),
+    textMuted = Color(0xFFADC0E4),
+    textDim = Color(0xFF667CA8),
+    border = Color(0xFF1E3158),
+    borderStrong = Color(0xFF395894),
+    cyan = Color(0xFF2EE6F5),
+    magenta = Color(0xFFA782FF),
+    yellow = Color(0xFFF5CE3A),
+    danger = Color(0xFFFF476A),
+    slashPrimary = Color(0xFF256BFF),
+    slashSecondary = Color(0xFF0A1633),
+    halftoneColor = Color(0xFF2EE6F5),
     shadowColor = Color(0xFF02040A)
 )
 
 val MidnightPalette = PersonaPalette(
     preset = PersonaThemePreset.MIDNIGHT,
-    primary = Color(0xFFFFD800),
-    primaryBright = Color(0xFFFFEA00),
-    onPrimary = Color(0xFF0A0905),
-    bg = Color(0xFF0A0905),
-    surface = Color(0xFF16130B),
-    surfaceElevated = Color(0xFF241F11),
-    ink = Color(0xFFFFFFFF),
-    inkDark = Color(0xFF0A0905),
-    textMuted = Color(0xFFE0D8B8),
-    textDim = Color(0xFF9E9470),
-    border = Color(0xFF423A1B),
-    borderStrong = Color(0xFFFFFFFF),
-    cyan = Color(0xFF00E0C6),
-    magenta = Color(0xFFFF2442),
-    yellow = Color(0xFFFFEA00),
-    danger = Color(0xFFFF2442),
-    slashPrimary = Color(0xFFFFD800),
-    slashSecondary = Color(0xFF241D07),
-    halftoneColor = Color(0xFFFFD800),
-    shadowColor = Color(0xFF000000)
+    primary = Color(0xFFF2C81B),
+    primaryBright = Color(0xFFFFDA45),
+    onPrimary = Color(0xFF0C0A05),
+    bg = Color(0xFF0A0906),
+    surface = Color(0xFF14120C),
+    surfaceElevated = Color(0xFF1E1B12),
+    ink = Color(0xFFF7F4EA),
+    inkDark = Color(0xFF0A0906),
+    textMuted = Color(0xFFC9C1A4),
+    textDim = Color(0xFF847C60),
+    border = Color(0xFF2E291A),
+    borderStrong = Color(0xFF554B2B),
+    cyan = Color(0xFF25D8C0),
+    magenta = Color(0xFFF2465D),
+    yellow = Color(0xFFF7D133),
+    danger = Color(0xFFFF3B54),
+    slashPrimary = Color(0xFFF2C81B),
+    slashSecondary = Color(0xFF1B1609),
+    halftoneColor = Color(0xFFF2C81B),
+    shadowColor = Color(0xFF030201)
 )
 
 fun personaPaletteFor(id: Int): PersonaPalette = when (PersonaThemePreset.fromId(id)) {
@@ -148,27 +152,27 @@ val P: PersonaPalette
     get() = LocalPersonaPalette.current
 
 // Legacy base constants retained for compatibility across existing references
-val VoidBlack = Color(0xFF060608)
-val CarbonBg = Color(0xFF0B0B10)
+val VoidBlack = Color(0xFF08080B)
+val CarbonBg = Color(0xFF0D0E13)
 val ObsidianBg = VoidBlack
-val SurfaceCard = Color(0xFF101016)
-val SurfaceElevated = Color(0xFF191922)
-val Hairline = Color(0xFF333340)
-val HairlineStrong = Color(0xFF6B6B7E)
+val SurfaceCard = Color(0xFF101117)
+val SurfaceElevated = Color(0xFF181A22)
+val Hairline = Color(0xFF252733)
+val HairlineStrong = Color(0xFF474B5E)
 val PureWhite = Color(0xFFFFFFFF)
-val OffWhite = Color(0xFFECECF2)
-val TextPrimary = Color(0xFFFAFAFC)
-val TextMuted = Color(0xFFD0D0DC)
-val ZincDim = Color(0xFF8C8C9E)
+val OffWhite = Color(0xFFF3F3F7)
+val TextPrimary = Color(0xFFF5F6FA)
+val TextMuted = Color(0xFFB4B6C4)
+val ZincDim = Color(0xFF727587)
 
-val PsBlue = Color(0xFF0A5CFF)
-val PsCyan = Color(0xFF00E5FF)
-val PsViolet = Color(0xFFFF2E88)
-val EmeraldOk = Color(0xFF00E5FF)
-val AmberWarn = Color(0xFFFFE100)
-val RoseErr = Color(0xFFFF1A2E)
+val PsBlue = Color(0xFF256BFF)
+val PsCyan = Color(0xFF2DD4E8)
+val PsViolet = Color(0xFFF04E8F)
+val EmeraldOk = Color(0xFF2DD4E8)
+val AmberWarn = Color(0xFFF6D23B)
+val RoseErr = Color(0xFFFF3B4D)
 
-// Razor-sharp Persona corner radii (0-2dp comic cutout geometry)
+// Crisp refined hardware-cut corner radii
 val RadiusPanel = 2.dp
 val RadiusControl = 1.dp
 val RadiusBadge = 0.dp
@@ -179,21 +183,34 @@ val MonoTabularStyle = TextStyle(
     fontFeatureSettings = "tnum"
 )
 
+private val ThemeEase = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+private const val THEME_ANIM_MS = 220
+
+@Composable
+private fun animCol(target: Color, label: String): Color {
+    val c by animateColorAsState(
+        targetValue = target,
+        animationSpec = tween(durationMillis = THEME_ANIM_MS, easing = ThemeEase),
+        label = label
+    )
+    return c
+}
+
 /**
- * Legacy helper now renders crisp theme-reactive geometric backdrop dots/marks.
+ * Legacy helper rendering ultra-quiet theme-reactive micro-dots.
  */
 @Composable
 fun BlueprintDotGrid(
     modifier: Modifier = Modifier,
-    spacingDp: Float = 16f,
+    spacingDp: Float = 18f,
     dotColor: Color = Color.Unspecified
 ) {
     val palette = P
-    val resolvedDot = if (dotColor == Color.Unspecified) palette.halftoneColor.copy(alpha = 0.14f) else dotColor
+    val resolvedDot = if (dotColor == Color.Unspecified) palette.halftoneColor.copy(alpha = 0.055f) else dotColor
     Canvas(modifier = modifier.fillMaxSize()) {
         val step = spacingDp * density
         if (step <= 4f) return@Canvas
-        val r = 1.15f * density
+        val r = 0.85f * density
         var row = 0
         var y = step * 0.5f
         while (y < size.height) {
@@ -210,16 +227,16 @@ fun BlueprintDotGrid(
 }
 
 /**
- * Crisp 4-corner comic reticle ticks framing viewports and emblems.
+ * Restraint-tuned 4-corner optical registration ticks framing viewports and emblems.
  */
 @Composable
 fun CornerRegistrationTicks(
     modifier: Modifier = Modifier,
     color: Color = Color.Unspecified,
-    armDp: Float = 9f,
-    strokeDp: Float = 2f
+    armDp: Float = 8f,
+    strokeDp: Float = 1.4f
 ) {
-    val resolved = if (color == Color.Unspecified) P.ink else color
+    val resolved = if (color == Color.Unspecified) P.ink.copy(alpha = 0.5f) else color
     Canvas(modifier = modifier.fillMaxSize()) {
         val a = armDp * density
         val sw = strokeDp * density
@@ -245,7 +262,31 @@ fun GuntherTheme(
     personaTheme: Int = 0,
     content: @Composable () -> Unit
 ) {
-    val palette = personaPaletteFor(personaTheme)
+    val target = personaPaletteFor(personaTheme)
+    // Smooth 220ms cubic cross-fade across all palette roles when switching themes live.
+    val palette = PersonaPalette(
+        preset = target.preset,
+        primary = animCol(target.primary, "p_primary"),
+        primaryBright = animCol(target.primaryBright, "p_primaryBright"),
+        onPrimary = animCol(target.onPrimary, "p_onPrimary"),
+        bg = animCol(target.bg, "p_bg"),
+        surface = animCol(target.surface, "p_surface"),
+        surfaceElevated = animCol(target.surfaceElevated, "p_surfaceElevated"),
+        ink = animCol(target.ink, "p_ink"),
+        inkDark = animCol(target.inkDark, "p_inkDark"),
+        textMuted = animCol(target.textMuted, "p_textMuted"),
+        textDim = animCol(target.textDim, "p_textDim"),
+        border = animCol(target.border, "p_border"),
+        borderStrong = animCol(target.borderStrong, "p_borderStrong"),
+        cyan = animCol(target.cyan, "p_cyan"),
+        magenta = animCol(target.magenta, "p_magenta"),
+        yellow = animCol(target.yellow, "p_yellow"),
+        danger = animCol(target.danger, "p_danger"),
+        slashPrimary = animCol(target.slashPrimary, "p_slashPrimary"),
+        slashSecondary = animCol(target.slashSecondary, "p_slashSecondary"),
+        halftoneColor = animCol(target.halftoneColor, "p_halftone"),
+        shadowColor = animCol(target.shadowColor, "p_shadow")
+    )
     val scheme = darkColorScheme(
         primary = palette.primary,
         onPrimary = palette.onPrimary,
