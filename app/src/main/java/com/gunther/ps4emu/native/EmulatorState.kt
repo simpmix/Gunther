@@ -455,6 +455,7 @@ data class EmulatorSettings(
     val compactHud: Boolean = false,
     val crtScanlines: Boolean = false,
     val orientationMode: Int = 0, // 0=AUTO_LANDSCAPE, 1=LOCK_PORTRAIT, 2=SYSTEM_FREE
+    val personaTheme: Int = 0, // 0=PHANTOM (P5), 1=VELVET (P3), 2=MIDNIGHT (P4)
     val userName: String = "GuntherPlayer"
 )
 
@@ -556,6 +557,7 @@ object SettingsStore {
             compactHud = p.getBoolean("compactHud", false),
             crtScanlines = p.getBoolean("crtScanlines", false),
             orientationMode = p.getInt("orientationMode", 0),
+            personaTheme = p.getInt("personaTheme", 0).coerceIn(0, 2),
             userName = p.getString("userName", "GuntherPlayer") ?: "GuntherPlayer"
         )
     }
@@ -585,6 +587,7 @@ object SettingsStore {
             .putBoolean("compactHud", s.compactHud)
             .putBoolean("crtScanlines", s.crtScanlines)
             .putInt("orientationMode", s.orientationMode)
+            .putInt("personaTheme", s.personaTheme.coerceIn(0, 2))
             .putString("userName", s.userName)
             .apply()
     }

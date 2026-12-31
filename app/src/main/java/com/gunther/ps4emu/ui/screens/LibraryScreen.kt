@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -26,8 +25,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -75,6 +79,7 @@ fun LibraryScreen(
     onImportGameFolder: () -> Unit,
     onInspectSamplePkg: () -> Unit
 ) {
+    val palette = P
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     var selectedFilter by remember { mutableStateOf("ALL") }
@@ -93,12 +98,11 @@ fun LibraryScreen(
         }
     }
 
-    // Subtle pulsing status LED alpha
     val ledAnim = rememberInfiniteTransition(label = "deck_led")
     val ledAlpha by ledAnim.animateFloat(
         initialValue = 1f,
         targetValue = 0.28f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Reverse),
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Reverse),
         label = "led_a"
     )
 
@@ -156,29 +160,32 @@ fun LibraryScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VoidBlack)
+            .background(palette.bg)
     ) {
-        BlueprintDotGrid(dotColor = Color(0xFF1A1A1E))
+        PersonaBackdrop()
 
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp)
         ) {
-            // Project Valkyrie monochrome hardware masthead
+            // Explosive Persona Project Valkyrie Masthead
             item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(VoidBlack.copy(alpha = 0.85f))
-                        .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusPanel))
+                PersonaPanel(
+                    containerColor = palette.inkDark.copy(alpha = 0.94f),
+                    borderColor = palette.ink,
+                    shadowColor = palette.primary,
+                    shadowOffsetX = 5.dp,
+                    shadowOffsetY = 5.dp,
+                    borderWidth = 2.dp,
+                    contentPadding = PaddingValues(0.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 14.dp, top = 12.dp, bottom = 10.dp, end = 10.dp),
+                            .padding(start = 12.dp, top = 12.dp, bottom = 10.dp, end = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -189,14 +196,15 @@ fun LibraryScreen(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(RadiusBadge))
-                                        .background(PureWhite)
-                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        .clip(SlantRectShape(4.dp))
+                                        .background(palette.primary)
+                                        .border(1.dp, palette.ink, SlantRectShape(4.dp))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
                                 ) {
                                     Text(
-                                        text = "0x4F",
+                                        text = palette.preset.code,
                                         style = MonoTabularStyle,
-                                        color = VoidBlack,
+                                        color = palette.onPrimary,
                                         fontSize = 8.5.sp,
                                         fontWeight = FontWeight.Black
                                     )
@@ -204,52 +212,55 @@ fun LibraryScreen(
                                 Text(
                                     text = "VALKYRIE // 7.3",
                                     style = MonoTabularStyle,
-                                    color = ZincDim,
+                                    color = palette.yellow,
                                     fontSize = 9.5.sp,
-                                    letterSpacing = 1.8.sp
+                                    fontWeight = FontWeight.Black,
+                                    letterSpacing = 1.4.sp
                                 )
-                                // Live pulsing hardware status LED
                                 Box(
                                     modifier = Modifier
-                                        .size(5.dp)
+                                        .size(7.dp)
+                                        .rotate(45f)
                                         .alpha(ledAlpha)
-                                        .background(PureWhite)
+                                        .background(palette.cyan)
                                 )
                             }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
+                            Spacer(Modifier.height(7.dp))
+                            PersonaTitlePlate(
                                 text = "GUNTHER",
-                                color = PureWhite,
-                                fontSize = 30.sp,
-                                letterSpacing = 4.sp,
-                                fontWeight = FontWeight.Black,
-                                lineHeight = 31.sp
+                                fontSize = 23.sp,
+                                accentIndex = 2,
+                                invertedStart = true
                             )
-                            Spacer(Modifier.height(3.dp))
+                            Spacer(Modifier.height(7.dp))
                             Text(
-                                text = "ORBIS OS ENGINE // ARM64 JIT + VULKAN",
+                                text = "ORBIS ENGINE // A64 JIT + VULKAN",
                                 style = MonoTabularStyle,
-                                color = TextMuted,
+                                color = palette.textMuted,
                                 fontSize = 8.2.sp,
-                                letterSpacing = 0.9.sp
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp
                             )
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(7.dp))
+                            // Slanted interactive terminal readout strip
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(SurfaceCard)
-                                    .border(1.dp, Hairline, RoundedCornerShape(RadiusBadge))
+                                    .clip(SlantRectShape(6.dp))
+                                    .background(palette.surfaceElevated)
+                                    .border(1.4.dp, palette.cyan, SlantRectShape(6.dp))
                                     .clickable {
                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         quipIndex++
                                     }
-                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
                             ) {
                                 Text(
-                                    text = "> ${ValkyrieReadouts.pick(ValkyrieState.IDLE, quipIndex)}",
+                                    text = "▸ ${ValkyrieReadouts.pick(ValkyrieState.IDLE, quipIndex)}",
                                     style = MonoTabularStyle,
-                                    color = OffWhite,
-                                    fontSize = 9.sp,
+                                    color = palette.ink,
+                                    fontSize = 8.8.sp,
+                                    fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -260,12 +271,15 @@ fun LibraryScreen(
 
                         Box(
                             modifier = Modifier
-                                .size(98.dp)
-                                .background(CarbonBg)
-                                .border(1.dp, Hairline, RoundedCornerShape(RadiusControl)),
+                                .size(96.dp)
+                                .drawBehind {
+                                    drawRect(palette.yellow, Offset(3.dp.toPx(), 3.dp.toPx()), size)
+                                }
+                                .background(palette.surface)
+                                .border(1.8.dp, palette.ink),
                             contentAlignment = Alignment.Center
                         ) {
-                            CornerRegistrationTicks(color = HairlineStrong, armDp = 6f, strokeDp = 1f)
+                            CornerRegistrationTicks(color = palette.primary, armDp = 7f, strokeDp = 2f)
                             ValkyrieEmblem(
                                 state = ValkyrieState.IDLE,
                                 size = 86.dp,
@@ -277,77 +291,92 @@ fun LibraryScreen(
                         }
                     }
 
-                    // Live 4-cell Valkyrie subsystem status strip
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+                    PersonaSlashDivider(height = 4.dp, stripeColor = palette.primary, baseColor = palette.inkDark)
+
+                    // Vivid 4-cell Persona HP/SP-colored telemetry status strip
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(CarbonBg)
+                            .background(palette.surface)
                     ) {
                         StatusCell(
                             label = "JIT",
                             value = if (caps.jitNative) "A64:${caps.jitBlocks}" else "IR:${caps.jitBlocks}",
+                            accent = palette.magenta,
                             modifier = Modifier.weight(1f)
                         )
-                        Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
+                        Box(Modifier.width(1.5.dp).height(38.dp).background(palette.inkDark))
                         StatusCell(
                             label = "VK PIPE",
                             value = "${caps.vkPipelines}G/${caps.vkComputePipelines}C",
+                            accent = palette.cyan,
                             modifier = Modifier.weight(1.15f)
                         )
-                        Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
+                        Box(Modifier.width(1.5.dp).height(38.dp).background(palette.inkDark))
                         StatusCell(
-                            label = "SHD / TEX",
-                            value = "${caps.vkShaderCache} / ${caps.vkTexCacheHits}H",
+                            label = "SHD/TEX",
+                            value = "${caps.vkShaderCache}/${caps.vkTexCacheHits}H",
+                            accent = palette.yellow,
                             modifier = Modifier.weight(0.95f)
                         )
-                        Box(Modifier.width(1.dp).height(34.dp).background(Hairline))
+                        Box(Modifier.width(1.5.dp).height(38.dp).background(palette.inkDark))
                         StatusCell(
                             label = "ARENA",
                             value = caps.directBudgetLabel,
+                            accent = palette.ink,
                             modifier = Modifier.weight(1f)
                         )
                     }
 
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+                    Box(Modifier.fillMaxWidth().height(1.5.dp).background(palette.border))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(SurfaceCard)
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                            .background(palette.inkDark)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = "%02d READY  //  %s  //  HLE %d  PRX %d".format(titles.size, archBadge, caps.hleSymbols, caps.prxLoaded),
                             style = MonoTabularStyle,
-                            color = TextMuted,
+                            color = palette.textMuted,
                             fontSize = 8.sp,
-                            letterSpacing = 0.5.sp,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        Text(
-                            text = if (connectedGamepads > 0) "PAD: x$connectedGamepads" else "v7.3.0",
-                            style = MonoTabularStyle,
-                            color = PureWhite,
-                            fontSize = 8.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp
-                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(SlantRectShape(4.dp))
+                                .background(if (connectedGamepads > 0) palette.yellow else palette.primary)
+                                .padding(horizontal = 7.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = if (connectedGamepads > 0) "PAD x$connectedGamepads" else "LIVE v7.3",
+                                style = MonoTabularStyle,
+                                color = if (connectedGamepads > 0) palette.inkDark else palette.onPrimary,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Black
+                            )
+                        }
                     }
                 }
             }
 
+            // Continue Auto-Save Banner styled as high-voltage slanted resume slab
             if (quickResumeTitle != null) {
                 item {
                     val qrThumb = thumbs[quickResumeTitle.title]
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(PureWhite)
-                            .border(1.dp, PureWhite, RoundedCornerShape(RadiusControl))
+                            .drawBehind {
+                                drawRect(palette.inkDark, Offset(4.dp.toPx(), 4.dp.toPx()), size)
+                            }
+                            .background(palette.yellow)
+                            .border(2.dp, palette.inkDark)
                             .clickable { onLaunchTitle(quickResumeTitle, true) }
                             .padding(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -355,9 +384,9 @@ fun LibraryScreen(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(width = 56.dp, height = 36.dp)
-                                .background(VoidBlack)
-                                .border(1.dp, VoidBlack),
+                                .size(width = 60.dp, height = 38.dp)
+                                .background(palette.inkDark)
+                                .border(1.6.dp, palette.inkDark),
                             contentAlignment = Alignment.Center
                         ) {
                             if (qrThumb != null) {
@@ -373,17 +402,17 @@ fun LibraryScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "CONTINUE AUTO-SAVE",
+                                text = "CONTINUE // AUTO-SAVE READY",
                                 style = MonoTabularStyle,
-                                color = VoidBlack.copy(alpha = 0.65f),
+                                color = palette.inkDark.copy(alpha = 0.72f),
                                 fontSize = 8.sp,
-                                letterSpacing = 1.2.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.9.sp
                             )
                             Text(
                                 text = quickResumeTitle.title,
-                                color = VoidBlack,
-                                fontSize = 13.sp,
+                                color = palette.inkDark,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Black,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -391,15 +420,17 @@ fun LibraryScreen(
                         }
                         Box(
                             modifier = Modifier
-                                .background(VoidBlack)
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .clip(SlantRectShape(6.dp))
+                                .background(palette.inkDark)
+                                .border(1.4.dp, palette.ink, SlantRectShape(6.dp))
+                                .padding(horizontal = 11.dp, vertical = 6.dp)
                         ) {
                             Text(
                                 text = "RESUME ▸",
                                 style = MonoTabularStyle,
-                                color = PureWhite,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold,
+                                color = palette.yellow,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Black,
                                 letterSpacing = 0.8.sp
                             )
                         }
@@ -407,77 +438,48 @@ fun LibraryScreen(
                 }
             }
 
+            // Signature skewed Persona primary action row
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1.25f)
-                            .background(PureWhite)
-                            .border(1.dp, PureWhite, RoundedCornerShape(RadiusControl))
-                            .clickable { onImportBinary() }
-                            .padding(vertical = 10.dp, horizontal = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Icon(GuntherIcons.FolderOpen, contentDescription = null, tint = VoidBlack, modifier = Modifier.size(13.dp))
-                            Text(
-                                text = "LOAD PKG / ELF",
-                                style = MonoTabularStyle,
-                                color = VoidBlack,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Black,
-                                letterSpacing = 0.6.sp,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1.05f)
-                            .background(SurfaceElevated)
-                            .border(1.dp, PureWhite, RoundedCornerShape(RadiusControl))
-                            .clickable { onImportGameFolder() }
-                            .padding(vertical = 10.dp, horizontal = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "+ /APP0 DIR",
-                            style = MonoTabularStyle,
-                            color = PureWhite,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Black,
-                            letterSpacing = 0.6.sp,
-                            maxLines = 1
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(0.7f)
-                            .background(SurfaceCard)
-                            .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
-                            .clickable { onInspectSamplePkg() }
-                            .padding(vertical = 10.dp, horizontal = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "fPKG",
-                            style = MonoTabularStyle,
-                            color = OffWhite,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp,
-                            maxLines = 1
-                        )
-                    }
+                    PersonaActionButton(
+                        label = "LOAD PKG / ELF",
+                        backgroundColor = palette.primary,
+                        contentColor = palette.onPrimary,
+                        borderColor = palette.ink,
+                        shadowColor = palette.inkDark,
+                        modifier = Modifier.weight(1.3f),
+                        leading = {
+                            Icon(GuntherIcons.FolderOpen, contentDescription = null, tint = palette.onPrimary, modifier = Modifier.size(14.dp))
+                        },
+                        onClick = onImportBinary
+                    )
+                    PersonaActionButton(
+                        label = "+ /APP0 DIR",
+                        backgroundColor = palette.inkDark,
+                        contentColor = palette.cyan,
+                        borderColor = palette.cyan,
+                        shadowColor = palette.primary,
+                        modifier = Modifier.weight(1.05f),
+                        onClick = onImportGameFolder
+                    )
+                    PersonaActionButton(
+                        label = "fPKG",
+                        backgroundColor = palette.yellow,
+                        contentColor = palette.inkDark,
+                        borderColor = palette.inkDark,
+                        shadowColor = palette.ink,
+                        modifier = Modifier.weight(0.65f),
+                        onClick = onInspectSamplePkg
+                    )
                 }
             }
 
-            // Compact search bar + Category filter + Sort cycle row
+            // Search bar + angled filter chips + sort toggle
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
@@ -486,7 +488,7 @@ fun LibraryScreen(
                                 "SEARCH TITLE, ID, OR TAG...",
                                 style = MonoTabularStyle,
                                 fontSize = 9.5.sp,
-                                color = ZincDim
+                                color = palette.textDim
                             )
                         },
                         trailingIcon = if (searchQuery.isNotEmpty()) {
@@ -494,21 +496,21 @@ fun LibraryScreen(
                                 Icon(
                                     GuntherIcons.Close,
                                     contentDescription = "Clear search",
-                                    tint = PureWhite,
+                                    tint = palette.yellow,
                                     modifier = Modifier.size(16.dp).clickable { searchQuery = "" }
                                 )
                             }
                         } else null,
                         singleLine = true,
-                        textStyle = MonoTabularStyle.copy(color = PureWhite, fontSize = 11.sp),
+                        textStyle = MonoTabularStyle.copy(color = palette.ink, fontSize = 11.sp, fontWeight = FontWeight.Bold),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = PureWhite,
-                            unfocusedBorderColor = Hairline,
-                            focusedContainerColor = CarbonBg,
-                            unfocusedContainerColor = CarbonBg,
-                            cursorColor = PureWhite
+                            focusedBorderColor = palette.primary,
+                            unfocusedBorderColor = palette.ink,
+                            focusedContainerColor = palette.inkDark,
+                            unfocusedContainerColor = palette.inkDark.copy(alpha = 0.92f),
+                            cursorColor = palette.yellow
                         ),
-                        shape = RoundedCornerShape(RadiusControl),
+                        shape = RectangleShape,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(
@@ -516,56 +518,60 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "CARTRIDGES [%02d]".format(visibleTitles.size),
-                            style = MonoTabularStyle,
-                            color = ZincDim,
-                            fontSize = 9.sp,
-                            letterSpacing = 1.4.sp,
-                            fontWeight = FontWeight.Bold
-                        )
                         Box(
                             modifier = Modifier
-                                .background(SurfaceCard)
-                                .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusBadge))
-                                .clickable {
-                                    val all = DeckSort.entries
-                                    sortMode = all[(sortMode.ordinal + 1) % all.size]
-                                }
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                .clip(SlantRectShape(5.dp))
+                                .background(palette.ink)
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = "SORT: ${sortMode.label} ↻",
+                                text = "CARTRIDGES [%02d]".format(visibleTitles.size),
                                 style = MonoTabularStyle,
-                                color = OffWhite,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.Bold
+                                color = palette.inkDark,
+                                fontSize = 8.8.sp,
+                                letterSpacing = 1.sp,
+                                fontWeight = FontWeight.Black
                             )
                         }
+                        PersonaTabChip(
+                            label = "SORT: ${sortMode.label} ↻",
+                            selected = sortMode != DeckSort.ORDER,
+                            activeColor = palette.cyan,
+                            inactiveColor = palette.surface,
+                            fontSize = 8.sp,
+                            verticalPadding = 3.dp,
+                            horizontalPadding = 9.dp,
+                            onClick = {
+                                val all = DeckSort.entries
+                                sortMode = all[(sortMode.ordinal + 1) % all.size]
+                            }
+                        )
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        filters.forEach { f ->
+                        filters.forEachIndexed { idx, f ->
                             val active = selectedFilter == f
                             val cnt = if (f == "ALL") titles.size else titles.count { it.category == f }
-                            Box(
-                                modifier = Modifier
-                                    .background(if (active) PureWhite else SurfaceCard)
-                                    .border(1.dp, if (active) PureWhite else Hairline, RoundedCornerShape(RadiusBadge))
-                                    .clickable { selectedFilter = f }
-                                    .padding(horizontal = 6.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    text = if (cnt > 0) "$f:$cnt" else f,
-                                    style = MonoTabularStyle,
-                                    color = if (active) VoidBlack else TextMuted,
-                                    fontSize = 7.8.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
+                            val accent = when (idx % 4) {
+                                0 -> palette.primary
+                                1 -> palette.cyan
+                                2 -> palette.yellow
+                                else -> palette.magenta
                             }
+                            PersonaTabChip(
+                                label = if (cnt > 0) "$f:$cnt" else f,
+                                selected = active,
+                                activeColor = accent,
+                                fontSize = 8.sp,
+                                verticalPadding = 4.dp,
+                                horizontalPadding = 9.dp,
+                                onClick = { selectedFilter = f }
+                            )
                         }
                     }
                 }
@@ -573,29 +579,32 @@ fun LibraryScreen(
 
             if (visibleTitles.isEmpty()) {
                 item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(SurfaceCard)
-                            .border(1.dp, Hairline, RoundedCornerShape(RadiusPanel))
-                            .padding(22.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    PersonaPanel(
+                        containerColor = palette.surface,
+                        borderColor = palette.ink,
+                        shadowColor = palette.primary,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        ValkyrieEmblem(state = ValkyrieState.SCAN, size = 72.dp)
-                        Text(
-                            text = "NO IMPORTED BINARIES YET",
-                            style = MonoTabularStyle,
-                            color = OffWhite,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp
-                        )
-                        Text(
-                            text = "Load any unencrypted x86-64 Orbis .elf or .self file and it persists here.",
-                            color = ZincDim,
-                            fontSize = 11.sp
-                        )
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ValkyrieEmblem(state = ValkyrieState.SCAN, size = 76.dp)
+                            Text(
+                                text = "NO MATCHING CARTRIDGES",
+                                style = MonoTabularStyle,
+                                color = palette.yellow,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 1.sp
+                            )
+                            Text(
+                                text = "Load any unencrypted x86-64 Orbis .elf, .self, .pkg, or /app0 directory.",
+                                color = palette.textMuted,
+                                fontSize = 11.sp
+                            )
+                        }
                     }
                 }
             }
@@ -603,7 +612,7 @@ fun LibraryScreen(
             items(rows) { pair ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     pair.forEach { item ->
                         val indexNum = (titles.indexOf(item) + 1).coerceAtLeast(1)
@@ -631,26 +640,27 @@ fun LibraryScreen(
             }
 
             item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp)
-                        .background(CarbonBg)
-                        .border(1.dp, Hairline, RoundedCornerShape(RadiusControl))
-                        .padding(12.dp)
+                PersonaPanel(
+                    containerColor = palette.inkDark.copy(alpha = 0.94f),
+                    borderColor = palette.yellow,
+                    shadowColor = palette.primary,
+                    shadowOffsetX = 3.dp,
+                    shadowOffsetY = 3.dp,
+                    borderWidth = 1.4.dp,
+                    modifier = Modifier.padding(top = 4.dp)
                 ) {
                     Text(
                         text = "SCOPE // HOMEBREW ONLY",
                         style = MonoTabularStyle,
-                        color = OffWhite,
+                        color = palette.yellow,
                         fontSize = 9.sp,
-                        letterSpacing = 1.5.sp,
-                        fontWeight = FontWeight.Bold
+                        letterSpacing = 1.4.sp,
+                        fontWeight = FontWeight.Black
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = "Executes unencrypted x86-64 Orbis ELF64/fSELF homebrew binaries and inspects PARAM.SFO / \\x7FCNT PKG containers. Encrypted commercial retail PS4 games are NOT supported.",
-                        color = ZincDim,
+                        color = palette.textMuted,
                         fontSize = 10.5.sp,
                         lineHeight = 15.sp
                     )
@@ -659,7 +669,6 @@ fun LibraryScreen(
         }
     }
 
-    // Sharp Monochrome Per-Title Override Config Dialog
     val cfgItem = configTarget
     if (cfgItem != null) {
         TitleOverrideDialog(
@@ -686,123 +695,135 @@ private fun TitleOverrideDialog(
     onSaved: () -> Unit,
     onDeleteAutoSave: () -> Unit
 ) {
+    val palette = P
     val context = LocalContext.current
     var ov by remember(item.id) { mutableStateOf(TitleConfigStore.load(context, item.id)) }
 
     Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CarbonBg)
-                .border(1.5.dp, PureWhite, RoundedCornerShape(RadiusPanel))
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        PersonaPanel(
+            containerColor = palette.surface,
+            borderColor = palette.ink,
+            shadowColor = palette.primary,
+            shadowOffsetX = 5.dp,
+            shadowOffsetY = 5.dp,
+            borderWidth = 2.dp,
+            contentPadding = PaddingValues(14.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("PER-TITLE OVERRIDE // ${item.id}", style = MonoTabularStyle, color = ZincDim, fontSize = 8.5.sp)
-                    Text(item.title, color = PureWhite, fontSize = 15.sp, fontWeight = FontWeight.Black)
-                }
-                Box(
-                    modifier = Modifier
-                        .size(26.dp)
-                        .border(1.dp, HairlineStrong)
-                        .clickable { onDismiss() },
-                    contentAlignment = Alignment.Center
+            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(GuntherIcons.Close, contentDescription = "Close", tint = PureWhite, modifier = Modifier.size(14.dp))
-                }
-            }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
-
-            Text("RESOLUTION", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                listOf(
-                    Triple("AUTO", 0, 0),
-                    Triple("320p", 320, 180),
-                    Triple("540p", 960, 540),
-                    Triple("720p", 1280, 720),
-                    Triple("1080p", 1920, 1080)
-                ).forEach { (lbl, w, h) ->
-                    OvPill(lbl, ov.renderWidth == w, Modifier.weight(1f)) {
-                        ov = ov.copy(renderWidth = w, renderHeight = h)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(SlantRectShape(4.dp))
+                                .background(palette.cyan)
+                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                        ) {
+                            Text("OVERRIDE // ${item.id}", style = MonoTabularStyle, color = palette.inkDark, fontSize = 8.sp, fontWeight = FontWeight.Black)
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        Text(item.title, color = palette.ink, fontSize = 15.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .background(palette.primary)
+                            .border(1.4.dp, palette.ink)
+                            .clickable { onDismiss() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(GuntherIcons.Close, contentDescription = "Close", tint = palette.onPrimary, modifier = Modifier.size(15.dp))
                     }
                 }
-            }
+                PersonaSlashDivider(height = 3.dp, stripeColor = palette.yellow, baseColor = palette.inkDark)
 
-            Text("TARGET FPS", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                listOf("AUTO" to 0, "30" to 30, "60" to 60).forEach { (lbl, f) ->
-                    OvPill(lbl, ov.targetFps == f, Modifier.weight(1f)) {
-                        ov = ov.copy(targetFps = f)
+                Text("RESOLUTION", style = MonoTabularStyle, color = palette.yellow, fontSize = 8.5.sp, fontWeight = FontWeight.Black)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(
+                        Triple("AUTO", 0, 0),
+                        Triple("320p", 320, 180),
+                        Triple("540p", 960, 540),
+                        Triple("720p", 1280, 720),
+                        Triple("1080p", 1920, 1080)
+                    ).forEach { (lbl, w, h) ->
+                        OvPill(lbl, ov.renderWidth == w, palette.cyan, Modifier.weight(1f)) {
+                            ov = ov.copy(renderWidth = w, renderHeight = h)
+                        }
                     }
                 }
-            }
 
-            Text("SPEED", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                listOf("AUTO" to -1f, "1x" to 1f, "2x" to 2f, "MAX" to 0f).forEach { (lbl, spd) ->
-                    OvPill(lbl, ov.speedMultiplier == spd, Modifier.weight(1f)) {
-                        ov = ov.copy(speedMultiplier = spd)
+                Text("TARGET FPS", style = MonoTabularStyle, color = palette.cyan, fontSize = 8.5.sp, fontWeight = FontWeight.Black)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf("AUTO" to 0, "30" to 30, "60" to 60).forEach { (lbl, f) ->
+                        OvPill(lbl, ov.targetFps == f, palette.primary, Modifier.weight(1f)) {
+                            ov = ov.copy(targetFps = f)
+                        }
                     }
                 }
-            }
 
-            Text("SCALING & AUDIO", style = MonoTabularStyle, color = TextMuted, fontSize = 8.5.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                OvPill("FLT:AUTO", ov.filterLinear == -1, Modifier.weight(1f)) { ov = ov.copy(filterLinear = -1) }
-                OvPill("LIN", ov.filterLinear == 1, Modifier.weight(0.75f)) { ov = ov.copy(filterLinear = 1) }
-                OvPill("NEAR", ov.filterLinear == 0, Modifier.weight(0.75f)) { ov = ov.copy(filterLinear = 0) }
-                OvPill(if (ov.audioEnabled == 0) "MUTE" else if (ov.audioEnabled == 1) "AUD:ON" else "AUD:AUTO", false, Modifier.weight(1f)) {
-                    val nxt = when (ov.audioEnabled) { -1 -> 1; 1 -> 0; else -> -1 }
-                    ov = ov.copy(audioEnabled = nxt)
+                Text("SPEED", style = MonoTabularStyle, color = palette.magenta, fontSize = 8.5.sp, fontWeight = FontWeight.Black)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf("AUTO" to -1f, "1x" to 1f, "2x" to 2f, "MAX" to 0f).forEach { (lbl, spd) ->
+                        OvPill(lbl, ov.speedMultiplier == spd, palette.yellow, Modifier.weight(1f)) {
+                            ov = ov.copy(speedMultiplier = spd)
+                        }
+                    }
                 }
-            }
 
-            if (hasAutoSave) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(SurfaceCard)
-                        .border(1.dp, HairlineStrong)
-                        .clickable { onDeleteAutoSave() }
-                        .padding(vertical = 7.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("DELETE AUTO-SAVE STATE", style = MonoTabularStyle, color = OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                Text("SCALING & AUDIO", style = MonoTabularStyle, color = palette.ink, fontSize = 8.5.sp, fontWeight = FontWeight.Black)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                    OvPill("FLT:AUTO", ov.filterLinear == -1, palette.magenta, Modifier.weight(1f)) { ov = ov.copy(filterLinear = -1) }
+                    OvPill("LIN", ov.filterLinear == 1, palette.cyan, Modifier.weight(0.75f)) { ov = ov.copy(filterLinear = 1) }
+                    OvPill("NEAR", ov.filterLinear == 0, palette.yellow, Modifier.weight(0.75f)) { ov = ov.copy(filterLinear = 0) }
+                    OvPill(if (ov.audioEnabled == 0) "MUTE" else if (ov.audioEnabled == 1) "AUD:ON" else "AUD:AUTO", ov.audioEnabled != -1, palette.primary, Modifier.weight(1f)) {
+                        val nxt = when (ov.audioEnabled) { -1 -> 1; 1 -> 0; else -> -1 }
+                        ov = ov.copy(audioEnabled = nxt)
+                    }
                 }
-            }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .border(1.dp, HairlineStrong)
-                        .clickable {
+                if (hasAutoSave) {
+                    PersonaActionButton(
+                        label = "DELETE AUTO-SAVE STATE",
+                        backgroundColor = palette.inkDark,
+                        contentColor = palette.danger,
+                        borderColor = palette.danger,
+                        shadowColor = palette.inkDark,
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalPadding = 7.dp,
+                        onClick = onDeleteAutoSave
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    PersonaActionButton(
+                        label = "RESET",
+                        backgroundColor = palette.inkDark,
+                        contentColor = palette.ink,
+                        borderColor = palette.ink,
+                        shadowColor = palette.inkDark,
+                        modifier = Modifier.weight(1f),
+                        verticalPadding = 8.dp,
+                        onClick = {
                             TitleConfigStore.save(context, TitleOverride(item.id))
                             onSaved()
                         }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("RESET GLOBAL", style = MonoTabularStyle, color = TextMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold)
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .background(PureWhite)
-                        .clickable {
+                    )
+                    PersonaActionButton(
+                        label = "SAVE ▸",
+                        backgroundColor = palette.primary,
+                        contentColor = palette.onPrimary,
+                        borderColor = palette.ink,
+                        shadowColor = palette.inkDark,
+                        modifier = Modifier.weight(1.2f),
+                        verticalPadding = 8.dp,
+                        onClick = {
                             TitleConfigStore.save(context, ov)
                             onSaved()
                         }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("SAVE", style = MonoTabularStyle, color = VoidBlack, fontSize = 9.5.sp, fontWeight = FontWeight.Black)
+                    )
                 }
             }
         }
@@ -813,24 +834,27 @@ private fun TitleOverrideDialog(
 private fun StatusCell(
     label: String,
     value: String,
+    accent: Color,
     modifier: Modifier = Modifier
 ) {
+    val palette = P
     Column(
-        modifier = modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(1.dp)
+        modifier = modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         Text(
             text = label,
             style = MonoTabularStyle,
-            color = ZincDim,
+            color = accent,
             fontSize = 7.sp,
-            letterSpacing = 0.9.sp
+            fontWeight = FontWeight.Black,
+            letterSpacing = 0.8.sp
         )
         Text(
             text = value,
             style = MonoTabularStyle,
-            color = PureWhite,
-            fontSize = 9.sp,
+            color = palette.ink,
+            fontSize = 8.8.sp,
             fontWeight = FontWeight.Black,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -839,17 +863,24 @@ private fun StatusCell(
 }
 
 @Composable
-private fun OvPill(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(
-        modifier = modifier
-            .background(if (selected) PureWhite else VoidBlack)
-            .border(1.dp, if (selected) PureWhite else HairlineStrong, RoundedCornerShape(RadiusBadge))
-            .clickable { onClick() }
-            .padding(vertical = 6.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(label, style = MonoTabularStyle, color = if (selected) VoidBlack else OffWhite, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
-    }
+private fun OvPill(
+    label: String,
+    selected: Boolean,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    PersonaTabChip(
+        label = label,
+        selected = selected,
+        activeColor = accentColor,
+        fontSize = 8.sp,
+        verticalPadding = 5.dp,
+        horizontalPadding = 3.dp,
+        slantDp = 4.dp,
+        modifier = modifier,
+        onClick = onClick
+    )
 }
 
 @Composable
@@ -866,17 +897,35 @@ private fun CartridgeSleeve(
     onDelete: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
+    val palette = P
+    val accentBar = when (item.id) {
+        "BREW00005" -> palette.primary
+        "BREW00001" -> palette.cyan
+        "BREW00002" -> palette.magenta
+        "BREW00003" -> palette.yellow
+        "BREW00004" -> Color(0xFF0A5CFF)
+        else -> palette.primary
+    }
+    val onAccentBar = if (accentBar == palette.yellow || accentBar == palette.cyan) palette.inkDark else Color.White
+
     Column(
         modifier = modifier
-            .background(SurfaceCard)
-            .border(1.dp, HairlineStrong, RoundedCornerShape(RadiusControl))
+            .drawBehind {
+                drawRect(
+                    color = accentBar,
+                    topLeft = Offset(3.5.dp.toPx(), 3.5.dp.toPx()),
+                    size = size
+                )
+            }
+            .background(palette.surface)
+            .border(1.8.dp, palette.ink)
             .clickable { onLaunch() }
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 10f)
-                .background(VoidBlack)
+                .background(palette.inkDark)
         ) {
             if (thumbBitmap != null) {
                 Image(
@@ -888,18 +937,21 @@ private fun CartridgeSleeve(
             } else {
                 CartridgeArt(item.id)
             }
+            // Top-left starburst / slanted badge
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(6.dp)
-                    .background(PureWhite)
-                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                    .padding(5.dp)
+                    .rotate(-3f)
+                    .background(if (item.isGameDir) palette.yellow else accentBar)
+                    .border(1.2.dp, palette.inkDark)
+                    .padding(horizontal = 5.dp, vertical = 1.5.dp)
             ) {
                 Text(
                     text = if (item.isGameDir) "PLAYABLE" else "%02d".format(indexNum),
                     style = MonoTabularStyle,
-                    color = VoidBlack,
-                    fontSize = 8.sp,
+                    color = if (item.isGameDir) palette.inkDark else onAccentBar,
+                    fontSize = 7.8.sp,
                     fontWeight = FontWeight.Black
                 )
             }
@@ -911,41 +963,41 @@ private fun CartridgeSleeve(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(21.dp)
-                        .background(if (hasCustomCfg) PureWhite else VoidBlack.copy(alpha = 0.85f))
-                        .border(1.dp, if (hasCustomCfg) PureWhite else HairlineStrong)
+                        .size(22.dp)
+                        .background(if (hasCustomCfg) palette.yellow else palette.inkDark.copy(alpha = 0.9f))
+                        .border(1.2.dp, if (hasCustomCfg) palette.inkDark else palette.ink)
                         .clickable { onConfig() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         GuntherIcons.Sliders,
                         contentDescription = "Per-title config",
-                        tint = if (hasCustomCfg) VoidBlack else OffWhite,
+                        tint = if (hasCustomCfg) palette.inkDark else palette.ink,
                         modifier = Modifier.size(12.dp)
                     )
                 }
                 if (onDelete != null) {
                     Box(
                         modifier = Modifier
-                            .size(21.dp)
-                            .background(VoidBlack.copy(alpha = 0.85f))
-                            .border(1.dp, HairlineStrong)
+                            .size(22.dp)
+                            .background(palette.danger)
+                            .border(1.2.dp, palette.ink)
                             .clickable { onDelete() },
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(GuntherIcons.Trash, contentDescription = "Remove", tint = OffWhite, modifier = Modifier.size(12.dp))
+                        Icon(GuntherIcons.Trash, contentDescription = "Remove", tint = Color.White, modifier = Modifier.size(12.dp))
                     }
                 }
             }
         }
 
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+        Box(Modifier.fillMaxWidth().height(2.dp).background(accentBar))
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 9.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -955,23 +1007,24 @@ private fun CartridgeSleeve(
                 Text(
                     text = item.id,
                     style = MonoTabularStyle,
-                    color = ZincDim,
-                    fontSize = 8.sp,
-                    letterSpacing = 0.8.sp
+                    color = if (accentBar == palette.primary && palette.preset == PersonaThemePreset.PHANTOM) palette.primaryBright else accentBar,
+                    fontSize = 7.8.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.6.sp
                 )
                 if ((meta?.playCount ?: 0) > 0) {
                     Text(
                         text = "x${meta?.playCount}",
                         style = MonoTabularStyle,
-                        color = OffWhite,
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.Bold
+                        color = palette.yellow,
+                        fontSize = 7.8.sp,
+                        fontWeight = FontWeight.Black
                     )
                 }
             }
             Text(
                 text = item.title,
-                color = PureWhite,
+                color = palette.ink,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Black,
                 maxLines = 1,
@@ -980,49 +1033,49 @@ private fun CartridgeSleeve(
             Text(
                 text = formatLastPlayed(meta?.lastPlayedMs ?: 0L) ?: item.tag,
                 style = MonoTabularStyle,
-                color = TextMuted,
-                fontSize = 8.5.sp,
+                color = palette.textMuted,
+                fontSize = 8.sp,
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1
             )
         }
 
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+        Box(Modifier.fillMaxWidth().height(1.5.dp).background(palette.inkDark))
 
-        Row(modifier = Modifier.fillMaxWidth().height(28.dp)) {
+        Row(modifier = Modifier.fillMaxWidth().height(30.dp)) {
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .background(PureWhite)
+                    .background(palette.ink)
                     .clickable { onLaunch() },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "BOOT ▸",
                     style = MonoTabularStyle,
-                    color = VoidBlack,
+                    color = palette.inkDark,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Black,
                     letterSpacing = 1.sp
                 )
             }
             if (hasAutoSave) {
-                Box(Modifier.width(1.dp).fillMaxHeight().background(VoidBlack))
+                Box(Modifier.width(1.5.dp).fillMaxHeight().background(palette.inkDark))
                 Box(
                     modifier = Modifier
                         .width(42.dp)
                         .fillMaxHeight()
-                        .background(SurfaceElevated)
+                        .background(palette.yellow)
                         .clickable { onResume() },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = "RS",
                         style = MonoTabularStyle,
-                        color = PureWhite,
+                        color = palette.inkDark,
                         fontSize = 8.5.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Black
                     )
                 }
             }

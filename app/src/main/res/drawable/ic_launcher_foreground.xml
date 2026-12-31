@@ -3,33 +3,44 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Gunther Project Valkyrie monochrome geometric silicon-die & V-prism mark -->
-    <!-- Outer hairline calibration ring -->
+    <!-- Gunther Project Valkyrie: Persona-cutout high-contrast geometric emblem -->
+    <!-- Hard offset black starburst comic silhouette shadow -->
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#52525B"
-        android:strokeWidth="1.4"
-        android:pathData="M54,18 A36,36 0 1,0 54,90 A36,36 0 1,0 54,18 Z" />
-    <!-- 4 cardinal registration ticks -->
+        android:fillColor="#060608"
+        android:pathData="M56.5,24 L62.5,33 L73,29 L73,40 L83.5,43.5 L77.5,52.5 L83.5,62 L73,66 L73,77 L62.5,73.5 L56.5,82.5 L50.5,73.5 L40,77 L40,66 L29.5,62 L35.5,52.5 L29.5,43.5 L40,40 L40,29 L50.5,33 Z" />
+    <!-- Outer crisp Stark White starburst crown -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M52.8,14 H55.2 V24 H52.8 Z M52.8,84 H55.2 V94 H52.8 Z M14,52.8 H24 V55.2 H14 Z M84,52.8 H94 V55.2 H84 Z" />
-    <!-- Chamfered octagonal silicon die frame -->
+        android:pathData="M54,22 L60,31 L70.5,27 L70.5,38 L81,41.5 L75,50.5 L81,60 L70.5,64 L70.5,75 L60,71.5 L54,80.5 L48,71.5 L37.5,75 L37.5,64 L27,60 L33,50.5 L27,41.5 L37.5,38 L37.5,27 L48,31 Z" />
+    <!-- Tilted chamfered octagonal Pitch Black silicon die -->
     <path
-        android:fillColor="#09090B"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="2.8"
-        android:pathData="M39,30 H69 L78,39 V69 L69,78 H39 L30,69 V39 Z" />
-    <!-- Corner diagonal micro-glints -->
+        android:fillColor="#060608"
+        android:strokeColor="#E60012"
+        android:strokeWidth="2.4"
+        android:pathData="M41,33 H67 L75,41 V67 L67,75 H41 L33,67 V41 Z" />
+    <!-- Electric Cyan & Acid Yellow sharp diagonal inner corner flashes -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M35.5,41.5 L42.5,35.5 H46 L35.5,46 Z" />
+    <path
+        android:fillColor="#FFE100"
+        android:pathData="M72.5,66.5 L65.5,72.5 H62 L72.5,62 Z" />
+    <!-- Hard Crimson offset shadow under V-Prism -->
+    <path
+        android:fillColor="#E60012"
+        android:pathData="M40.5,43.5 H49.5 L56.5,60.5 L63.5,43.5 H72.5 L59.5,71.5 H53.5 Z" />
+    <!-- Razor Stark White V-Prism Valkyrie core glyph -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M34,34 L38,34 L34,38 Z M74,74 L70,74 L74,70 Z" />
-    <!-- Bold V-Prism core glyph -->
+        android:pathData="M38,41.5 H47 L54,58.5 L61,41.5 H70 L57,69.5 H51 Z" />
+    <!-- Vivid Hot Magenta + Cyan + Yellow micro telemetry keystone bars inside V crown -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M36,41 H45.5 L54,59.5 L62.5,41 H72 L57.5,70 H50.5 Z" />
-    <!-- Inner telemetry keystone dot/bar -->
+        android:fillColor="#00E5FF"
+        android:pathData="M49.5,41.5 H52.2 V47.5 H49.5 Z" />
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M50.5,41 H57.5 V47.5 H50.5 Z" />
+        android:fillColor="#FFE100"
+        android:pathData="M52.7,41.5 H55.3 V49.5 H52.7 Z" />
+    <path
+        android:fillColor="#FF2E88"
+        android:pathData="M55.8,41.5 H58.5 V46.2 H55.8 Z" />
 </vector>
