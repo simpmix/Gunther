@@ -1451,6 +1451,11 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
         }
     }
 
+    if (swapchainExtent_.width == 0 || swapchainExtent_.height == 0) {
+        surfaceDirty_ = true;
+        return;
+    }
+
     const bool useOffscreen = offscreenHasContent_ && offscreenColorImage_ != VK_NULL_HANDLE &&
                               offscreenW_ > 0 && offscreenH_ > 0;
     if (!useOffscreen && (!ensureSourceImage(width, height) || !stagingMapped_)) {
@@ -1585,11 +1590,6 @@ void VulkanRenderer::presentFrame(const u8* rgba, u32 width, u32 height) {
         barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         vkCmdPipelineBarrier(commandBuffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
-    }
-
-    if (swapchainExtent_.width == 0 || swapchainExtent_.height == 0) {
-        surfaceDirty_ = true;
-        return;
     }
 
     VkClearColorValue clearCol = {{0.0f, 0.0f, 0.0f, 1.0f}};
