@@ -431,6 +431,49 @@ object LibraryStore {
     }
 }
 
+data class PreloadStatus(
+    val running: Boolean = false,
+    val done: Boolean = false,
+    val phase: String = "CACHE",
+    val detail: String = "Initializing shader bank...",
+    val progress: Float = 0f,
+    val shadersCached: Int = 0,
+    val shadersCompiled: Int = 0,
+    val pipelinesWarmed: Int = 0,
+    val elapsedMs: Long = 0L
+) {
+    val phaseIndex: Int
+        get() = when (phase.uppercase()) {
+            "CACHE" -> 0
+            "SPIRV" -> 1
+            "VULKAN" -> 2
+            "READY" -> 3
+            else -> if (done) 3 else 0
+        }
+
+    companion object {
+        fun fromJson(raw: String): PreloadStatus {
+            if (raw.isBlank()) return PreloadStatus()
+            return try {
+                val o = JSONObject(raw)
+                PreloadStatus(
+                    running = o.optBoolean("running", false),
+                    done = o.optBoolean("done", false),
+                    phase = o.optString("phase", "CACHE").ifBlank { "CACHE" },
+                    detail = o.optString("detail", ""),
+                    progress = o.optDouble("progress", 0.0).toFloat().coerceIn(0f, 1f),
+                    shadersCached = o.optInt("shadersCached", 0),
+                    shadersCompiled = o.optInt("shadersCompiled", 0),
+                    pipelinesWarmed = o.optInt("pipelinesWarmed", 0),
+                    elapsedMs = o.optLong("elapsedMs", 0L)
+                )
+            } catch (_: Exception) {
+                PreloadStatus()
+            }
+        }
+    }
+}
+
 data class EmulatorSettings(
     val renderWidth: Int = 480,
     val renderHeight: Int = 270,
@@ -441,6 +484,7 @@ data class EmulatorSettings(
     val touchOpacity: Float = 0.72f,
     val hapticsEnabled: Boolean = true,
     val uiSfxEnabled: Boolean = true,
+    val ambientMotionEnabled: Boolean = true,
     val showTouchControls: Boolean = true,
     val filterLinear: Boolean = true,
     val rewindEnabled: Boolean = true,
@@ -456,7 +500,7 @@ data class EmulatorSettings(
     val compactHud: Boolean = false,
     val crtScanlines: Boolean = false,
     val orientationMode: Int = 0, // 0=AUTO_LANDSCAPE, 1=LOCK_PORTRAIT, 2=SYSTEM_FREE
-    val personaTheme: Int = 0, // 0=PHANTOM (P5), 1=VELVET (P3), 2=MIDNIGHT (P4)
+    val personaTheme: Int = 0, // 0=PHANTOM, 1=VELVET, 2=MIDNIGHT, 3=MORIOH, 4=STARLIGHT
     val userName: String = "GuntherPlayer"
 )
 
@@ -544,6 +588,7 @@ object SettingsStore {
             touchOpacity = p.getFloat("touchOpacity", 0.72f),
             hapticsEnabled = p.getBoolean("hapticsEnabled", true),
             uiSfxEnabled = p.getBoolean("uiSfxEnabled", true),
+            ambientMotionEnabled = p.getBoolean("ambientMotionEnabled", true),
             showTouchControls = p.getBoolean("showTouchControls", true),
             filterLinear = p.getBoolean("filterLinear", true),
             rewindEnabled = p.getBoolean("rewindEnabled", true),
@@ -559,7 +604,7 @@ object SettingsStore {
             compactHud = p.getBoolean("compactHud", false),
             crtScanlines = p.getBoolean("crtScanlines", false),
             orientationMode = p.getInt("orientationMode", 0),
-            personaTheme = p.getInt("personaTheme", 0).coerceIn(0, 2),
+            personaTheme = p.getInt("personaTheme", 0).coerceIn(0, 4),
             userName = p.getString("userName", "GuntherPlayer") ?: "GuntherPlayer"
         )
     }
@@ -575,6 +620,7 @@ object SettingsStore {
             .putFloat("touchOpacity", s.touchOpacity)
             .putBoolean("hapticsEnabled", s.hapticsEnabled)
             .putBoolean("uiSfxEnabled", s.uiSfxEnabled)
+            .putBoolean("ambientMotionEnabled", s.ambientMotionEnabled)
             .putBoolean("showTouchControls", s.showTouchControls)
             .putBoolean("filterLinear", s.filterLinear)
             .putBoolean("rewindEnabled", s.rewindEnabled)
@@ -590,7 +636,7 @@ object SettingsStore {
             .putBoolean("compactHud", s.compactHud)
             .putBoolean("crtScanlines", s.crtScanlines)
             .putInt("orientationMode", s.orientationMode)
-            .putInt("personaTheme", s.personaTheme.coerceIn(0, 2))
+            .putInt("personaTheme", s.personaTheme.coerceIn(0, 4))
             .putString("userName", s.userName)
             .apply()
     }

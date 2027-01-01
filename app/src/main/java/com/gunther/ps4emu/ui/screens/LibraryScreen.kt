@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.HomebrewTitle
+import com.gunther.ps4emu.native.PreloadStatus
 import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.TitleConfigStore
 import com.gunther.ps4emu.native.TitleMeta
@@ -54,13 +55,18 @@ import com.gunther.ps4emu.native.TitleOverride
 import com.gunther.ps4emu.native.ValkyrieCaps
 import com.gunther.ps4emu.ui.audio.LocalUiSfx
 import com.gunther.ps4emu.ui.audio.SfxType
+import com.gunther.ps4emu.ui.components.AmbientGlyphDrift
 import com.gunther.ps4emu.ui.components.CartridgeArt
+import com.gunther.ps4emu.ui.components.DiagonalSpeedLinesOverlay
+import com.gunther.ps4emu.ui.components.EditorialCheckerRibbon
+import com.gunther.ps4emu.ui.components.SystemPulseStrip
 import com.gunther.ps4emu.ui.components.ValkyrieEmblem
 import com.gunther.ps4emu.ui.components.ValkyrieReadouts
 import com.gunther.ps4emu.ui.components.ValkyrieState
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -76,26 +82,49 @@ fun LibraryScreen(
     titles: List<HomebrewTitle>,
     titleMeta: Map<String, TitleMeta>,
     caps: ValkyrieCaps,
+    preloadStatus: PreloadStatus = PreloadStatus(),
     connectedGamepads: Int,
     resumeVersion: Int,
+    ambientMotionEnabled: Boolean = true,
+    themeBurstKey: Int = 0,
     onLaunchTitle: (HomebrewTitle, Boolean) -> Unit,
     onDeleteUserTitle: (HomebrewTitle) -> Unit,
     onImportBinary: () -> Unit,
     onImportGameFolder: () -> Unit,
     onInspectSamplePkg: () -> Unit,
+    onOpenLab: () -> Unit = {},
+    onRewarmShaders: () -> Unit = {},
     onCycleTheme: () -> Unit = {}
 ) {
     val palette = P
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val sfx = LocalUiSfx.current
+    val uiScope = rememberCoroutineScope()
     var selectedFilter by remember { mutableStateOf("ALL") }
     var searchQuery by remember { mutableStateOf("") }
     var sortMode by remember { mutableStateOf(DeckSort.ORDER) }
     var quipIndex by remember { mutableIntStateOf(0) }
+    var flareKey by remember { mutableIntStateOf(0) }
     var configTarget by remember { mutableStateOf<HomebrewTitle?>(null) }
     var configVersion by remember { mutableIntStateOf(0) }
     val filters = listOf("ALL", "GAME", "PM4", "VIDEO", "DIAG", "USER")
+
+    LaunchedEffect(themeBurstKey) {
+        if (themeBurstKey > 0) flareKey++
+    }
+
+    fun launchWithBurst(item: HomebrewTitle, resume: Boolean) {
+        flareKey++
+        if (ambientMotionEnabled) {
+            uiScope.launch {
+                delay(110)
+                onLaunchTitle(item, resume)
+            }
+        } else {
+            onLaunchTitle(item, resume)
+        }
+    }
     val archBadge = remember {
         try {
             val line = EmulatorBridge.nativeGetArchInfo().lineSequence().firstOrNull().orEmpty()
@@ -156,11 +185,22 @@ fun LibraryScreen(
         thumbs = decodedMap
     }
 
-    val quickResumeTitle = remember(titles, autoSaves, titleMeta) {
+    val spotlightTitle = remember(titles, autoSaves, titleMeta) {
         titles
-            .filter { autoSaves.contains(it.title) }
+            .filter { (titleMeta[it.title]?.lastPlayedMs ?: 0L) > 0L }
             .maxByOrNull { titleMeta[it.title]?.lastPlayedMs ?: 0L }
+            ?: titles.firstOrNull { it.id == "BREW00005" }
+            ?: titles.firstOrNull()
     }
+    val spotlightHasAutoSave = spotlightTitle != null && autoSaves.contains(spotlightTitle.title)
+    val spotlightIsRecent = spotlightTitle != null && (titleMeta[spotlightTitle.title]?.lastPlayedMs ?: 0L) > 0L
+
+    val borderPulse by ledAnim.animateFloat(
+        initialValue = 0.42f,
+        targetValue = 0.96f,
+        animationSpec = infiniteRepeatable(tween(1900, easing = LinearEasing), RepeatMode.Reverse),
+        label = "hero_pulse"
+    )
 
     val rows = remember(visibleTitles) { visibleTitles.chunked(2) }
 
@@ -171,6 +211,19 @@ fun LibraryScreen(
     ) {
         PersonaBackdrop()
 
+        AmbientGlyphDrift(
+            enabled = ambientMotionEnabled,
+            burstKey = flareKey,
+            burstColor = palette.primaryBright
+        )
+
+        DiagonalSpeedLinesOverlay(
+            triggerKey = flareKey,
+            enabled = ambientMotionEnabled,
+            lineColor = palette.primaryBright,
+            secondaryColor = palette.yellow
+        )
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -178,7 +231,7 @@ fun LibraryScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp)
         ) {
-            // Refined Hero Masthead with 1-tap Theme Cycle Pill & crisp Valkyrie frame
+            // Refined Hero Masthead with editorial checker trim, 5-theme cycle pill & interactive crest
             item {
                 PersonaPanel(
                     containerColor = palette.surface.copy(alpha = 0.96f),
@@ -189,10 +242,15 @@ fun LibraryScreen(
                     borderWidth = 1.dp,
                     contentPadding = PaddingValues(0.dp)
                 ) {
+                    EditorialCheckerRibbon(
+                        height = 4.dp,
+                        primaryColor = palette.primary,
+                        accentColor = palette.yellow
+                    )
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 12.dp),
+                            .padding(start = 14.dp, top = 11.dp, bottom = 11.dp, end = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -217,10 +275,13 @@ fun LibraryScreen(
                                         .background(palette.cyan)
                                 )
                                 Spacer(Modifier.weight(1f))
-                                // 1-tap Theme Cycle Pill
+                                // 1-tap Theme Cycle Pill (cycles PHM / VLV / MDN / MRH / STR)
                                 ThemeCyclePill(
                                     preset = palette.preset,
-                                    onClick = onCycleTheme
+                                    onClick = {
+                                        flareKey++
+                                        onCycleTheme()
+                                    }
                                 )
                             }
                             Spacer(Modifier.height(8.dp))
@@ -231,10 +292,10 @@ fun LibraryScreen(
                             )
                             Spacer(Modifier.height(5.dp))
                             Text(
-                                text = "ORBIS ENGINE  ·  A64 JIT + VULKAN",
+                                text = "${palette.preset.tagline}  ·  A64 JIT + VULKAN",
                                 style = MonoTabularStyle,
                                 color = palette.textDim,
-                                fontSize = 8.sp,
+                                fontSize = 7.9.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = 0.9.sp
                             )
@@ -249,6 +310,7 @@ fun LibraryScreen(
                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         sfx?.play(SfxType.TAP)
                                         quipIndex++
+                                        flareKey++
                                     }
                                     .padding(horizontal = 9.dp, vertical = 5.dp)
                             ) {
@@ -268,7 +330,7 @@ fun LibraryScreen(
 
                         Box(
                             modifier = Modifier
-                                .size(90.dp)
+                                .size(92.dp)
                                 .background(palette.inkDark)
                                 .border(1.dp, palette.border),
                             contentAlignment = Alignment.Center
@@ -276,11 +338,10 @@ fun LibraryScreen(
                             CornerRegistrationTicks(color = palette.primary.copy(alpha = 0.65f), armDp = 6f, strokeDp = 1.4f)
                             ValkyrieEmblem(
                                 state = ValkyrieState.IDLE,
-                                size = 80.dp,
+                                size = 82.dp,
                                 onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    sfx?.play(SfxType.TAP)
                                     quipIndex++
+                                    flareKey++
                                 }
                             )
                         }
@@ -351,7 +412,7 @@ fun LibraryScreen(
                             Text(
                                 text = if (connectedGamepads > 0) "PAD ×$connectedGamepads" else "LIVE v7.3",
                                 style = MonoTabularStyle,
-                                color = if (connectedGamepads > 0) palette.inkDark else palette.onPrimary,
+                                color = palette.onAccent(if (connectedGamepads > 0) palette.yellow else palette.primary),
                                 fontSize = 7.6.sp,
                                 fontWeight = FontWeight.Black
                             )
@@ -360,84 +421,36 @@ fun LibraryScreen(
                 }
             }
 
-            // Sleek Continue Auto-Save Banner
-            if (quickResumeTitle != null) {
-                item {
-                    val qrThumb = thumbs[quickResumeTitle.title]
-                    val qrInteraction = remember { MutableInteractionSource() }
-                    val qrPressed by qrInteraction.collectIsPressedAsState()
-                    val qrScale by animateFloatAsState(
-                        targetValue = if (qrPressed) 0.98f else 1f,
-                        animationSpec = MotionTokens.detentSpring(),
-                        label = "qr_scale"
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .graphicsLayer { scaleX = qrScale; scaleY = qrScale }
-                            .background(palette.surfaceElevated)
-                            .border(1.dp, palette.yellow.copy(alpha = 0.65f))
-                            .clickable(interactionSource = qrInteraction, indication = null) {
-                                onLaunchTitle(quickResumeTitle, true)
-                            },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(Modifier.width(3.dp).height(56.dp).background(palette.yellow))
-                        Spacer(Modifier.width(10.dp))
-                        Box(
-                            modifier = Modifier
-                                .size(width = 60.dp, height = 38.dp)
-                                .background(palette.inkDark)
-                                .border(1.dp, palette.border),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (qrThumb != null) {
-                                Image(
-                                    bitmap = qrThumb,
-                                    contentDescription = null,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop
-                                )
-                            } else {
-                                CartridgeArt(quickResumeTitle.id)
-                            }
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "CONTINUE  ·  AUTO-SAVE",
-                                style = MonoTabularStyle,
-                                color = palette.yellow,
-                                fontSize = 7.6.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.9.sp
-                            )
-                            Text(
-                                text = quickResumeTitle.title,
-                                color = palette.ink,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Black,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .padding(end = 10.dp)
-                                .clip(SlantRectShape(3.5.dp))
-                                .background(palette.yellow)
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = "RESUME ▸",
-                                style = MonoTabularStyle,
-                                color = palette.inkDark,
-                                fontSize = 8.4.sp,
-                                fontWeight = FontWeight.Black,
-                                letterSpacing = 0.7.sp
-                            )
-                        }
+            // Live Mini System Pulse Strip (waveform + preload shader counter + tap to LAB / re-warm)
+            item {
+                SystemPulseStrip(
+                    preload = preloadStatus,
+                    shaderCacheCount = caps.vkShaderCache,
+                    pipelineCount = caps.vkPipelines + caps.vkComputePipelines,
+                    ambientMotionEnabled = ambientMotionEnabled,
+                    onOpenLab = onOpenLab,
+                    onRewarm = {
+                        flareKey++
+                        sfx?.play(SfxType.TAP)
+                        onRewarmShaders()
                     }
+                )
+            }
+
+            // Interactive Hero Spotlight / Last-Played Card
+            if (spotlightTitle != null) {
+                item {
+                    HeroSpotlightCard(
+                        item = spotlightTitle,
+                        meta = titleMeta[spotlightTitle.title],
+                        thumbBitmap = thumbs[spotlightTitle.title],
+                        hasAutoSave = spotlightHasAutoSave,
+                        isRecent = spotlightIsRecent,
+                        caps = caps,
+                        borderPulse = if (ambientMotionEnabled) borderPulse else 0.72f,
+                        onPlay = { launchWithBurst(spotlightTitle, false) },
+                        onResume = { launchWithBurst(spotlightTitle, true) }
+                    )
                 }
             }
 
@@ -634,8 +647,8 @@ fun LibraryScreen(
                                 hasAutoSave = autoSaves.contains(item.title),
                                 hasCustomCfg = hasCustomCfg,
                                 thumbBitmap = thumbs[item.title],
-                                onLaunch = { onLaunchTitle(item, false) },
-                                onResume = { onLaunchTitle(item, true) },
+                                onLaunch = { launchWithBurst(item, false) },
+                                onResume = { launchWithBurst(item, true) },
                                 onConfig = {
                                     sfx?.play(SfxType.TAP)
                                     configTarget = item
@@ -703,6 +716,163 @@ fun LibraryScreen(
                 configVersion++
             }
         )
+    }
+}
+
+@Composable
+private fun HeroSpotlightCard(
+    item: HomebrewTitle,
+    meta: TitleMeta?,
+    thumbBitmap: ImageBitmap?,
+    hasAutoSave: Boolean,
+    isRecent: Boolean,
+    caps: ValkyrieCaps,
+    borderPulse: Float,
+    onPlay: () -> Unit,
+    onResume: () -> Unit
+) {
+    val palette = P
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.985f else 1f,
+        animationSpec = MotionTokens.detentSpring(),
+        label = "spot_scale"
+    )
+    val accent = if (hasAutoSave) palette.yellow else palette.primary
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .background(palette.surfaceElevated.copy(alpha = 0.95f))
+            .border(1.dp, accent.copy(alpha = borderPulse))
+            .clickable(interactionSource = interaction, indication = null) {
+                if (hasAutoSave) onResume() else onPlay()
+            }
+    ) {
+        EditorialCheckerRibbon(
+            height = 4.dp,
+            primaryColor = accent,
+            accentColor = palette.cyan
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Wide CartridgeArt / live saved thumbnail showcase
+            Box(
+                modifier = Modifier
+                    .width(116.dp)
+                    .aspectRatio(16f / 10f)
+                    .background(palette.inkDark)
+                    .border(1.dp, palette.borderStrong)
+            ) {
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                } else {
+                    CartridgeArt(item.id)
+                }
+                CornerRegistrationTicks(color = accent.copy(alpha = 0.72f), armDp = 6f, strokeDp = 1.3f)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                        .clip(SlantRectShape(2.dp))
+                        .background(accent)
+                        .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                ) {
+                    Text(
+                        text = if (hasAutoSave) "CONTINUE" else if (isRecent) "LAST PLAYED" else "SPOTLIGHT",
+                        style = MonoTabularStyle,
+                        color = palette.onAccent(accent),
+                        fontSize = 6.6.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.5.sp
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = item.id,
+                        style = MonoTabularStyle,
+                        color = accent,
+                        fontSize = 7.4.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.7.sp
+                    )
+                    Text(
+                        text = "·  ${if (caps.jitNative) "A64 JIT" else "IR"}  ·  ${caps.vkShaderCache} SHD",
+                        style = MonoTabularStyle,
+                        color = palette.cyan,
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = item.title,
+                    color = palette.ink,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Black,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = formatLastPlayed(meta?.lastPlayedMs ?: 0L) ?: item.subtitle,
+                    style = MonoTabularStyle,
+                    color = palette.textMuted,
+                    fontSize = 7.8.sp,
+                    lineHeight = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PersonaActionButton(
+                        label = if (hasAutoSave) "RESUME ▸" else "PLAY ▸",
+                        backgroundColor = accent,
+                        contentColor = palette.onAccent(accent),
+                        borderColor = accent,
+                        slantDp = 3.dp,
+                        fontSize = 8.2.sp,
+                        verticalPadding = 5.dp,
+                        horizontalPadding = 10.dp,
+                        onClick = { if (hasAutoSave) onResume() else onPlay() }
+                    )
+                    if (hasAutoSave) {
+                        PersonaActionButton(
+                            label = "BOOT",
+                            backgroundColor = palette.inkDark,
+                            contentColor = palette.ink,
+                            borderColor = palette.borderStrong,
+                            slantDp = 3.dp,
+                            fontSize = 8.sp,
+                            verticalPadding = 5.dp,
+                            horizontalPadding = 8.dp,
+                            onClick = onPlay
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1019,7 +1189,7 @@ private fun CartridgeSleeve(
         "BREW00004" -> Color(0xFF256BFF)
         else -> palette.primary
     }
-    val onAccentBar = if (accentBar == palette.yellow || accentBar == palette.cyan) palette.inkDark else Color.White
+    val onAccentBar = palette.onAccent(accentBar)
 
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()

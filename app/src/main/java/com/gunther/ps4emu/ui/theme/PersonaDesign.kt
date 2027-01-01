@@ -224,6 +224,61 @@ fun PersonaBackdrop(modifier: Modifier = Modifier) {
                 }
                 drawLine(palette.cyan.copy(alpha = 0.08f), Offset(w * 0.48f, h * 0.24f), Offset(w, h * 0.08f), 1.2f * density)
             }
+
+            PersonaThemePreset.MORIOH -> {
+                // Editorial haute-couture tilted diamond lattice framing the upper-right sky
+                val dcx = w * 0.88f
+                val dcy = h * 0.14f
+                for (ring in 1..3) {
+                    val rad = w * (0.14f + ring * 0.13f)
+                    val diamond = Path().apply {
+                        moveTo(dcx, dcy - rad)
+                        lineTo(dcx + rad, dcy)
+                        lineTo(dcx, dcy + rad)
+                        lineTo(dcx - rad, dcy)
+                        close()
+                    }
+                    drawPath(
+                        diamond,
+                        color = (if (ring == 2) palette.yellow else palette.primary).copy(alpha = if (ring == 1) 0.09f else 0.055f),
+                        style = Stroke(width = (if (ring == 1) 2.2f else 1.2f) * density)
+                    )
+                }
+                // Crisp mint diagonal editorial hairline
+                drawLine(palette.cyan.copy(alpha = 0.09f), Offset(w * 0.50f, 0f), Offset(w * 0.18f, h * 0.48f), 1.3f * density)
+                drawLine(palette.magenta.copy(alpha = 0.07f), Offset(w * 0.54f, 0f), Offset(w * 0.22f, h * 0.48f), 0.9f * density)
+            }
+
+            PersonaThemePreset.STARLIGHT -> {
+                // Tarot-compass radial star geometry with crisp emerald/magenta razor axes
+                val scx = w * 0.90f
+                val scy = h * 0.13f
+                val rOuter = w * 0.42f
+                drawCircle(
+                    color = palette.primary.copy(alpha = 0.065f),
+                    radius = rOuter,
+                    center = Offset(scx, scy),
+                    style = Stroke(width = 1.4f * density)
+                )
+                drawCircle(
+                    color = palette.yellow.copy(alpha = 0.06f),
+                    radius = rOuter * 0.68f,
+                    center = Offset(scx, scy),
+                    style = Stroke(width = 1.0f * density)
+                )
+                val star = Path().apply {
+                    for (i in 0 until 8) {
+                        val ang = -PI / 2.0 + i * (PI / 4.0)
+                        val rad = if (i % 2 == 0) rOuter * 0.94f else rOuter * 0.30f
+                        val px = scx + cos(ang).toFloat() * rad
+                        val py = scy + sin(ang).toFloat() * rad
+                        if (i == 0) moveTo(px, py) else lineTo(px, py)
+                    }
+                    close()
+                }
+                drawPath(star, palette.primary.copy(alpha = 0.05f))
+                drawPath(star, palette.magenta.copy(alpha = 0.065f), style = Stroke(width = 1f * density))
+            }
         }
 
         // Whisper-light corner halftone dots (zero interference behind main content)
@@ -392,7 +447,7 @@ fun PersonaRibbonHeader(
 ) {
     val palette = P
     val accent = if (accentColor == Color.Unspecified) palette.primary else accentColor
-    val onAccent = if (accent == palette.yellow || accent == palette.cyan || accent == palette.ink) palette.inkDark else palette.onPrimary
+    val onAccent = palette.onAccent(accent)
     val pipShape = remember { SlantRectShape(3.dp) }
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -579,9 +634,7 @@ fun PersonaTabChip(
 ) {
     val palette = P
     val actBg = if (activeColor == Color.Unspecified) palette.primary else activeColor
-    val actFg = if (activeTextColor == Color.Unspecified) {
-        if (actBg == palette.yellow || actBg == palette.cyan || actBg == palette.ink) palette.inkDark else palette.onPrimary
-    } else activeTextColor
+    val actFg = if (activeTextColor == Color.Unspecified) palette.onAccent(actBg) else activeTextColor
     val inBg = if (inactiveColor == Color.Unspecified) palette.surfaceElevated.copy(alpha = 0.78f) else inactiveColor
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()

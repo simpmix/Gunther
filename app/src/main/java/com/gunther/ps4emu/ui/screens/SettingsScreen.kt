@@ -36,9 +36,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.EmulatorSettings
+import com.gunther.ps4emu.native.PreloadStatus
 import com.gunther.ps4emu.native.ValkyrieCaps
 import com.gunther.ps4emu.ui.audio.LocalUiSfx
 import com.gunther.ps4emu.ui.audio.SfxType
+import com.gunther.ps4emu.ui.components.EditorialCheckerRibbon
+import com.gunther.ps4emu.ui.components.ShaderPreloadCard
 import com.gunther.ps4emu.ui.components.ValkyrieEmblem
 import com.gunther.ps4emu.ui.components.ValkyrieState
 import com.gunther.ps4emu.ui.theme.*
@@ -51,8 +54,10 @@ import kotlinx.coroutines.withContext
 fun SettingsScreen(
     settings: EmulatorSettings,
     caps: ValkyrieCaps,
+    preloadStatus: PreloadStatus = PreloadStatus(),
     thermalScale: Float,
     connectedGamepadNames: List<String>,
+    onRewarmShaders: () -> Unit = {},
     onUpdateSettings: (EmulatorSettings) -> Unit
 ) {
     val palette = P
@@ -170,8 +175,13 @@ fun SettingsScreen(
                 }
             }
 
-            // 00 // LIVE PERSONA THEME SWITCHER
-            HardwareSection("00", "PERSONA THEME", palette.primary) {
+            // 00 // LIVE THEME PALETTE SWITCHER (5 haute-couture presets)
+            HardwareSection("00", "THEME PALETTE", palette.primary) {
+                EditorialCheckerRibbon(
+                    height = 4.dp,
+                    primaryColor = palette.primary,
+                    accentColor = palette.yellow
+                )
                 Text(
                     text = "LIVE PALETTE — SMOOTH CROSS-FADE, AUTO-SAVED",
                     style = MonoTabularStyle,
@@ -180,66 +190,78 @@ fun SettingsScreen(
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.7.sp
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    PersonaThemePreset.entries.forEach { preset ->
-                        val preview = personaPaletteFor(preset.id)
-                        val selected = settings.personaTheme == preset.id
-                        val interaction = remember { MutableInteractionSource() }
-                        val pressed by interaction.collectIsPressedAsState()
-                        val scale by animateFloatAsState(
-                            targetValue = if (pressed) 0.95f else 1f,
-                            animationSpec = MotionTokens.detentSpring(),
-                            label = "thm_scale"
-                        )
-                        val bdr by animateColorAsState(
-                            targetValue = if (selected) preview.primary else preview.border,
-                            animationSpec = tween(MotionTokens.FAST_MS),
-                            label = "thm_bdr"
-                        )
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .graphicsLayer { scaleX = scale; scaleY = scale }
-                                .background(preview.bg)
-                                .border(width = if (selected) 1.5.dp else 1.dp, color = bdr)
-                                .clickable(interactionSource = interaction, indication = null) {
-                                    if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    sfx?.play(SfxType.THEME)
-                                    onUpdateSettings(settings.copy(personaTheme = preset.id))
-                                    notice = preset.displayName
-                                }
-                                .padding(9.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
+                val themeRows = remember { PersonaThemePreset.entries.chunked(3) }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    themeRows.forEach { rowPresets ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().height(8.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Box(Modifier.weight(1.4f).fillMaxHeight().clip(SlantRectShape(2.dp)).background(preview.primary))
-                                Box(Modifier.weight(1f).fillMaxHeight().clip(SlantRectShape(2.dp)).background(preview.cyan))
-                                Box(Modifier.weight(1f).fillMaxHeight().clip(SlantRectShape(2.dp)).background(preview.yellow))
+                            rowPresets.forEach { preset ->
+                                val preview = personaPaletteFor(preset.id)
+                                val selected = settings.personaTheme == preset.id
+                                val interaction = remember { MutableInteractionSource() }
+                                val pressed by interaction.collectIsPressedAsState()
+                                val scale by animateFloatAsState(
+                                    targetValue = if (pressed) 0.95f else 1f,
+                                    animationSpec = MotionTokens.detentSpring(),
+                                    label = "thm_scale_${preset.id}"
+                                )
+                                val bdr by animateColorAsState(
+                                    targetValue = if (selected) preview.primary else preview.border,
+                                    animationSpec = tween(MotionTokens.FAST_MS),
+                                    label = "thm_bdr_${preset.id}"
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .graphicsLayer { scaleX = scale; scaleY = scale }
+                                        .background(preview.bg)
+                                        .border(width = if (selected) 1.5.dp else 1.dp, color = bdr)
+                                        .clickable(interactionSource = interaction, indication = null) {
+                                            if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            sfx?.play(SfxType.THEME)
+                                            onUpdateSettings(settings.copy(personaTheme = preset.id))
+                                            notice = preset.displayName
+                                        }
+                                        .padding(9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().height(8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Box(Modifier.weight(1.4f).fillMaxHeight().clip(SlantRectShape(2.dp)).background(preview.primary))
+                                        Box(Modifier.weight(1f).fillMaxHeight().clip(SlantRectShape(2.dp)).background(preview.cyan))
+                                        Box(Modifier.weight(1f).fillMaxHeight().clip(SlantRectShape(2.dp)).background(preview.yellow))
+                                    }
+                                    Text(
+                                        text = preset.displayName,
+                                        style = MonoTabularStyle,
+                                        color = if (selected) preview.ink else preview.textMuted,
+                                        fontSize = 8.4.sp,
+                                        fontWeight = FontWeight.Black,
+                                        letterSpacing = 0.5.sp,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = if (selected) "${preset.code}  ·  ON" else "${preset.code}  ·  ${preset.tagline.substringBefore(' ')}",
+                                        style = MonoTabularStyle,
+                                        color = if (selected) preview.primaryBright else preview.textDim,
+                                        fontSize = 7.1.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
                             }
-                            Text(
-                                text = preset.displayName,
-                                style = MonoTabularStyle,
-                                color = if (selected) preview.ink else preview.textMuted,
-                                fontSize = 8.6.sp,
-                                fontWeight = FontWeight.Black,
-                                letterSpacing = 0.6.sp
-                            )
-                            Text(
-                                text = if (selected) "${preset.code}  ·  ON" else preset.code,
-                                style = MonoTabularStyle,
-                                color = if (selected) preview.primaryBright else preview.textDim,
-                                fontSize = 7.4.sp,
-                                fontWeight = FontWeight.Bold
-                            )
                         }
                     }
+                }
+                SettingToggleRow("Ambient Glyphs & Speed-Lines", settings.ambientMotionEnabled, palette.primary) {
+                    playToggle(it)
+                    onUpdateSettings(settings.copy(ambientMotionEnabled = it))
+                    notice = if (it) "MOTION ON" else "CALM MODE"
                 }
             }
 
@@ -515,6 +537,14 @@ fun SettingsScreen(
                         )
                     }
                 }
+                ShaderPreloadCard(
+                    preload = preloadStatus,
+                    onRewarm = {
+                        sfx?.play(SfxType.TAP)
+                        onRewarmShaders()
+                        notice = "PRELOAD"
+                    }
+                )
                 PersonaActionButton(
                     label = "CLEAR SHADER + PIPELINE CACHE",
                     backgroundColor = palette.surfaceElevated,
@@ -702,7 +732,7 @@ private fun SettingToggleRow(
     onCheckedChange: (Boolean) -> Unit
 ) {
     val palette = P
-    val thumbOn = if (accent == palette.yellow || accent == palette.cyan || accent == palette.ink) palette.inkDark else palette.onPrimary
+    val thumbOn = palette.onAccent(accent)
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,

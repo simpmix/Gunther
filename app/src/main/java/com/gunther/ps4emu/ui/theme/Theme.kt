@@ -16,15 +16,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 
 /**
- * Three handcrafted live Persona-inspired high-contrast palettes:
- * - PHANTOM (P5): Refined Crimson, Obsidian Ink, Crisp Off-White, Cyan, Warm Gold, Rose-Magenta
- * - VELVET (P3): Deep Cobalt, Midnight Slate, Crisp White, Aqua Cyan, Signal Gold
- * - MIDNIGHT (P4): Warm Signal Gold, Espresso Ink, Crisp White, Neon Crimson, Electric Teal
+ * Five handcrafted live Gunther editorial palettes:
+ * - PHANTOM (PHM): Refined Crimson, Obsidian Ink, Stark White, Cyan, Signal Gold
+ * - VELVET (VLV): Deep Cobalt, Midnight Slate, Crisp White, Aqua Cyan, Gold
+ * - MIDNIGHT (MDN): Signal Yellow, Espresso Ink, Crisp White, Crimson, Teal
+ * - MORIOH (MRH): Royal Violet, Sun Gold, Mint Teal, Deep Aubergine Ink, Hot Rose
+ * - STARLIGHT (STR): Stand Emerald, Star Magenta, Tarot Gold, Obsidian Teal, Stark White
  */
 enum class PersonaThemePreset(
     val id: Int,
@@ -32,9 +35,11 @@ enum class PersonaThemePreset(
     val code: String,
     val tagline: String
 ) {
-    PHANTOM(0, "PHANTOM", "P5", "CRIMSON EDGE"),
-    VELVET(1, "VELVET", "P3", "COBALT ARC"),
-    MIDNIGHT(2, "MIDNIGHT", "P4", "TV SIGNAL");
+    PHANTOM(0, "PHANTOM", "PHM", "CRIMSON EDGE"),
+    VELVET(1, "VELVET", "VLV", "COBALT ARC"),
+    MIDNIGHT(2, "MIDNIGHT", "MDN", "TV SIGNAL"),
+    MORIOH(3, "MORIOH", "MRH", "ROYAL POP"),
+    STARLIGHT(4, "STARLIGHT", "STR", "EMERALD TAROT");
 
     companion object {
         fun fromId(id: Int): PersonaThemePreset = entries.firstOrNull { it.id == id } ?: PHANTOM
@@ -64,7 +69,11 @@ data class PersonaPalette(
     val slashSecondary: Color,
     val halftoneColor: Color,
     val shadowColor: Color
-)
+) {
+    /** High-contrast foreground ink for any accent pill, badge, or active tab background. */
+    fun onAccent(accent: Color): Color =
+        if (accent.luminance() > 0.44f) inkDark else Color.White
+}
 
 val PhantomPalette = PersonaPalette(
     preset = PersonaThemePreset.PHANTOM,
@@ -138,10 +147,60 @@ val MidnightPalette = PersonaPalette(
     shadowColor = Color(0xFF030201)
 )
 
+val MoriohPalette = PersonaPalette(
+    preset = PersonaThemePreset.MORIOH,
+    primary = Color(0xFF9B3CFF),
+    primaryBright = Color(0xFFB970FF),
+    onPrimary = Color(0xFFFFFFFF),
+    bg = Color(0xFF090612),
+    surface = Color(0xFF130D24),
+    surfaceElevated = Color(0xFF1E1536),
+    ink = Color(0xFFFFFFFF),
+    inkDark = Color(0xFF090612),
+    textMuted = Color(0xFFC8BCE3),
+    textDim = Color(0xFF8173A6),
+    border = Color(0xFF302352),
+    borderStrong = Color(0xFF5D449B),
+    cyan = Color(0xFF00E5C8),
+    magenta = Color(0xFFFF3385),
+    yellow = Color(0xFFFFD600),
+    danger = Color(0xFFFF3385),
+    slashPrimary = Color(0xFF9B3CFF),
+    slashSecondary = Color(0xFF1C0F38),
+    halftoneColor = Color(0xFFFFD600),
+    shadowColor = Color(0xFF040208)
+)
+
+val StarlightPalette = PersonaPalette(
+    preset = PersonaThemePreset.STARLIGHT,
+    primary = Color(0xFF14E096),
+    primaryBright = Color(0xFF4BF2B5),
+    onPrimary = Color(0xFF060D0C),
+    bg = Color(0xFF060D0C),
+    surface = Color(0xFF0C1816),
+    surfaceElevated = Color(0xFF132623),
+    ink = Color(0xFFFFFFFF),
+    inkDark = Color(0xFF060D0C),
+    textMuted = Color(0xFFB4D1CB),
+    textDim = Color(0xFF698D85),
+    border = Color(0xFF1D3833),
+    borderStrong = Color(0xFF35685F),
+    cyan = Color(0xFF14E096),
+    magenta = Color(0xFFFF2B88),
+    yellow = Color(0xFFFFE14D),
+    danger = Color(0xFFFF2B88),
+    slashPrimary = Color(0xFF14E096),
+    slashSecondary = Color(0xFF0B211D),
+    halftoneColor = Color(0xFFFF2B88),
+    shadowColor = Color(0xFF020605)
+)
+
 fun personaPaletteFor(id: Int): PersonaPalette = when (PersonaThemePreset.fromId(id)) {
     PersonaThemePreset.PHANTOM -> PhantomPalette
     PersonaThemePreset.VELVET -> VelvetPalette
     PersonaThemePreset.MIDNIGHT -> MidnightPalette
+    PersonaThemePreset.MORIOH -> MoriohPalette
+    PersonaThemePreset.STARLIGHT -> StarlightPalette
 }
 
 val LocalPersonaPalette = staticCompositionLocalOf { PhantomPalette }

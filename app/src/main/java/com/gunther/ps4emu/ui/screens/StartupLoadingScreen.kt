@@ -1,0 +1,479 @@
+package com.gunther.ps4emu.ui.screens
+
+import android.os.SystemClock
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.gunther.ps4emu.native.EmulatorBridge
+import com.gunther.ps4emu.native.PreloadStatus
+import com.gunther.ps4emu.ui.audio.LocalUiSfx
+import com.gunther.ps4emu.ui.audio.SfxType
+import com.gunther.ps4emu.ui.components.AmbientGlyphDrift
+import com.gunther.ps4emu.ui.components.DiagonalSpeedLinesOverlay
+import com.gunther.ps4emu.ui.components.EditorialCheckerRibbon
+import com.gunther.ps4emu.ui.components.ValkyrieEmblem
+import com.gunther.ps4emu.ui.components.ValkyrieState
+import com.gunther.ps4emu.ui.theme.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+private val PreloadPhases = listOf("CACHE", "SPIRV", "VULKAN", "READY")
+
+private val EngineeringTips = listOf(
+    "Persistent .gshc cache skips redundant GCN → SPIR-V compiles across boots.",
+    "Tier-1 AArch64 JIT lowers packed SSE/FP math directly onto ARMv8 NEON.",
+    "Warm VkPipelineCache eliminates mid-frame shader stutter during 3D draws.",
+    "Drag or tap the Sheared Monolith crest for live 3D tilt & impulse feedback.",
+    "Cycle 5 palettes anytime from the 01 DECK masthead pill — PHM / VLV / MDN / MRH / STR."
+)
+
+/**
+ * Dynamic real-time shader preloading startup screen displayed on boot before `01 DECK`.
+ * Calls [EmulatorBridge.nativeStartPreload] and polls [EmulatorBridge.nativeGetPreloadStatusJson]
+ * every ~80 ms until `done == true` (holding at least ~1.0s + 300ms READY beat), or exits
+ * immediately when the user taps `SKIP ▸` while background preloading continues cleanly.
+ */
+@Composable
+fun StartupLoadingScreen(
+    configReady: Boolean = true,
+    ambientMotionEnabled: Boolean,
+    onStatusUpdate: (PreloadStatus) -> Unit,
+    onFinished: () -> Unit
+) {
+    val palette = P
+    val sfx = LocalUiSfx.current
+    val haptics = LocalHapticFeedback.current
+
+    var status by remember { mutableStateOf(PreloadStatus()) }
+    var tipIndex by remember { mutableIntStateOf(0) }
+    var burstKey by remember { mutableIntStateOf(0) }
+    var exited by remember { mutableStateOf(false) }
+
+    val startTimeMs = remember { SystemClock.elapsedRealtime() }
+
+    fun finishOnce(fromSkip: Boolean) {
+        if (exited) return
+        exited = true
+        if (fromSkip) {
+            sfx?.play(SfxType.TAP)
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        onFinished()
+    }
+
+    // Rotate engineering tips smoothly while preloading runs
+    LaunchedEffect(Unit) {
+        while (!exited) {
+            delay(2200)
+            tipIndex = (tipIndex + 1) % EngineeringTips.size
+        }
+    }
+
+    // Kick off real native preload after nativeConfigure sets dataDir, and poll every ~80 ms
+    LaunchedEffect(configReady) {
+        if (!configReady) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            runCatching { EmulatorBridge.nativeStartPreload() }
+        }
+        var playedDoneChime = false
+        while (!exited) {
+            val raw = withContext(Dispatchers.IO) {
+                runCatching { EmulatorBridge.nativeGetPreloadStatusJson() }.getOrDefault("")
+            }
+            val parsed = PreloadStatus.fromJson(raw)
+            if (raw.isNotBlank()) {
+                status = parsed
+                onStatusUpdate(parsed)
+            }
+            if (parsed.done) {
+                if (!playedDoneChime) {
+                    playedDoneChime = true
+                    burstKey++
+                    sfx?.play(SfxType.CONFIRM)
+                }
+                val elapsed = SystemClock.elapsedRealtime() - startTimeMs
+                val minRemain = (1000L - elapsed).coerceAtLeast(0L)
+                delay(maxOf(300L, minRemain))
+                finishOnce(fromSkip = false)
+                break
+            }
+            delay(80)
+        }
+    }
+
+    val inf = rememberInfiniteTransition(label = "startup_dial")
+    val dialDeg by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(12000, easing = LinearEasing)),
+        label = "dial_rot"
+    )
+    val progressAnim by animateFloatAsState(
+        targetValue = if (status.done) 1f else status.progress.coerceIn(0.04f, 0.99f),
+        animationSpec = tween(durationMillis = 160, easing = MotionTokens.EaseOutCrisp),
+        label = "startup_prog"
+    )
+    val phaseAccent by animateColorAsState(
+        targetValue = when (status.phase.uppercase()) {
+            "READY" -> palette.cyan
+            "VULKAN" -> palette.magenta
+            "SPIRV" -> palette.yellow
+            else -> palette.primary
+        },
+        animationSpec = tween(MotionTokens.TAB_MS, easing = MotionTokens.EaseStandard),
+        label = "startup_phase_col"
+    )
+
+    val trapInteraction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.bg)
+            .clickable(interactionSource = trapInteraction, indication = null) {}
+    ) {
+        PersonaBackdrop()
+
+        DiagonalSpeedLinesOverlay(
+            triggerKey = burstKey,
+            continuous = !status.done,
+            enabled = ambientMotionEnabled,
+            lineColor = phaseAccent,
+            secondaryColor = palette.yellow
+        )
+
+        AmbientGlyphDrift(
+            enabled = ambientMotionEnabled,
+            burstKey = burstKey,
+            burstColor = phaseAccent
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Top editorial checker ribbon + masthead skip chip
+            Column {
+                EditorialCheckerRibbon(
+                    height = 5.dp,
+                    primaryColor = palette.primary,
+                    accentColor = palette.yellow
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(SlantRectShape(2.5.dp))
+                                .background(phaseAccent)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "BOOT",
+                                style = MonoTabularStyle,
+                                color = palette.onAccent(phaseAccent),
+                                fontSize = 7.4.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.8.sp
+                            )
+                        }
+                        Text(
+                            text = "VALKYRIE // SHADER WARMUP",
+                            style = MonoTabularStyle,
+                            color = palette.textMuted,
+                            fontSize = 8.4.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp
+                        )
+                    }
+
+                    // Immediate skip chip (preload continues silently in background)
+                    Box(
+                        modifier = Modifier
+                            .clip(SlantRectShape(3.5.dp))
+                            .background(palette.surfaceElevated)
+                            .border(1.dp, palette.borderStrong, SlantRectShape(3.5.dp))
+                            .clickable { finishOnce(fromSkip = true) }
+                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "SKIP ▸",
+                            style = MonoTabularStyle,
+                            color = palette.ink,
+                            fontSize = 8.4.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
+                }
+            }
+
+            // Center hero: interactive Sheared Monolith crest + orbiting tick dial + progress rail
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Box(
+                    modifier = Modifier.size(182.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CornerRegistrationTicks(
+                        color = phaseAccent.copy(alpha = 0.55f),
+                        armDp = 12f,
+                        strokeDp = 1.4f
+                    )
+                    // Subtle orbiting radar ticks around crest
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val cx = size.width * 0.5f
+                        val cy = size.height * 0.5f
+                        val rInner = size.minDimension * 0.42f
+                        val rOuter = size.minDimension * 0.47f
+                        rotate(degrees = if (ambientMotionEnabled) dialDeg else 0f, pivot = Offset(cx, cy)) {
+                            for (i in 0 until 24) {
+                                val ang = (i * 15.0) * PI / 180.0
+                                val isMajor = i % 6 == 0
+                                val r0 = if (isMajor) rInner - 3.dp.toPx() else rInner
+                                val c = cos(ang).toFloat()
+                                val s = sin(ang).toFloat()
+                                drawLine(
+                                    color = (if (isMajor) phaseAccent else palette.borderStrong)
+                                        .copy(alpha = if (isMajor) 0.9f else 0.5f),
+                                    start = Offset(cx + c * r0, cy + s * r0),
+                                    end = Offset(cx + c * rOuter, cy + s * rOuter),
+                                    strokeWidth = (if (isMajor) 2f else 1f) * density,
+                                    cap = StrokeCap.Square
+                                )
+                            }
+                        }
+                    }
+                    ValkyrieEmblem(
+                        state = if (status.done) ValkyrieState.NOMINAL else ValkyrieState.SCAN,
+                        size = 128.dp,
+                        onClick = { burstKey++ }
+                    )
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    PersonaTitlePlate(
+                        text = "GUNTHER",
+                        fontSize = 28.sp,
+                        accentIndex = 2
+                    )
+                    Text(
+                        text = status.detail.ifBlank { "Warming starter GCN → SPIR-V bank & Vulkan pipeline cache..." },
+                        style = MonoTabularStyle,
+                        color = palette.textMuted,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                // Phase progression rail: CACHE -> SPIRV -> VULKAN -> READY
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val activeIdx = status.phaseIndex
+                    PreloadPhases.forEachIndexed { idx, phase ->
+                        val completed = idx < activeIdx || status.done
+                        val current = idx == activeIdx && !status.done
+                        val chipColor by animateColorAsState(
+                            targetValue = when {
+                                completed -> palette.cyan
+                                current -> phaseAccent
+                                else -> palette.surface
+                            },
+                            animationSpec = tween(MotionTokens.FAST_MS),
+                            label = "ph_$phase"
+                        )
+                        val txtCol = when {
+                            completed -> palette.onAccent(palette.cyan)
+                            current -> palette.onAccent(phaseAccent)
+                            else -> palette.textDim
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(SlantRectShape(3.dp))
+                                .background(chipColor)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (completed || current) chipColor else palette.border,
+                                    shape = SlantRectShape(3.dp)
+                                )
+                                .padding(vertical = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (completed) "✓ $phase" else phase,
+                                style = MonoTabularStyle,
+                                color = txtCol,
+                                fontSize = 7.4.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                // Skewed animated progress bar with percent readout
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (status.done) "PIPELINE READY" else "PRELOADING  ·  ${status.phase.uppercase()}",
+                            style = MonoTabularStyle,
+                            color = phaseAccent,
+                            fontSize = 8.4.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 1.sp
+                        )
+                        Text(
+                            text = "%3d%%".format((progressAnim * 100f).toInt().coerceIn(0, 100)),
+                            style = MonoTabularStyle,
+                            color = palette.ink,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Black
+                        )
+                    }
+                    PersonaStatBar(
+                        fraction = progressAnim,
+                        fillColor = phaseAccent,
+                        height = 9.dp
+                    )
+                }
+
+                // Real tabular telemetry counters grid
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StartupCounterCell("CACHED", status.shadersCached.toString(), palette.cyan, Modifier.weight(1f))
+                    StartupCounterCell("COMPILED", status.shadersCompiled.toString(), palette.yellow, Modifier.weight(1f))
+                    StartupCounterCell("PIPELINES", status.pipelinesWarmed.toString(), palette.magenta, Modifier.weight(1f))
+                    StartupCounterCell("ELAPSED", "${status.elapsedMs}ms", palette.ink, Modifier.weight(1f))
+                }
+            }
+
+            // Bottom rotating engineering tip + checker ribbon
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                AnimatedContent(
+                    targetState = EngineeringTips[tipIndex],
+                    transitionSpec = { fadeIn(tween(240)) togetherWith fadeOut(tween(180)) },
+                    label = "startup_tip",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp)
+                ) { tip ->
+                    Text(
+                        text = "▸ $tip",
+                        style = MonoTabularStyle,
+                        color = palette.textDim,
+                        fontSize = 8.2.sp,
+                        lineHeight = 12.5.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                EditorialCheckerRibbon(
+                    height = 5.dp,
+                    primaryColor = palette.cyan,
+                    accentColor = palette.primary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StartupCounterCell(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    val palette = P
+    Column(
+        modifier = modifier
+            .background(palette.surface.copy(alpha = 0.92f))
+            .border(1.dp, palette.border)
+            .padding(horizontal = 6.dp, vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            style = MonoTabularStyle,
+            color = accent.copy(alpha = 0.88f),
+            fontSize = 6.4.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.5.sp,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            style = MonoTabularStyle,
+            color = palette.ink,
+            fontSize = 10.6.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1
+        )
+    }
+}

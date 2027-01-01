@@ -67,7 +67,10 @@ import com.gunther.ps4emu.native.ValkyrieCaps
 import com.gunther.ps4emu.platform.ControllerManager
 import com.gunther.ps4emu.ui.audio.LocalUiSfx
 import com.gunther.ps4emu.ui.audio.SfxType
+import com.gunther.ps4emu.ui.components.AmbientGlyphDrift
+import com.gunther.ps4emu.ui.components.DiagonalSpeedLinesOverlay
 import com.gunther.ps4emu.ui.components.DualShockOverlay
+import com.gunther.ps4emu.ui.components.EditorialCheckerRibbon
 import com.gunther.ps4emu.ui.components.SparklineChart
 import com.gunther.ps4emu.ui.components.ValkyrieEmblem
 import com.gunther.ps4emu.ui.components.ValkyrieReadouts
@@ -107,6 +110,7 @@ fun EmulatorScreen(
     var logsText by remember { mutableStateOf("") }
     var paused by remember { mutableStateOf(false) }
     var statusPill by remember { mutableStateOf<String?>(null) }
+    var impulseBurstKey by remember { mutableIntStateOf(0) }
     var exiting by remember { mutableStateOf(false) }
     val stickState = remember { intArrayOf(128, 128, 128, 128) }
     val scope = rememberCoroutineScope()
@@ -121,6 +125,7 @@ fun EmulatorScreen(
     val errMsg = errorBanner ?: telemetry.fault.ifEmpty { null }
     LaunchedEffect(errMsg) {
         if (errMsg != null) {
+            if (settings.ambientMotionEnabled) impulseBurstKey++
             sfx?.play(SfxType.ERROR)
         }
     }
@@ -301,6 +306,20 @@ fun EmulatorScreen(
             }
         }
 
+        // Subtle live speed-lines & impulse glyphs during turbo FF▸, launch, or fault
+        DiagonalSpeedLinesOverlay(
+            triggerKey = impulseBurstKey,
+            continuous = fastForwarding,
+            enabled = settings.ambientMotionEnabled,
+            lineColor = if (errMsg != null) palette.danger else palette.yellow,
+            secondaryColor = palette.primaryBright
+        )
+        AmbientGlyphDrift(
+            enabled = false,
+            burstKey = impulseBurstKey,
+            burstColor = if (errMsg != null) palette.danger else palette.yellow
+        )
+
         // Restrained corner viewfinder ticks
         Box(
             modifier = Modifier
@@ -446,6 +465,7 @@ fun EmulatorScreen(
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
                                     fastForwarding = true
+                                    if (settings.ambientMotionEnabled) impulseBurstKey++
                                     if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     sfx?.play(SfxType.TAP)
                                     EmulatorBridge.nativeSetSpeed(0f)
@@ -1033,6 +1053,19 @@ fun EmulatorScreen(
                 contentAlignment = Alignment.Center
             ) {
                 PersonaBackdrop()
+                DiagonalSpeedLinesOverlay(
+                    triggerKey = 1,
+                    continuous = true,
+                    enabled = settings.ambientMotionEnabled,
+                    lineColor = palette.primaryBright,
+                    secondaryColor = palette.yellow
+                )
+                EditorialCheckerRibbon(
+                    height = 5.dp,
+                    primaryColor = palette.primary,
+                    accentColor = palette.yellow,
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1101,7 +1134,7 @@ private fun DrawerBtn(
 ) {
     val palette = P
     val actCol = if (accent == Color.Unspecified) palette.primary else accent
-    val actFg = if (actCol == palette.yellow || actCol == palette.cyan || actCol == palette.ink) palette.inkDark else Color.White
+    val actFg = palette.onAccent(actCol)
     val shape = remember { SlantRectShape(2.5.dp) }
     val bg by animateColorAsState(
         targetValue = if (active) actCol else palette.surface,
