@@ -7,12 +7,14 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -44,6 +46,7 @@ import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.EmulatorSettings
 import com.gunther.ps4emu.native.HomebrewTitle
 import com.gunther.ps4emu.native.LibraryStore
+import com.gunther.ps4emu.native.PreloadStatus
 import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.TitleConfigStore
 import com.gunther.ps4emu.native.ValkyrieCaps
@@ -57,6 +60,7 @@ import com.gunther.ps4emu.ui.screens.InspectorScreen
 import com.gunther.ps4emu.ui.screens.LibraryScreen
 import com.gunther.ps4emu.ui.screens.LogsScreen
 import com.gunther.ps4emu.ui.screens.SettingsScreen
+import com.gunther.ps4emu.ui.screens.StartupLoadingScreen
 import com.gunther.ps4emu.ui.screens.detectConnectedGamepads
 import com.gunther.ps4emu.ui.theme.*
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +85,11 @@ fun GuntherApp(
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    var showStartup by remember { mutableStateOf(true) }
+    var configReady by remember { mutableStateOf(false) }
+    var preloadStatus by remember { mutableStateOf(PreloadStatus()) }
+    var preloadPollKey by remember { mutableIntStateOf(0) }
+    var themeBurstKey by remember { mutableIntStateOf(0) }
     var tab by remember { mutableStateOf(AppTab.LIBRARY) }
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
     val sfx = rememberUiSfx(enabled = settings.uiSfxEnabled)
@@ -111,6 +120,29 @@ fun GuntherApp(
         }
     }
 
+    // Keep preload status live after startup exits (in case user tapped SKIP or re-warmed)
+    LaunchedEffect(showStartup, preloadPollKey) {
+        if (showStartup) return@LaunchedEffect
+        var prevDone = preloadStatus.done
+        while (true) {
+            val raw = withContext(Dispatchers.IO) {
+                runCatching { EmulatorBridge.nativeGetPreloadStatusJson() }.getOrDefault("")
+            }
+            if (raw.isNotBlank()) {
+                val parsed = PreloadStatus.fromJson(raw)
+                preloadStatus = parsed
+                if (parsed.done && !prevDone) {
+                    sfx.play(SfxType.CONFIRM)
+                    refreshCaps()
+                }
+                prevDone = parsed.done
+                delay(if (parsed.running && !parsed.done) 200L else 3000L)
+            } else {
+                delay(1500L)
+            }
+        }
+    }
+
     // Adaptive predictive thermal scaling while actively playing
     LaunchedEffect(tab, settings.thermalGovernorEnabled, settings.thermalAggressive, settings.resolutionScale) {
         if (tab != AppTab.PLAYING || !settings.thermalGovernorEnabled || thermalGovernor == null) {
@@ -130,6 +162,22 @@ fun GuntherApp(
     }
 
     val scope = rememberCoroutineScope()
+
+    fun rewarmShaders() {
+        scope.launch {
+            preloadStatus = preloadStatus.copy(running = true, done = false, phase = "CACHE", detail = "Re-warming starter shader bank...")
+            withContext(Dispatchers.IO) {
+                runCatching { EmulatorBridge.nativeStartPreload() }
+            }
+            preloadPollKey++
+        }
+    }
+
+    fun prewarmForTitle(dirOrId: String) {
+        scope.launch(Dispatchers.IO) {
+            runCatching { EmulatorBridge.nativePrewarmGameShaders(dirOrId) }
+        }
+    }
     val bundledTitles = remember {
         listOf(
             HomebrewTitle(
@@ -212,10 +260,12 @@ fun GuntherApp(
 
     LaunchedEffect(Unit) {
         applySettings(settings)
+        configReady = true
     }
 
     fun launchBytes(bytes: ByteArray, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
+        prewarmForTitle(titleId)
         val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
         applyNativeConfig(effective)
         titleMeta = LibraryStore.recordLaunch(context, name)
@@ -240,6 +290,7 @@ fun GuntherApp(
 
     fun launchGameDir(dirPath: String, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
+        prewarmForTitle(dirPath)
         val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
         applyNativeConfig(effective)
         titleMeta = LibraryStore.recordLaunch(context, name)
@@ -264,6 +315,7 @@ fun GuntherApp(
 
     fun launchElfFile(filePath: String, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
+        prewarmForTitle(titleId)
         val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
         applyNativeConfig(effective)
         titleMeta = LibraryStore.recordLaunch(context, name)
@@ -436,137 +488,172 @@ fun GuntherApp(
     CompositionLocalProvider(LocalUiSfx provides sfx) {
         GuntherTheme(personaTheme = settings.personaTheme) {
             val palette = P
-            if (tab == AppTab.PLAYING) {
-                EmulatorScreen(
-                    settings = settings,
-                    caps = caps,
-                    effectiveResScale = thermalScale,
-                    activeTitle = activeTitle,
-                    connectedGamepads = connectedGamepads.size,
-                    errorBanner = errorBanner,
-                    controllerManager = controllerManager,
-                    onBackToLibrary = {
-                        sfx.play(SfxType.BACK)
-                        EmulatorBridge.nativeStop()
-                        errorBanner = null
-                        resumeVersion++
-                        refreshCaps()
-                        tab = AppTab.LIBRARY
-                    },
-                    onUpdateSettings = { applySettings(it) }
-                )
-                return@GuntherTheme
-            }
-
-            Scaffold(
-                containerColor = palette.bg,
-                bottomBar = {
-                    GuntherBottomBar(
-                        selected = tab,
-                        onSelect = { next ->
-                            if (next != tab) {
-                                if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                sfx.play(SfxType.TAB)
-                                tab = next
-                            }
-                        }
-                    )
-                }
-            ) { padding ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(palette.bg)
-                        .padding(padding)
-                ) {
-                    AnimatedContent(
-                        targetState = tab,
-                        transitionSpec = {
-                            val forward = targetState.order >= initialState.order
-                            val slideIn = slideInHorizontally(
-                                animationSpec = tween(MotionTokens.TAB_MS, easing = MotionTokens.EaseOutCrisp),
-                                initialOffsetX = { full -> if (forward) (full * 0.16f).toInt() else -(full * 0.16f).toInt() }
-                            ) + fadeIn(tween(MotionTokens.TAB_MS, easing = MotionTokens.EaseStandard))
-                            val slideOut = slideOutHorizontally(
-                                animationSpec = tween(MotionTokens.FAST_MS, easing = MotionTokens.EaseStandard),
-                                targetOffsetX = { full -> if (forward) -(full * 0.10f).toInt() else (full * 0.10f).toInt() }
-                            ) + fadeOut(tween(MotionTokens.FAST_MS))
-                            slideIn togetherWith slideOut
+            Box(modifier = Modifier.fillMaxSize().background(palette.bg)) {
+                if (tab == AppTab.PLAYING) {
+                    EmulatorScreen(
+                        settings = settings,
+                        caps = caps,
+                        effectiveResScale = thermalScale,
+                        activeTitle = activeTitle,
+                        connectedGamepads = connectedGamepads.size,
+                        errorBanner = errorBanner,
+                        controllerManager = controllerManager,
+                        onBackToLibrary = {
+                            sfx.play(SfxType.BACK)
+                            EmulatorBridge.nativeStop()
+                            errorBanner = null
+                            resumeVersion++
+                            refreshCaps()
+                            tab = AppTab.LIBRARY
                         },
-                        label = "tab_slide"
-                    ) { currentTab ->
-                        when (currentTab) {
-                            AppTab.LIBRARY -> LibraryScreen(
-                                titles = allTitles,
-                                titleMeta = titleMeta,
-                                caps = caps,
-                                connectedGamepads = connectedGamepads.size,
-                                resumeVersion = resumeVersion,
-                                onLaunchTitle = { item, resume ->
-                                    when {
-                                        item.assetGameDir != null -> {
-                                            scope.launch {
-                                                val dir = withContext(Dispatchers.IO) {
-                                                    val outDir = File(context.filesDir, "games/${item.id}")
-                                                    copyAssetDir(context, item.assetGameDir, outDir)
-                                                    outDir
-                                                }
-                                                launchGameDir(dir.absolutePath, item.title, item.id, resumeAutoSave = resume)
-                                            }
-                                        }
-                                        item.isGameDir && item.storedPath != null -> {
-                                            launchGameDir(item.storedPath, item.title, item.id, resumeAutoSave = resume)
-                                        }
-                                        item.storedPath != null -> {
-                                            launchElfFile(item.storedPath, item.title, item.id, resumeAutoSave = resume)
-                                        }
-                                        item.assetFile != null -> {
-                                            val bytes = readAsset(item.assetFile)
-                                            if (bytes != null) launchBytes(bytes, item.title, item.id, resumeAutoSave = resume)
-                                        }
+                        onUpdateSettings = { applySettings(it) }
+                    )
+                } else {
+                    Scaffold(
+                        containerColor = palette.bg,
+                        bottomBar = {
+                            GuntherBottomBar(
+                                selected = tab,
+                                onSelect = { next ->
+                                    if (next != tab) {
+                                        if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        sfx.play(SfxType.TAB)
+                                        tab = next
                                     }
-                                },
-                                onDeleteUserTitle = { item ->
-                                    sfx.play(SfxType.BACK)
-                                    userTitles = LibraryStore.deleteUserTitle(context, item)
-                                    resumeVersion++
-                                },
-                                onImportBinary = {
-                                    sfx.play(SfxType.TAP)
-                                    openForRun.launch(arrayOf("*/*"))
-                                },
-                                onImportGameFolder = {
-                                    sfx.play(SfxType.TAP)
-                                    openGameFolder.launch(null)
-                                },
-                                onInspectSamplePkg = { inspectSamplePkg() },
-                                onCycleTheme = {
-                                    val nextId = (settings.personaTheme + 1) % PersonaThemePreset.entries.size
-                                    if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    sfx.play(SfxType.THEME)
-                                    applySettings(settings.copy(personaTheme = nextId))
                                 }
                             )
-                            AppTab.INSPECTOR -> InspectorScreen(
-                                caps = caps,
-                                inspectionReport = inspectionReport,
-                                onPickFileToInspect = {
-                                    sfx.play(SfxType.TAP)
-                                    openForInspect.launch(arrayOf("*/*"))
+                        }
+                    ) { padding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(palette.bg)
+                                .padding(padding)
+                        ) {
+                            AnimatedContent(
+                                targetState = tab,
+                                transitionSpec = {
+                                    val forward = targetState.order >= initialState.order
+                                    val slideIn = slideInHorizontally(
+                                        animationSpec = tween(MotionTokens.TAB_MS, easing = MotionTokens.EaseOutCrisp),
+                                        initialOffsetX = { full -> if (forward) (full * 0.16f).toInt() else -(full * 0.16f).toInt() }
+                                    ) + fadeIn(tween(MotionTokens.TAB_MS, easing = MotionTokens.EaseStandard))
+                                    val slideOut = slideOutHorizontally(
+                                        animationSpec = tween(MotionTokens.FAST_MS, easing = MotionTokens.EaseStandard),
+                                        targetOffsetX = { full -> if (forward) -(full * 0.10f).toInt() else (full * 0.10f).toInt() }
+                                    ) + fadeOut(tween(MotionTokens.FAST_MS))
+                                    slideIn togetherWith slideOut
                                 },
-                                onInspectSamplePkg = { inspectSamplePkg() }
-                            )
-                            AppTab.LOGS -> LogsScreen()
-                            AppTab.SETTINGS -> SettingsScreen(
-                                settings = settings,
-                                caps = caps,
-                                thermalScale = thermalScale,
-                                connectedGamepadNames = connectedGamepads,
-                                onUpdateSettings = { applySettings(it) }
-                            )
-                            AppTab.PLAYING -> Unit
+                                label = "tab_slide"
+                            ) { currentTab ->
+                                when (currentTab) {
+                                    AppTab.LIBRARY -> LibraryScreen(
+                                        titles = allTitles,
+                                        titleMeta = titleMeta,
+                                        caps = caps,
+                                        preloadStatus = preloadStatus,
+                                        connectedGamepads = connectedGamepads.size,
+                                        resumeVersion = resumeVersion,
+                                        ambientMotionEnabled = settings.ambientMotionEnabled,
+                                        themeBurstKey = themeBurstKey,
+                                        onLaunchTitle = { item, resume ->
+                                            when {
+                                                item.assetGameDir != null -> {
+                                                    scope.launch {
+                                                        val dir = withContext(Dispatchers.IO) {
+                                                            val outDir = File(context.filesDir, "games/${item.id}")
+                                                            copyAssetDir(context, item.assetGameDir, outDir)
+                                                            outDir
+                                                        }
+                                                        launchGameDir(dir.absolutePath, item.title, item.id, resumeAutoSave = resume)
+                                                    }
+                                                }
+                                                item.isGameDir && item.storedPath != null -> {
+                                                    launchGameDir(item.storedPath, item.title, item.id, resumeAutoSave = resume)
+                                                }
+                                                item.storedPath != null -> {
+                                                    launchElfFile(item.storedPath, item.title, item.id, resumeAutoSave = resume)
+                                                }
+                                                item.assetFile != null -> {
+                                                    val bytes = readAsset(item.assetFile)
+                                                    if (bytes != null) launchBytes(bytes, item.title, item.id, resumeAutoSave = resume)
+                                                }
+                                            }
+                                        },
+                                        onDeleteUserTitle = { item ->
+                                            sfx.play(SfxType.BACK)
+                                            userTitles = LibraryStore.deleteUserTitle(context, item)
+                                            resumeVersion++
+                                        },
+                                        onImportBinary = {
+                                            sfx.play(SfxType.TAP)
+                                            openForRun.launch(arrayOf("*/*"))
+                                        },
+                                        onImportGameFolder = {
+                                            sfx.play(SfxType.TAP)
+                                            openGameFolder.launch(null)
+                                        },
+                                        onInspectSamplePkg = { inspectSamplePkg() },
+                                        onOpenLab = {
+                                            if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            sfx.play(SfxType.TAB)
+                                            tab = AppTab.INSPECTOR
+                                        },
+                                        onRewarmShaders = { rewarmShaders() },
+                                        onCycleTheme = {
+                                            val nextId = (settings.personaTheme + 1) % PersonaThemePreset.entries.size
+                                            if (settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            sfx.play(SfxType.THEME)
+                                            themeBurstKey++
+                                            applySettings(settings.copy(personaTheme = nextId))
+                                        }
+                                    )
+                                    AppTab.INSPECTOR -> InspectorScreen(
+                                        caps = caps,
+                                        inspectionReport = inspectionReport,
+                                        onPickFileToInspect = {
+                                            sfx.play(SfxType.TAP)
+                                            openForInspect.launch(arrayOf("*/*"))
+                                        },
+                                        onInspectSamplePkg = { inspectSamplePkg() }
+                                    )
+                                    AppTab.LOGS -> LogsScreen()
+                                    AppTab.SETTINGS -> SettingsScreen(
+                                        settings = settings,
+                                        caps = caps,
+                                        preloadStatus = preloadStatus,
+                                        thermalScale = thermalScale,
+                                        connectedGamepadNames = connectedGamepads,
+                                        onRewarmShaders = { rewarmShaders() },
+                                        onUpdateSettings = { applySettings(it) }
+                                    )
+                                    AppTab.PLAYING -> Unit
+                                }
+                            }
                         }
                     }
+                }
+
+                // Dynamic Shader Preloading Startup Screen with sleek diagonal shear + fade exit
+                AnimatedVisibility(
+                    visible = showStartup,
+                    exit = slideOutHorizontally(
+                        animationSpec = tween(290, easing = MotionTokens.EaseOutCrisp),
+                        targetOffsetX = { full -> -(full * 0.14f).toInt() }
+                    ) + scaleOut(
+                        animationSpec = tween(290, easing = MotionTokens.EaseOutCrisp),
+                        targetScale = 1.04f
+                    ) + fadeOut(tween(240, easing = MotionTokens.EaseStandard))
+                ) {
+                    StartupLoadingScreen(
+                        configReady = configReady,
+                        ambientMotionEnabled = settings.ambientMotionEnabled,
+                        onStatusUpdate = { preloadStatus = it },
+                        onFinished = {
+                            refreshCaps()
+                            showStartup = false
+                        }
+                    )
                 }
             }
         }
@@ -688,7 +775,7 @@ private fun BottomDeckSlot(
         animationSpec = MotionTokens.detentSpring(),
         label = "nav_slot_scale"
     )
-    val activeFg = if (accent == palette.yellow || accent == palette.cyan || accent == palette.ink) palette.inkDark else palette.onPrimary
+    val activeFg = palette.onAccent(accent)
     val fg by animateColorAsState(
         targetValue = if (active) activeFg else palette.textMuted,
         animationSpec = tween(MotionTokens.FAST_MS, easing = MotionTokens.EaseStandard),
