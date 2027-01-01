@@ -1,5 +1,27 @@
 # Changelog
 
+## [7.4.0] - 2027-01-01 — Gunther × JoJo Editorial UI, Dynamic Shader Preloading, Multi-Pool Vulkan & Physics SIMD JIT
+
+### Added & Upgraded
+- **JoJo × Gunther Hybrid Editorial UI & 5 Live Themes (`ui/theme/`, `ui/screens/`, `ui/audio/UiSfx.kt`, `GuntherApp.kt`):**
+  - Evolved the calmed Persona UI (`5d08c7e`: `2.5–4.dp` slants, `1.dp` hairline cards, `220 ms` `animateColorAsState` palette cross-fades, directional `AnimatedContent` tabs, gliding bottom-nav indicator, spring detents, and zero-asset synthesized `UiSfx` via 44.1 kHz WAV / `SoundPool`) into an original **Gunther × JoJo × Editorial Manga** identity.
+  - Expanded selectable live themes from 3 to **5** (persisted via `personaTheme` `0..4`, 1-tap Deck masthead cycle pill): `PHANTOM` (`PHM`, crimson/black/cyan/yellow), `VELVET` (`VLV`, cobalt/midnight/aqua/gold), `MIDNIGHT` (`MDN`, signal yellow/ink/crimson/teal), plus **`MORIOH`** (`MRH`, royal violet/sun gold/mint teal/aubergine/hot rose) and **`STARLIGHT`** (`STR`, stand emerald/star magenta/tarot gold/obsidian teal).
+  - Added subtle Araki-inspired diamond-lattice / checker-ribbon accents, restrained toggleable drifting `ゴ` impulse particles, diagonal launch/switch action speed-lines, a Hero Spotlight / Last-Played card on `01 DECK`, and a live mini system-pulse + shader-preload status strip.
+- **Interactive Sheared Monolith Crest (`ValkyrieEmblem.kt`, `ic_launcher_*.xml`, `docs/images/gunther_emblem.svg/.png`):**
+  - Preserves the architectural **Sheared Monolith** Project Valkyrie sigil introduced at `c9e2706` while adding drag/tilt 3D perspective wobble, touch-triggered shear glitch flash, expanding aura ring, impulse glyph bursts, and haptic/`UiSfx` feedback.
+  - Updated the `docs/images/gunther_emblem.svg` / `800×800` PNG plate stamp from `v7.3.0` to `v7.4.0` with a refined Araki-inspired diamond/checker accent line and crimson index diamond.
+- **Real Dynamic Shader-Preloading Startup Screen (`StartupLoadingScreen.kt`, `gcn_spirv_compiler.*`, `vulkan_gpu_backend.*`, `jni_bridge.cpp`, `EmulatorBridge.kt`):**
+  - Opens directly into a live dynamic preloader (`nativeStartPreload()` + `nativeGetPreloadStatusJson()` polling at ~80 ms) displaying real `CACHE → SPIRV → VULKAN → READY` phases, tabular counters (`shadersCached`, `shadersCompiled`, `pipelinesWarmed`, `elapsedMs`), skewed progress bar, `SKIP` option, and diagonal shear + fade transition into `01 DECK`.
+  - Runs a thread-safe, double-start-guarded background starter GCN 1.1 shader bank compiler (`PersistentShaderCache` + `VkPipelineCache` warmup, cleanly joined on teardown, atomic dirty-gated `.gshc` / `.pcache` saves) plus non-blocking per-title `nativePrewarmGameShaders()` and in-app re-warm control.
+- **Vulkan Multi-Pool Descriptors, Hardware-Probed Anisotropy & GCN 1.1 → SPIR-V 1.3 (`vulkan_renderer.*`, `gcn_decoder.cpp`, `gcn_spirv_compiler.cpp`, `spirv_emitter.*`):**
+  - Builds on TBDR batching, double-buffered `HostArena` rings, `TextureCache`, atomic dirty-tracked caches, and zero-`swapchainExtent_` guard (`5d08c7e` / `ce80e24`) with a **multi-pool `VkDescriptorPool` allocator** (scaling past 64 textures cleanly up to 256 cached textures) and hardware-probed **`samplerAnisotropy`** (`4.0f` linear sampler when supported).
+  - Expanded GCN 1.1 → SPIR-V 1.3 lowering with `v_ffbh_u32` (`FindUMsb`), `v_ffbl_b32` (`FindILsb`), `v_sad_u32`, integer scalar min/max/abs (`s_abs_i32`, `s_min/max_i32/u32`), and unordered/inverse float `VOPC` compares while keeping `RelaxedPrecision` strictly float-only (building on `SOP2`/`SOPC`/`s_cselect`/LDS/`MUBUF` lowering from `5d08c7e`).
+- **Packed FP/SIMD Physics JIT, Deterministic Frame Pacing & HLEs (`x86_lifter.cpp`, `ir_interpreter.cpp`, `aarch64_jit.cpp`, `x86_64_cpu.cpp`, `emulator.*`, `hle/`):**
+  - Added strict prefix-guarded packed FP/SIMD physics ops (`SUBPS`, `MULPS`, `DIVPS`, `MINPS`, `MAXPS`, `SQRTPS`, `ANDPS`, `ORPS`, `XORPS`, `PADDD`, `PSUBD`) across `x86_lifter`, `IrInterpreter`, and `AArch64JitBackend` (alongside `MOVZX`/`MOVSX`/`MOVSXD`/`TEST` memory forms and `ir_optimizer` `defSize` safety from `5d08c7e`).
+  - Audited `X86_64Cpu` FP/physics ops (`DPPS`, `RSQRT*`, `RCP*`, `HADDPS`/`HSUBPS`, `ROUND*`, `CVT*`, `MXCSR` FTZ/DAZ) and ARM64 vs x86 `NaN`/`-0.0` `MINPS`/`MAXPS` semantics; clamped runaway `nextFrameDeadlineUs` drift in `Emulator::workerLoop()` to prevent suspend/resume fast-forward spikes and shortened `teleMutex_` holds.
+  - Added bounded non-duplicate physics/threading/boot Orbis HLE symbols.
+- **Release & Verification:** Bumped Android `versionCode` to `14` and `versionName` to `"7.4.0"`. Pre-`v7.4.0` baseline (`5d08c7e`) passed **`198/198`** host C++20 tests (`0 failure(s)`) with a **`4.13 MiB`** (`4,326,551 B`) release APK (SHA-256 `41B838D33B2B9A81B5C109E5D176F53C5D90758F452501683B6BAA882444467A`); `v7.4.0` merged build & test results are pending final verification.
+
 ## [7.3.0] - 2026-12-31 — Engine Hardening, Texture Cache, Offscreen Vulkan 3D & UI Polish
 
 ### Added & Hardened

@@ -1,17 +1,17 @@
 <p align="center">
-  <img src="docs/images/gunther_emblem.png" alt="Gunther — Project Valkyrie monochrome emblem" width="240" />
+  <img src="docs/images/gunther_emblem.png" alt="Gunther — Project Valkyrie Sheared Monolith emblem" width="240" />
 </p>
 
 # Gunther — Clean-Room PS4 (Orbis OS) Emulator for Android
 
 ![Build CI](https://github.com/simpmix/Gunther/actions/workflows/build.yml/badge.svg)
-![Version](https://img.shields.io/badge/release-v7.3.0-000000)
+![Version](https://img.shields.io/badge/release-v7.4.0-000000)
 ![Platform](https://img.shields.io/badge/platform-Android%209%2B%20(ARM64%20%7C%20x86__64)-18181B)
 ![License](https://img.shields.io/badge/license-MIT-3F3F46)
 
-**Gunther** (**Project Valkyrie**) is a clean-room C++20 PlayStation 4 (Orbis OS) emulator core and OLED black-and-white Android app. Built with Kotlin / Jetpack Compose, a hardened Vulkan 1.1+ backend (`LiverpoolVkBackend` + persistent `VkPipelineCache`), AAudio 48 kHz + ATRAC9 IMDCT audio, an 8K pre-decoded fused x86-64/AVX1/SSE4.1/BMI1 interpreter paired with a live **Tier-1 AArch64 hot-loop JIT** (`Gunther-DynIR`), deterministic cooperative `pthread` multi-threading, multi-module PRX `DynamicLinker`, `OrbisArena`, **`/app0` game-folder mounting**, **30+ Orbis HLE modules (300+ symbols)**, and a GCN 1.1 → SPIR-V 1.3 (`DS` LDS + `MUBUF` SSBO) + Sea Islands detiler/BCn GPU pipeline.
+**Gunther** (**Project Valkyrie**) is a clean-room C++20 PlayStation 4 (Orbis OS) emulator core and Android app styled with an original **JoJo × Gunther editorial** Jetpack Compose UI, **5 live cross-fading themes**, an interactive **Sheared Monolith** crest, procedural `UiSfx`, and a real **dynamic shader-preloading startup screen**. Under the hood it pairs a hardened Vulkan 1.1+ backend (`LiverpoolVkBackend` + TBDR batching + multi-pool descriptors + hardware-probed anisotropy + persistent atomic `VkPipelineCache`), AAudio 48 kHz + ATRAC9 IMDCT audio, an 8K pre-decoded fused x86-64/AVX1/SSE4.1/BMI1 interpreter with a live **Tier-1 AArch64 hot-loop JIT** (`Gunther-DynIR`, incl. packed FP/SIMD physics ops), deterministic cooperative `pthread` multi-threading, multi-module PRX `DynamicLinker`, `OrbisArena`, **`/app0` game-folder mounting**, **30+ Orbis HLE modules (300+ symbols)**, and a GCN 1.1 → SPIR-V 1.3 (`DS` LDS + `MUBUF` SSBO) + Sea Islands detiler/BCn GPU pipeline.
 
-> **Honest Scope:** Gunther executes **unencrypted/extracted x86-64 Orbis game folders (`/app0` + `eboot.bin` + `sce_sys/param.sfo`), ELF64/fSELF binaries, and unencrypted fake/homebrew PKGs**. It does **not** ship Sony DRM keys or decrypt/run encrypted commercial retail PS4 AAA games. While Project Valkyrie includes a live Tier-1 AArch64 hot-loop JIT, `VkPipeline` compiler, and GCN 1.1 → SPIR-V 1.3 translator, full commercial retail AAA game compatibility remains work-in-progress. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+> **Honest Clean-Room Scope:** Gunther executes **unencrypted/extracted x86-64 Orbis game folders (`/app0` + `eboot.bin` + `sce_sys/param.sfo`), ELF64/fSELF binaries, and unencrypted fake/homebrew PKGs**. It ships **no Sony DRM keys** and **does not decrypt or execute encrypted commercial retail PS4 PKGs/SELFs**. While Project Valkyrie includes a live Tier-1 AArch64 hot-loop JIT, `VkPipeline` compiler, and GCN 1.1 → SPIR-V 1.3 translator, full commercial retail AAA compatibility remains work-in-progress. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ---
 
@@ -33,57 +33,42 @@ Rendered directly by Gunther's emulated x86-64 Orbis binaries through the CPU in
 
 ```mermaid
 flowchart LR
-    ELF["Orbis ELF64 / fSELF / PRX / PKG"] --> Loader["PRX DynamicLinker + SHA-1 NIDs"]
+    ELF["Orbis ELF64 / fSELF / PRX / fPKG"] --> Loader["PRX DynamicLinker + SHA-1 NIDs"]
     Loader --> Mem["OrbisArena + Sparse 64-bit Memory / TLB"]
     Mem --> CPU["Fused x86-64/AVX1 + Tier-1 AArch64 JIT"]
     CPU --> HLE["30+ Orbis HLE Modules + stdio + Pthreads"]
     HLE --> GPU["Liverpool PM4 + Detiler / BCn / SPIR-V 1.3"]
     HLE --> Audio["ATRAC9 IMDCT + 48 kHz AudioMixer"]
     HLE --> Pad["DS4 Input + 6-Axis Motion + Rumble"]
-    GPU --> VK["LiverpoolVkBackend (Vulkan 1.1+)"]
+    GPU --> VK["LiverpoolVkBackend (Vulkan 1.1+ Multi-Pool)"]
     Audio --> AA["Android AAudio Low-Latency Sink"]
-    UI["Monochrome Compose UI + ADPF Governor"] --> VK
+    UI["Editorial Compose UI + Preloader + ADPF"] --> VK
     UI --> Pad
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layout, `.gstate` v2 format, PM4 handling, and shader lifting details.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for memory layout, `.gstate` format details, PM4 handling, and shader lifting notes.
 
 ---
 
-## Features & Highlights (`v7.3.0`)
+## Features & Highlights (`v7.4.0`)
 
-### Hardening, `TextureCache`, Offscreen Vulkan 3D & UI Polish (`v7.2.0` → `v7.3.0`)
-- **Vulkan Offscreen Fence & Device-Recreation Safety (`vulkan_renderer.h/cpp`, `jni_bridge.cpp`):** Guards pre-submit `offscreenFencePending_` waits in texture uploads and offscreen draws so non-`VK_SUCCESS` waits skip cleanly without resetting in-flight command buffers, and reports `VkDevice` recreation from `resizeSurface()` so `nativeSurfaceChanged()` clears `LiverpoolVkBackend` pipeline caches and reloads `gunther_vk.pcache`.
-- **`.gshc` v2 Stage Validation, `TextureCache` & Audio Resampler (`gcn_spirv_compiler.cpp`, `texture_cache.h/cpp`, `audio_mixer.h/cpp`):** Validates `SpvStage` in `PersistentShaderCache::loadFromFile()` before mutating live cache entries, adds dedicated `TextureCache` and expanded GCN/SPIR-V 1.3 lowering, and carries fractional phase across chunks in `AudioMixer::pushResampledStereo()`.
-- **UI & Release Artifacts:** Upgrades `CartridgeArt`, `SparklineChart`, and core screens alongside JIT/IR hardening. Verified `v7.2.0` release APK was **`3.87 MiB`** (`v7.3.0` APK size pending CI build).
+### JoJo × Gunther Editorial UI, Dynamic Shader Preloading, Multi-Pool Vulkan & Physics SIMD JIT (`v7.4.0`)
+- **Original JoJo × Gunther Editorial UI & 5 Live Themes:** Built on the calmed Persona polish (`2.5–4.dp` subtle slants, `1.dp` hairline cards, smooth `220 ms` `animateColorAsState` cross-fades, directional `AnimatedContent` tab slides, gliding bottom-nav indicator, spring detents, and zero-asset synthesized `UiSfx` via 44.1 kHz WAV / `SoundPool`) with refined Araki-inspired diamond/checker ribbon accents, toggleable whisper-alpha `ゴ` impulse particles, brief diagonal launch/switch action speed-lines, a **Hero Spotlight / Last-Played** card, and a live mini system-pulse + shader counter strip. Cycle all **5 persisted live themes** (`PHANTOM` / `PHM`, `VELVET` / `VLV`, `MIDNIGHT` / `MDN`, **`MORIOH` / `MRH`**, **`STARLIGHT` / `STR`**) from `01 DECK` or `04 SYS`.
+- **Interactive Sheared Monolith Crest (`ValkyrieEmblem.kt` + [`gunther_emblem.svg`](docs/images/gunther_emblem.svg) / [`gunther_emblem.png`](docs/images/gunther_emblem.png)):** Architectural Sheared Monolith Project Valkyrie sigil with drag/tilt 3D perspective wobble, touch-triggered shear glitch flash, expanding aura ring, impulse glyph bursts, haptic/`UiSfx` feedback, matching adaptive launcher icon, and updated `v7.4.0` museum plate artwork featuring a refined Araki-inspired diamond/checker accent line.
+- **Real Dynamic Shader-Preloading Startup Screen (`StartupLoadingScreen.kt` + `LiverpoolVkBackend::preloadShaders`):** Opens straight into live preloading (`nativeStartPreload()` + `nativeGetPreloadStatusJson()` polling at ~80 ms) across real `CACHE → SPIRV → VULKAN → READY` phases with tabular counters (`shadersCached`, `shadersCompiled`, `pipelinesWarmed`, `elapsedMs`), skewed progress bar, `SKIP` action, and diagonal shear + fade exit into `01 DECK`. Compiles the starter GCN 1.1 bank into `PersistentShaderCache` on a thread-safe background worker, warms `VkPipelineCache`, persists `.gshc` / `.pcache` atomically when dirty, and exposes non-blocking `nativePrewarmGameShaders()` + in-app re-warm controls.
+- **Vulkan Multi-Pool Descriptors, Anisotropy & Expanded GCN 1.1 → SPIR-V 1.3:** Extends TBDR batching, double-buffered `HostArena` rings, `TextureCache`, and atomic dirty-tracked caches with a **multi-pool `VkDescriptorPool` allocator** (growing cleanly past 64 textures up to 256 cached textures), hardware-probed **`samplerAnisotropy`** (`4.0f` linear sampler when supported), strict `VK_TIMEOUT` / `VK_ERROR_DEVICE_LOST` / `VK_SUBOPTIMAL_KHR` / zero-extent swapchain guards, and new GCN 1.1 → SPIR-V 1.3 opcodes (`v_ffbh_u32` / `FindUMsb`, `v_ffbl_b32` / `FindILsb`, `v_sad_u32`, `s_abs_i32`, `s_min/max_i32/u32`, and unordered/inverse float `VOPC` compares, keeping `RelaxedPrecision` strictly float-only).
+- **Packed FP/SIMD Physics JIT, Frame-Pacing Clamp & HLEs:** Lifts strict prefix-guarded packed FP/SIMD physics ops (`SUBPS`, `MULPS`, `DIVPS`, `MINPS`, `MAXPS`, `SQRTPS`, `ANDPS`, `ORPS`, `XORPS`, `PADDD`, `PSUBD`) across `x86_lifter`, `IrInterpreter`, and `AArch64JitBackend` (building on `MOVZX`/`MOVSX`/`MOVSXD`/`TEST` memory forms and `ir_optimizer` `defSize` safety), audits `X86_64Cpu` FP/physics & `MXCSR` FTZ/DAZ edge cases (including x86 vs ARM64 `NaN`/`-0.0` `MINPS`/`MAXPS` parity), clamps runaway `nextFrameDeadlineUs` drift in `Emulator::workerLoop()` to avoid suspend/resume fast-forward spikes, shortens `teleMutex_` holds, and adds bounded Orbis physics/threading/boot HLE symbols.
 
-### Project Valkyrie Live (`v7.1.0` → `v7.2.0`)
-- **Live Tier-1 AArch64 Hot-Loop JIT (`x86_64_cpu.cpp`, `aarch64_jit.cpp`, `x86_lifter.cpp`):** Lazily initializes and executes compiled ARMv8-A + NEON blocks directly inside `X86_64Cpu::runBatch()` on `__aarch64__` hosts with exact `codeGen` SMC invalidation, fuel-underflow and `touchesMemory`/parity guards, plus `MOV r,imm32`, `MOVZX`, and `BSWAP` lifting — verified live under `qemu-aarch64` in CI.
-- **Native Vulkan 1.1 `VkPipeline` Compiler & `DrawCallState` Routing (`vulkan_renderer.cpp`, `liverpool_gpu.cpp`, `jni_bridge.cpp`):** Wires `LiverpoolVkBackend` into `VulkanRenderer` with persistent `VkPipelineCache`, real `VkGraphicsPipeline` compilation, full `VS`/`PS`/blend/cull/color-target draw forwarding, and `nativeSetJitEnabled` / `nativeSetResolutionScale` + live telemetry.
-- **`DS` LDS + `MUBUF` SSBO SPIR-V 1.3 & ATRAC9 IMDCT (`gcn_spirv_compiler.cpp`, `atrac9_decoder.cpp`, `libSceGameModules.cpp`):** Emits `Workgroup` `float[256]` LDS arrays and dual `StorageBuffer` bindings (5 modules validated by `spirv-val --target-env vulkan1.1`), adds a clean-room cosine-windowed overlap-add IMDCT kernel for ATRAC9 + `sceAjmBatchStartBuffer` packet walking, and adds **+40 commercial game HLE symbols** across `libkernel`, `libSceSysmodule`, `libSceUserService`, `libSceSystemService`, `libSceRtc`, `libSceNpManager`, `libScePad`, and `libSceGnmDriver`.
+### Core Platform & Prior Milestones (Through `v7.3.0` / `5d08c7e`)
+- **Live Tier-1 AArch64 Hot-Loop JIT (`Gunther-DynIR`):** Lazily promotes hot guest loops directly inside `X86_64Cpu::runBatch()` on `__aarch64__` hosts with W^X dual-view `memfd` arenas, linear-scan allocation, lazy dead-`RFLAGS` elimination, `usedXmmMask` NEON save/restore, exact `codeGen` SMC invalidation, and `qemu-aarch64` CI oracle verification.
+- **Hardened GPU Pipeline (`LiverpoolVkBackend` + `TextureCache` + SPIR-V 1.3):** Real `VkGraphicsPipeline` compilation, `DS` LDS `Workgroup` arrays + `MUBUF` SSBO bindings, `SOP2`/`SOPC`/`s_cselect` lowering, Sea Islands `Thin1D`/`Thin2D` Morton detiler, BC1–BC5 / BC7 → `RGBA8888` decoder, `.gshc` v2 stage/binding validation, and atomic dirty-tracked cache persistence.
+- **Multi-Module PRX `DynamicLinker`, `OrbisArena` & Cooperative Multi-Threading:** Auto-loads `/app0/sce_module/*.prx` / `*.sprx`, scales direct memory up to `5.375 GiB` with `memfd` aliasing, runs deterministic cooperative `GuestThread` pthreads/mutexes/condvars/semaphores/event flags, mounts `/app0` game folders (`param.sfo` + `DT_INIT_ARRAY`), and unpacks unencrypted fake-PKG containers safely (refusing encrypted retail PKGs).
+- **Audio & Preservation:** Clean-room cosine-windowed overlap-add **ATRAC9 IMDCT** kernel + `sceAjmBatchStartBuffer` walking, phase-continuous `AudioMixer::pushResampledStereo()`, 48 kHz AAudio low-latency sink, copy-on-write **Time-Travel Rewind Ring Buffer**, CRC32C-verified zero-page-compressed atomic **`.gstate` v3** save states (v1/v2 compatible), **Orbis Flight Recorder & Stability Doctor** (`A+`–`F`), and runaway spin-loop **Execution Watchdog**.
+- **ARM64 Compat & Fast Tier-0 Interpreter:** 8K pre-decoded direct-slot-chained super-cache (`DecodedInst::nextHint`), peephole `ALU/TEST/INC/DEC + Jcc` fusion, 64-entry TLB, runtime `getauxval(AT_HWCAP)` detection (`NEON`, `CRC32`, `LSE`, `AES`, `FP16`, `DOTPROD`, `SVE`), NEON framebuffer clears & `BGRA→RGBA` swizzles, analytic convex scanline rasterizer, and zero-wait `frameCv_` presentation.
 
-### Project Valkyrie Foundation (`v6.1.0` → `v7.0.0`)
-- **Multi-Module PRX `DynamicLinker` & `OrbisArena`:** Auto-loads `/app0/sce_module/*.prx` / `*.sprx`, adds module-scoped NIDs, weak/strong symbol precedence, `PT_SCE_RELRO`, TLS `DTV`, 64-bit `IFileStream`, dynamic RAM-scaled direct memory pool (up to `5.375 GiB` with `memfd` aliasing on Android/Linux), and epoch-based `DirtyPageTracker`.
-- **AMD Jaguar `AVX1` & `Gunther-DynIR` AArch64 JIT Foundation:** Adds `VEX` (`0xC4`/`0xC5`) 128/256-bit AVX1 decoding, `CPUID` Jaguar AVX1/XSAVE/BMI1/LZCNT, `XGETBV`, live x86-64 → typed SSA `IrBlock` lifter, lazy dead-`RFLAGS` optimizer, clean-room ARMv8-A/NEON emitter, and W^X `AArch64JitBackend` with Fastmem lowering, SMC invalidation, and `.gjit` profile persistence.
-- **Direct GCN 1.1 → SPIR-V 1.3 Compiler, Detiler & BCn Decoder:** Zero-dependency binary SPIR-V 1.3 emitter (VS/PS/CS + structured `OpSelectionMerge`/`OpBranchConditional` + `.gshc` disk cache), `V#`/`T#`/`S#` descriptors, Sea Islands `Thin1D`/`Thin2D` Morton detiler, and BC1–BC5/BC7 Mode 6 → `RGBA8888` decoder.
-- **30 Orbis HLE Modules, ATRAC9 Parser & Android Platform Helpers:** Expands to 30 HLE modules (300+ symbols, adding `libSceAjm`, `libSceVideodec`, `libSceAvPlayer`, `libSceFiber`, `libSceImeDialog`, `libSceSaveDataDialog`, `libSceNpTrophy`, `libSceNet`/`NetCtl`/`Http`/`Ssl`, `libSceRandom`, `libSceDiscMap`, `libSceAudio3d`), ATRAC9 config parser + 7.1→stereo downmixer, `ThermalGovernor.kt` (ADPF), and `ControllerManager.kt` (gyro/accel + rumble).
-
-### Real Gaming & Engine Upgrades (`v6.0.0` → `v6.1.0`)
-- **Cooperative Guest Multi-Threading (`GuestThread` / `Emulator::stepScheduler`):** Real `scePthreadCreate`/`Join`/`Detach`/`Exit`/`Once`/`Rename`, blocking mutexes (`Lock`/`Trylock`/`Unlock`), condvars (`Wait`/`Timedwait`/`Signal`/`Broadcast`), semaphores (`sceKernel*Sema`), and event flags (`sceKernel*EventFlag`) with per-thread stacks & TLS (`fs:[0]`).
-- **`/app0` Game Folder Loader, `DT_INIT_ARRAY` & Fake-PKG Extractor:** `Emulator::loadGameDirectory()` parses `sce_sys/param.sfo`, mounts `/app0`, runs bounded `DT_INIT` and up to 64 **`DT_INIT_ARRAY`** C++ constructors, and boots `eboot.bin`/`eboot.elf`/`eboot.self` directly from disk; `extractFakePkgToDir()` unpacks plain unencrypted fake-PKG entries (refusing encrypted retail PKGs). Tap **`+ /APP0 DIR`** on `01 DECK` to mount extracted game folders.
-- **16 Orbis HLE Modules, Guest `FILE*` stdio & `qsort`/`bsearch`:** Adds `libSceCommonDialog`, `libSceMsgDialog`, `libScePlayGo`, and `libSceNpManager`, VFS-backed `fopen`/`fread`/`fwrite`/`fseek`/`ftell`/`fgets`/`fputs`/`fputc`/`fprintf`, `sceKernelGetdents`/`sceKernelFstat`/`sceKernelGetModuleInfo`, real guest-comparator `qsort`/`bsearch`, directory ops (`mkdir`/`unlink`/`rename`), and C/C++ runtime helpers (`strdup`, `strcasecmp`, `strtod`, `posix_memalign`, `__cxa_guard_*`).
-- **GPU Blending, Bilinear Sprites & Depth Control:** `CB_BLEND0_CONTROL` (opaque/alpha/additive glow), explicit `DB_DEPTH_CONTROL` override, `IT_DRAW_INDEX_OFFSET_2`, `DI_PT_POINTLIST`/`DI_PT_TRIFAN`/`DI_PT_QUADLIST`, `IT_DRAW_SOLID_RECT`, and `IT_DRAW_TEX_QUAD` (RGBA8888 tinted sprites with optional **bilinear filtering** via `flags & 8`).
-- **`.gstate` v3 Multi-Threaded Save States:** Persists `GuestThread` scheduler state, blocking mutexes, semaphores, and event flags with CRC32C verification (keeps full backward compatibility loading `v1` and `v2`).
-
-### Performance & ARM64 Compatibility
-- **Lean Native Release (`3.65 MiB` APK / `3,829,467 bytes`):** Built with `-O3 -DNDEBUG -fomit-frame-pointer -fno-rtti -fno-exceptions` and R8 shrinking. `libgunther.so` is `358,968 B` compressed (`882,984 B` raw) on `arm64-v8a` and `378,255 B` compressed (`998,744 B` raw) on `x86_64`.
-- **Direct-Slot-Chained 8K Super-Cache (`DecodedInst::nextHint`):** Direct-mapped pre-decoded cache with exact per-page SMC invalidation, zero-dirty-write chained `nextHint` pointers (eliminating per-op hashing on tight loops), 64-instruction burst loop, `kEvenParity[256]`, and slice-cached `tlbLookupFast`.
-- **Peephole Super-Instruction Fusion:** Fuses `ALU/TEST/INC/DEC + Jcc` pairs into single cached dispatches (`FusedAluRImmJcc`, `FusedAluRRJcc`, `FusedTestRRJcc`, `FusedIncDecRJcc`), eliminating **1.26M** dispatches on `orbis_selftest.elf`, with expanded IR coverage (`CDQ`/`CQO`, `XCHG`, `XORPS`/`XORPD`/`PXOR`, `MOVAPS`/`MOVUPS`/`MOVDQA`/`MOVDQU`, `CVTSI2SS/SD`, `CVTTSS/SD2SI`, `UCOMISS/SD`).
-- **ARM64 / Snapdragon / Dimensity Compatibility Layer (`core/include/gunther/cpu/arm64_compat.h`):** Runtime `getauxval(AT_HWCAP)` ISA detection (`NEON`, `CRC32`, `LSE`, `AES`, `FP16`, `DOTPROD`, `SVE`, core count, tier label `FLAGSHIP` / `HIGH` / `STD`), 4× unrolled 128-bit NEON framebuffer clears (`vst1q_u32`), NEON `vqtbl1q_u8` `BGRA→RGBA` row swizzles, and runtime-guarded ARMv8 hardware CRC32C (`__builtin_arm_crc32cd`).
-- **Analytic HD Rasterizer & Zero-Wait Presenter:** Half-space analytic scanline clipping `[xL, xR]` with flat-shaded fast paths, incremental `z`/`r`/`g`/`b` stepping, hoisted frustum checks, and zero-lock TLB `VideoOut` reads for **`540p` / `720p` / `1080p` HD**. Frames present via `frameCv_.notify_one()` (no `4 ms` polling) with hybrid OS-sleep + `1.5 ms` `yield()` tail frame pacing.
-
-### Benchmarks (`v4.0.0` → `v5.0.0` → `v5.1.0`)
-Verified with **109/109** passing host C++20 tests (`gunther_tests`). Latest `v6.1.0` host test-suite peaks (Clang 23.1.8 `-O3`): **`orbis_selftest.elf` `50.80 MIPS` (`127.0 FPS`)**, **`orbis_plasma.elf` `36.03 MIPS` (`90.1 FPS`)**, **`orbis_starfield.elf` `6,151.7 FPS`**, and **`orbis_cube.elf` `4,359.7 FPS`**. Prior 3-way same-run progression (`v4.0.0` → `v5.0.0` → `v5.1.0`):
+### Verification & Historical Benchmarks
+- **Pre-`v7.4.0` Baseline (`5d08c7e`):** **`198/198`** passing host C++20 tests (`0 failure(s)`, 0 warnings), R8-shrunk release APK **`4.13 MiB`** (`4,326,551 bytes`, SHA-256 `41B838D33B2B9A81B5C109E5D176F53C5D90758F452501683B6BAA882444467A`). **`v7.4.0`** merged test count and APK size are pending final release verification.
+- **Historical 3-Way Host `-O3` Progression (`v4.0.0` → `v5.0.0` → `v5.1.0`, identical run):**
 
 | Homebrew ELF | Workload | `v4.0.0` | `v5.0.0` (Cache ON) | `v5.1.0` (Fused + Analytic Scanline) | vs `v4.0.0` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -92,22 +77,14 @@ Verified with **109/109** passing host C++20 tests (`gunther_tests`). Latest `v6
 | `orbis_plasma.elf` | Pixel-by-pixel plasma + audio synth (5M instrs) | `343.60 ms` (`14.55 MIPS` / `34.9 FPS`) | `185.10 ms` (`27.01 MIPS` / `64.8 FPS`) | **`173.75 ms` (`28.78 MIPS` / `69.1 FPS`)** | **`1.98×` faster** *(`2.77×` vs OFF)* |
 | `orbis_selftest.elf` | Pixel-by-pixel x86-64 framebuffer (5M instrs) | `227.48 ms` (`21.98 MIPS` / `39.6 FPS`) | `124.63 ms` (`40.12 MIPS` / `72.2 FPS`) | **`113.95 ms` (`43.88 MIPS` / `79.0 FPS`)** | **`2.00×` faster** *(`3.37×` vs OFF)* |
 
-### UI, Orientation & Gameplay
-- **Valkyrie Hardware Emblem (`ValkyrieEmblem.kt`):** Sleek geometric monochrome silicon-die + inverted V-prism emblem with rotating radial calibration ticks, state-reactive pulse bars (`IDLE`, `RUNNING`, `PAUSED`, `FAULT`, `SCAN`, `NOMINAL`), tap-to-ping calibration ring, matching adaptive launcher icon, and hero artwork ([`gunther_emblem.svg`](docs/images/gunther_emblem.svg) / [`gunther_emblem.png`](docs/images/gunther_emblem.png)).
-- **Brutalist Monochrome Hardware UI:** Sharp `2.dp–4.dp` corners, `1.dp` hairlines, dot-matrix canvas, tabular monospace counters (`tnum`), `150 ms` tab crossfade, live Valkyrie telemetry strips (`JIT`, `VK PIPE`, `HLE SYM`, `PRX`, `ARENA`), and a 4-tab inverted bottom deck:
-  - **`01 DECK`:** 2-column cartridge grid with procedural monochrome artwork (`CartridgeArt.kt`), live search, relative last-played timestamps, `SORT: IDX / RECENT / PLAYS / A-Z`, Quick-Resume auto-save strip, live 4-cell Project Valkyrie status strip, persistent imported `.elf`/`.self` library (`LibraryStore`), and per-title overrides (`TitleConfigStore`).
-  - **`02 LAB`:** Header matrix + preservation checksums (`BIN`), live as-you-type SHA-1 NID calculator (`NID`), line-numbered `DISASM` / `GLSL 450` toggle (`GCN`), proportional address-space map + live 128-byte Hex/ASCII viewer (`MEM`), and `A+`–`F` Stability Grade Stamp + **Valkyrie 7.2 Runtime Subsystems** matrix + on-device micro-benchmark (`DOC`).
+### App Screens, Controls & Emulation Subsystems
+- **4-Tab Editorial Deck:**
+  - **`01 DECK`:** Hero Spotlight / Last-Played card, live system-pulse + shader-preload counter strip, 1-tap **5-theme cycle pill** (`PHM` / `VLV` / `MDN` / `MRH` / `STR`), 2-column cartridge grid (`CartridgeArt.kt`), search, `SORT: IDX / RECENT / PLAYS / A-Z`, Quick-Resume auto-save strip, **`LOAD PKG / ELF`**, **`+ /APP0 DIR`**, persistent `LibraryStore`, and per-title overrides (`TitleConfigStore`).
+  - **`02 LAB`:** Header matrix + preservation checksums (`BIN`: Size, CRC32C, FNV-1a 64, SHA-1), live SHA-1 NID calculator (`NID`), `DISASM` / `GLSL 450` viewer (`GCN`), proportional address-space map + 128-byte Hex/ASCII viewer (`MEM`), and `A+`–`F` Stability Grade Stamp + **Valkyrie Runtime Subsystems** matrix + on-device micro-benchmark (`DOC`).
   - **`03 LOGS`:** Live filterable console (`ALL` | `HLE` | `WARN/ERR` | `STDOUT` via `nativeGetStdoutText()`), substring search, follow toggle, Copy All, and Clear.
-  - **`04 SYS`:** Performance presets (`BATTERY 30Hz | BALANCED 60Hz | MAX TURBO`), Vulkan resolution scale (`0.50x–1.00x`), Tier-1 AArch64 hot-loop JIT toggle, Adaptive Thermal Governor (ADPF, `BALANCED | AGGRESSIVE`), 6-axis gyro/motion toggle (`scePad`), connected Bluetooth/USB gamepad readout, haptic test, and settings reset.
-- **Smart Vertical-to-Horizontal Orientation:** `AUTO_LANDSCAPE` (default) keeps menus portrait/natural and automatically switches to `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` on game launch, restoring on exit. Includes `LOCK_PORTRAIT`, `SYSTEM_FREE`, and a mid-game `ROT: L/P` drawer toggle.
-- **Gameplay HUD & Controls:** Sleek `38.dp` landscape top bar, hold-to-turbo (`FF▸`), optional CRT micro-scanlines, `320 ms` boot splash, slide-down Quick Control Drawer (`S0`–`S3` + `AUTO` slots, speed, **live `JIT` / `SCL` / `GYRO` / `ADPF` toggles**, scaling filter, step, reset), Frame Budget Bar, `1% Low FPS`, live `JIT`/`VK PIPE`/`BCn`/`HLE SYM`/`PRX` telemetry, Audio Peak VU bar, rolling 60-sample sparklines, Compact Corner Pill, native `ACTION_SEND` crash report sharing, and Canvas-drawn DualShock 4 touch overlay with live `scePadSetLightBar` RGB strip, dual-motor rumble (`vibL`/`vibS`), and Bluetooth/USB gamepad passthrough.
-
-### Emulation Core & Preservation
-- **x86-64 / SSE4.1 / BMI1 CPU Interpreter (`core/src/cpu/`):** 64-bit GPRs, `RFLAGS`, `FS`/`GS` bases (Orbis TLS `fs:[0]`), `XMM0`–`XMM15`, `CPUID` (AMD Jaguar), `RDTSC`, `SYSCALL`, `DIV`/`IDIV` `#DE` guards, `CMPXCHG`/`XADD`/`MOVBE`/`CRC32C`/`TZCNT`/`LZCNT`/`POPCNT`/`BSWAP`/`CMOVcc`/`SETcc`/`REP` string ops, SSE/SSE2/SSE4.1 scalar & packed FP/int ops, breakpoints, and disassembler.
-- **Orbis Binary Loaders & Authentic NID Linker (`core/src/loader/`):** ELF64 & unencrypted PS4 SELF (`0x1D3D154F`) loader (cleanly refuses encrypted SELFs), RFC 3174 SHA-1 + Orbis suffix 11-char Base64 NID dynamic linker (`DT_NEEDED`, `PT_SCE_DYNLIBDATA`, `JUMP_SLOT`/`GLOB_DAT`/`RELATIVE`/`64`), binary `PARAM.SFO` parser, `\x7FCNT` PKG inspector, and preservation checksums (**Size, CRC32C, FNV-1a 64, SHA-1**).
-- **16 Orbis HLE Modules & Raw Syscalls (`core/src/hle/`):** `libkernel`, `libSceVideoOut`, `libSceGnmDriver`, `libScePad`, `libSceAudioOut`, `libSceSysmodule`, `libSceUserService`, `libSceSystemService`, `libSceRtc`, `libSceLibcInternal`, `libSceSaveData` (`/savedata0`), `libSceAppContent` (`/tmp`), `libSceCommonDialog`, `libSceMsgDialog`, `libScePlayGo`, `libSceNpManager`, plus FreeBSD/Orbis syscalls (`read`, `write`, `open`, `close`, `lseek`, `mmap`, `munmap`, `mprotect`, `clock_gettime`, `gettimeofday`, `nanosleep`, `thr_self`, `sysarch`, `getrandom`, `exit`).
-- **Liverpool PM4 GPU & GCN 1.1 → GLSL 450 Lifter (`core/src/gpu/`):** Parses Type-3 PM4 packets (`SET_*_REG`, `INDEX_TYPE`, `DRAW_INDEX_AUTO`, `DRAW_INDEX_2`, `INDIRECT_BUFFER` chaining, `DMA_DATA`, `EVENT_WRITE_EOP`, `RELEASE_MEM`, `CLEAR_STATE`), depth-buffered RGBA8888 rasterizer, `VideoOut` `R8G8B8A8`/`B8G8R8A8` scanout, GCN 1.1 disassembler, and cached GLSL 450 shader lifter (`translateGcnToGlsl`).
-- **Preservation Safety & Diagnostics:** Copy-on-write **Time-Travel Rewind Ring Buffer**, CRC32C-verified zero-page-compressed atomic **`.gstate` v2** save states (v1 compatible) + auto-save resume thumbnails, **Orbis Flight Recorder & Stability Doctor** (unresolved NID tracker, PM4 opcode histogram, `A+`–`F` grade), and a runaway spin-loop **Execution Watchdog**.
+  - **`04 SYS`:** Performance presets (`BATTERY 30Hz | BALANCED 60Hz | MAX TURBO`), **5 live theme selector**, **`UI SFX` toggle**, **shader pre-warm controls**, Vulkan resolution scale (`0.50x–1.00x`), Tier-1 AArch64 hot-loop JIT toggle, ADPF Thermal Governor (`BALANCED | AGGRESSIVE`), 6-axis gyro/motion toggle, connected Bluetooth/USB gamepad readout, haptic test, and settings reset.
+- **Smart Orientation & Gameplay HUD:** `AUTO_LANDSCAPE` (plus `LOCK_PORTRAIT`, `SYSTEM_FREE`, and mid-game `ROT: L/P`), `38.dp` landscape top bar, hold-to-turbo (`FF▸`), optional CRT micro-scanlines, slide-down Quick Control Drawer (`S0`–`S3` + `AUTO` slots, speed, live `JIT` / `SCL` / `GYRO` / `ADPF` toggles, scaling filter, step, reset), Frame Budget Bar, `1% Low FPS`, Audio Peak VU bar, rolling 60-sample sparklines, Compact Corner Pill, native `ACTION_SEND` crash report sharing, and stylized Canvas-drawn DualShock 4 touch overlay with live `scePadSetLightBar` RGB strip, dual-motor rumble (`vibL`/`vibS`), and Bluetooth/USB gamepad passthrough.
+- **30+ Orbis HLE Modules (300+ Symbols) & Loaders:** `libkernel`, `libSceVideoOut`, `libSceGnmDriver`, `libScePad`, `libSceAudioOut`, `libSceSysmodule`, `libSceUserService`, `libSceSystemService`, `libSceRtc`, `libSceLibcInternal`, `libSceSaveData`, `libSceAppContent`, `libSceCommonDialog`, `libSceMsgDialog`, `libScePlayGo`, `libSceNpManager`, `libSceAjm`, `libSceVideodec`, `libSceAvPlayer`, `libSceFiber`, `libSceImeDialog`, `libSceSaveDataDialog`, `libSceNpTrophy`, `libSceNet`/`NetCtl`/`Http`/`Ssl`, `libSceRandom`, `libSceDiscMap`, `libSceAudio3d`, plus FreeBSD/Orbis syscalls, ELF64/unencrypted fSELF/PRX loading, `PARAM.SFO`, and `\x7FCNT` fake-PKG inspection/extraction.
 
 ---
 
@@ -115,7 +92,7 @@ Verified with **109/109** passing host C++20 tests (`gunther_tests`). Latest `v6
 
 | Title ID | File | What It Exercises |
 | :--- | :--- | :--- |
-| **`BREW00005`** | **`games/BREW00005/` (`ZERO-VECTOR`)** | **Playable 60 FPS `/app0` arcade shooter** — loads `/app0/assets/level.dat`, textured 8×8 RGBA ship/enemy sprites (`IT_DRAW_TEX_QUAD`), additive glow particles (`CB_BLEND0_CONTROL`), plasma bolts, waves, lives, score HUD, DS4 rumble/lightbar, and synthesized laser/boom audio |
+| **`BREW00005`** | **`games/BREW00005/` (`ZERO-VECTOR`)** | **Playable 60 FPS `/app0` arcade shooter** — loads `/app0/assets/level.dat`, textured 8×8 RGBA ship/enemy sprites (`IT_DRAW_TEX_QUAD`), additive glow particles (`CB_BLEND0_CONTROL`), enemy return fire, plasma bolts, waves, lives, score HUD, DS4 rumble/lightbar, and synthesized laser/boom audio |
 | `BREW00001` | `orbis_cube.elf` | 3D rotating cube using x86-64 + SSE2 + `sinf`/`cosf`, real PM4 Type-3 `DRAW_INDEX_AUTO`, DualShock 4 steering, lightbar RGB, stereo audio chime |
 | `BREW00002` | `orbis_plasma.elf` | Animated `VideoOut` pixel buffer plasma + interactive DualShock 4 PCM chord synthesizer on AAudio |
 | `BREW00003` | `orbis_selftest.elf` | Live 8-check diagnostic (ALU, `IDIV`/`CQO`, `CPUID` Jaguar, TLS `fs:[0]`, SSE2 FP, SSE2 `PADDD`, DirectMem, Libc `malloc`/`free`) + live Pad bar |
@@ -126,12 +103,12 @@ Verified with **109/109** passing host C++20 tests (`gunther_tests`). Latest `v6
 
 ## Installing on Android
 
-1. Download the latest APK from [GitHub Releases](https://github.com/simpmix/Gunther/releases/latest), or build `v7.3.0` from source below.
+1. Download the latest APK from [GitHub Releases](https://github.com/simpmix/Gunther/releases/latest), or build `v7.4.0` from source below.
 2. Install on Android 9.0+ (`minSdk 28`, `arm64-v8a` or `x86_64`) via your file manager or ADB:
    ```bash
    adb install -r app-release.apk
    ```
-3. Launch **`ZERO-VECTOR`** (`BREW00005`) or any bundled demo immediately, tap **`+ /APP0 DIR`** to mount an extracted unencrypted Orbis game folder (`eboot.bin` + `sce_sys/param.sfo`), or tap **`LOAD BIN / PKG`** to launch an `.elf`/`.self` or extract/inspect an unencrypted fake `.pkg`.
+3. Wait briefly through the live shader-preloading startup screen (or tap `SKIP` to enter immediately while caching finishes in the background), then launch **`ZERO-VECTOR`** (`BREW00005`) or any bundled demo, tap **`+ /APP0 DIR`** to mount an extracted unencrypted Orbis game folder (`eboot.bin` + `sce_sys/param.sfo`), or tap **`LOAD PKG / ELF`** to launch an `.elf`/`.self` or extract/inspect an unencrypted fake `.pkg`.
 
 ---
 
