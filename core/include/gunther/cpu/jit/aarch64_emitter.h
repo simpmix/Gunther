@@ -124,6 +124,10 @@ public:
     void fdiv4s(u8 vd, u8 vn, u8 vm);
     void fmax4s(u8 vd, u8 vn, u8 vm);
     void fmin4s(u8 vd, u8 vn, u8 vm);
+    void fcmgt4s(u8 vd, u8 vn, u8 vm);
+    void bsl16b(u8 vd, u8 vn, u8 vm);
+    void fmovOne4s(u8 vd);
+    void movLaneS(u8 vd, u8 dstLane, u8 vn, u8 srcLane);
     void fmla4s(u8 vd, u8 vn, u8 vm);
     void fsqrt4s(u8 vd, u8 vn);
     void vand16b(u8 vd, u8 vn, u8 vm);

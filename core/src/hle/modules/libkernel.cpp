@@ -609,8 +609,35 @@ void registerLibKernel(HleRegistry& reg) {
         std::string path = ctx.mem.readCString(cpu.gpr[RDI]);
         cpu.gpr[RAX] = ctx.vfs.exists(path) ? SCE_OK : static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_ENOENT));
     });
-    reg.registerFunc(kMod, "scePthreadMutexattrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
-    reg.registerFunc(kMod, "scePthreadMutexattrSettype", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadMutexattrInit", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) {
+            ctx.mem.write(cpu.gpr[RDI] + 0, static_cast<i32>(1)); // SCE_PTHREAD_MUTEX_ERRORCHECK (default)
+            ctx.mem.write(cpu.gpr[RDI] + 4, static_cast<i32>(0)); // protocol: NONE
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadMutexattrSettype", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) {
+            ctx.mem.write(cpu.gpr[RDI] + 0, static_cast<i32>(cpu.gpr[RSI]));
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadMutexattrGettype", [](HleContext& ctx, CpuState& cpu) {
+        i32 type = 1;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI] + 0, type);
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], type);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadMutexattrSetprotocol", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI] + 4, static_cast<i32>(cpu.gpr[RSI]));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadMutexattrGetprotocol", [](HleContext& ctx, CpuState& cpu) {
+        i32 proto = 0;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI] + 4, proto);
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], proto);
+        cpu.gpr[RAX] = SCE_OK;
+    });
     reg.registerFunc(kMod, "scePthreadMutexattrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadCondWait", [](HleContext& ctx, CpuState& cpu) {
         if (!ctx.hasMultipleThreads()) { cpu.gpr[RAX] = SCE_OK; return; }
@@ -942,8 +969,54 @@ void registerLibKernel(HleRegistry& reg) {
         cpu.gpr[RAX] = static_cast<u64>(wrote);
     });
     reg.registerFunc(kMod, "sceKernelGetCpuFrequency", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1600000000ULL; });
-    reg.registerFunc(kMod, "scePthreadCondattrInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadCondattrInit", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<i32>(4)); // CLOCK_MONOTONIC
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadCondattrSetclock", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<i32>(cpu.gpr[RSI]));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadCondattrGetclock", [](HleContext& ctx, CpuState& cpu) {
+        i32 clk = 4;
+        if (cpu.gpr[RDI] != 0) ctx.mem.read(cpu.gpr[RDI], clk);
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], clk);
+        cpu.gpr[RAX] = SCE_OK;
+    });
     reg.registerFunc(kMod, "scePthreadCondattrDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadBarrierInit", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<u32>(cpu.gpr[RDX] > 0 ? cpu.gpr[RDX] : 1u));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadBarrierWait", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(-1)); // SCE_PTHREAD_BARRIER_SERIAL_THREAD
+    });
+    reg.registerFunc(kMod, "scePthreadBarrierDestroy", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "sceKernelYield", [](HleContext& ctx, CpuState& cpu) {
+        if (ctx.hasMultipleThreads()) ctx.yieldRequested.store(true, std::memory_order_release);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelReadTsc", [](HleContext& ctx, CpuState& cpu) {
+        cpu.gpr[RAX] = ctx.elapsedUs() * 1600ULL; // Monotonic 1.6 GHz Jaguar TSC
+    });
+    reg.registerFunc(kMod, "sceKernelGetTscFrequency", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = 1600000000ULL;
+    });
+    reg.registerFunc(kMod, "sceKernelGetCpumode", [](HleContext&, CpuState& cpu) {
+        cpu.gpr[RAX] = 0; // SCE_KERNEL_CPUMODE_6CPU
+    });
+    reg.registerFunc(kMod, "sceKernelGetCpuUsage", [](HleContext& ctx, CpuState& cpu) {
+        // SceKernelCpuUsage (24 bytes: 6x u32 per-thread/core usage permille)
+        VAddr outPtr = cpu.gpr[RDI];
+        if (outPtr != 0) {
+            ctx.mem.zeroRange(outPtr, 24);
+            u32 active = std::clamp<u32>(ctx.activeThreadCount.load(std::memory_order_relaxed), 1u, 6u);
+            for (u32 i = 0; i < active; ++i) {
+                ctx.mem.write(outPtr + i * 4u, static_cast<u32>(i == 0 ? 350u : 150u));
+            }
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
     reg.registerFunc(kMod, "scePthreadSetaffinity", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "scePthreadGetaffinity", [](HleContext& ctx, CpuState& cpu) {
         if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u64>(0x3FULL)); // 6 Jaguar cores

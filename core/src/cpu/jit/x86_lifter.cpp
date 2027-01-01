@@ -521,16 +521,23 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             if (((modrm >> 6) & 3u) == 3u) {
                 const bool plainPs = (!op66 && !repF3 && !repF2);
                 const bool bitwisePsPd = (!repF3 && !repF2);
+                const bool packedInt66 = (op66 && !repF3 && !repF2);
                 IrOp vop = IrOp::Nop;
+                bool isUnary = false;
                 if (op2 == 0x58 && plainPs) vop = IrOp::VecAddF32;
                 else if (op2 == 0x5C && plainPs) vop = IrOp::VecSubF32;
                 else if (op2 == 0x59 && plainPs) vop = IrOp::VecMulF32;
                 else if (op2 == 0x5E && plainPs) vop = IrOp::VecDivF32;
                 else if (op2 == 0x5D && plainPs) vop = IrOp::VecMinF32;
                 else if (op2 == 0x5F && plainPs) vop = IrOp::VecMaxF32;
+                else if (op2 == 0x51 && plainPs) { vop = IrOp::VecSqrtF32; isUnary = true; }
+                else if (op2 == 0x52 && plainPs) { vop = IrOp::VecRsqrtF32; isUnary = true; }
+                else if (op2 == 0x53 && plainPs) { vop = IrOp::VecRcpF32; isUnary = true; }
                 else if (op2 == 0x54 && bitwisePsPd) vop = IrOp::VecAnd;
                 else if (op2 == 0x56 && bitwisePsPd) vop = IrOp::VecOr;
                 else if (op2 == 0x57 && bitwisePsPd) vop = IrOp::VecXor;
+                else if (op2 == 0xFE && packedInt66) vop = IrOp::VecAddI32;
+                else if (op2 == 0xFA && packedInt66) vop = IrOp::VecSubI32;
                 if (vop != IrOp::Nop) {
                     pos++;
                     u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
@@ -539,7 +546,21 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                     ins.op = vop;
                     ins.type = IrType::Void;
                     ins.reg = dst;
-                    ins.imm = static_cast<u64>(dst) | (static_cast<u64>(src) << 4);
+                    ins.imm = isUnary ? static_cast<u64>(src)
+                                      : (static_cast<u64>(dst) | (static_cast<u64>(src) << 4));
+                    blk.emit(ins);
+                    handled = true;
+                } else if (op2 == 0xC6 && plainPs && pos + 1 < avail) {
+                    // SHUFPS xmm, xmm, imm8 (strictly plain PS; SHUFPD/F3/F2 rejected)
+                    pos++;
+                    u8 imm8 = readU8(buf, pos);
+                    u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+                    u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                    IrInst ins{};
+                    ins.op = IrOp::VecShuffleF32;
+                    ins.type = IrType::Void;
+                    ins.reg = dst;
+                    ins.imm = static_cast<u64>(dst) | (static_cast<u64>(src) << 4) | (static_cast<u64>(imm8) << 8);
                     blk.emit(ins);
                     handled = true;
                 } else if (bitwisePsPd && (op2 == 0x28 || op2 == 0x29 || (plainPs && (op2 == 0x10 || op2 == 0x11)) ||

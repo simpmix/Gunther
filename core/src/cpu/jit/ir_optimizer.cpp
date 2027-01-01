@@ -40,6 +40,9 @@ bool hasSideEffect(IrOp op) {
         case IrOp::VecXor:
         case IrOp::VecAddI32:
         case IrOp::VecSubI32:
+        case IrOp::VecRsqrtF32:
+        case IrOp::VecRcpF32:
+        case IrOp::VecShuffleF32:
             return true;
         default:
             return false;

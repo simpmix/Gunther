@@ -374,6 +374,25 @@ void Emulator::updateCpuSnapshotLocked() {
     cachedCpuSnapshot_ = cpu_.state();
     cachedCpuMix_ = cpu_.mixStats();
     cachedDisasm_ = cpu_.disassembleAt(cachedCpuSnapshot_.rip);
+    lastDisasmRip_ = cachedCpuSnapshot_.rip;
+}
+
+void Emulator::publishCpuSnapshot() {
+    // Capture state and disassemble outside teleMutex_ so UI polling never blocks on memory reads/formatting.
+    CpuState snap = cpu_.state();
+    CpuMixStats mix = cpu_.mixStats();
+    std::string disasm;
+    const bool ripChanged = (snap.rip != lastDisasmRip_);
+    if (ripChanged) {
+        disasm = cpu_.disassembleAt(snap.rip);
+    }
+    std::lock_guard<std::mutex> lock(teleMutex_);
+    cachedCpuSnapshot_ = std::move(snap);
+    cachedCpuMix_ = mix;
+    if (ripChanged) {
+        cachedDisasm_ = std::move(disasm);
+        lastDisasmRip_ = cachedCpuSnapshot_.rip;
+    }
 }
 
 void Emulator::recordFrameSample(f32 frameMs, f32 mips) {
@@ -860,17 +879,27 @@ void Emulator::workerLoop() {
     VAddr prevRip = ~0ULL;
     std::array<u64, 16> spinGprSnap{};
     u64 spinRflagsSnap = 0;
+    bool wasPaused = false;
 
     while (!quitWorker_.load()) {
         {
             std::unique_lock<std::mutex> lock(stateMutex_);
             if (paused_.load()) {
+                wasPaused = true;
                 cv_.wait_for(lock, std::chrono::milliseconds(16), [this] {
                     return quitWorker_.load() || !paused_.load();
                 });
-                nextFrameDeadlineUs = steadyNowUs();
-                lastFrameStampUs = nextFrameDeadlineUs;
+                const u64 now = steadyNowUs();
+                nextFrameDeadlineUs = now;
+                lastFrameStampUs = now;
                 continue;
+            }
+            if (wasPaused) {
+                wasPaused = false;
+                const u64 now = steadyNowUs();
+                nextFrameDeadlineUs = now;
+                lastFrameStampUs = now;
+                lastFrameInstrs = cpu_.state().instructionsExecuted;
             }
             workerInSlice_.store(true, std::memory_order_release);
         }
@@ -903,11 +932,8 @@ void Emulator::workerLoop() {
             stopReason = alive ? StepOutcome::Ok : StepOutcome::Halted;
         }
 
-        // Publish thread-safe snapshot for UI polling
-        {
-            std::lock_guard<std::mutex> lock(teleMutex_);
-            updateCpuSnapshotLocked();
-        }
+        // Publish thread-safe snapshot for UI polling without holding teleMutex_ during disassembly
+        publishCpuSnapshot();
 
         bool flipped = (ctx_.pendingVblankFlips.load(std::memory_order_relaxed) != flipsBefore);
         u64 sleepUs = 0;
@@ -938,12 +964,19 @@ void Emulator::workerLoop() {
 
             f32 speed = speedMultiplier_.load(std::memory_order_relaxed);
             if (speed > 0.01f) {
-                u64 effectiveBudget = static_cast<u64>(static_cast<f32>(baseFrameBudgetUs) / speed);
-                nextFrameDeadlineUs += std::max<u64>(effectiveBudget, 1000ULL);
-                u64 now = steadyNowUs();
+                const u64 clampedBudget = std::max<u64>(
+                    static_cast<u64>(static_cast<f32>(baseFrameBudgetUs) / speed), 1000ULL);
+                nextFrameDeadlineUs += clampedBudget;
+                const u64 now = steadyNowUs();
+                const u64 maxLagUs = std::min<u64>(clampedBudget * 2ULL, 50000ULL);
                 if (now < nextFrameDeadlineUs) {
+                    // Clamp forward deadline too in case speedMultiplier was just increased mid-run.
+                    if (nextFrameDeadlineUs - now > clampedBudget * 2ULL) {
+                        nextFrameDeadlineUs = now + clampedBudget;
+                    }
                     sleepUs = nextFrameDeadlineUs - now;
-                } else if (now - nextFrameDeadlineUs > 100000ULL) {
+                } else if (now - nextFrameDeadlineUs > maxLagUs) {
+                    // Drop runaway deadline debt after suspend/resume or heavy stall to avoid fast-forward spikes.
                     nextFrameDeadlineUs = now;
                 }
             }
