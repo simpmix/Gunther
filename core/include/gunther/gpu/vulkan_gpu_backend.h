@@ -5,9 +5,12 @@
 #include "gunther/gpu/shader_recompiler/gcn_spirv_compiler.h"
 #include "gunther/gpu/texture_cache/texture_cache.h"
 
+#include <atomic>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace gunther {
 class MemoryManager;
@@ -69,6 +72,36 @@ public:
     bool saveShaderCacheIfDirty(const std::string& path) const;
     bool hasUnsavedShaders() const;
 
+    struct PreloadProgress {
+        const char* phase = "CACHE"; // "CACHE" | "SPIRV" | "VULKAN" | "READY"
+        std::string detail;
+        f32 progress = 0.0f;
+        u32 shadersCached = 0;
+        u32 shadersCompiled = 0;
+        u32 pipelinesWarmed = 0;
+        u64 elapsedMs = 0;
+    };
+
+    struct PreloadResult {
+        u32 shadersCached = 0;
+        u32 shadersCompiled = 0;
+        u32 shadersSkipped = 0;
+        u32 shadersFailed = 0;
+        std::vector<shader::CompiledSpirvShader> starterShaders;
+        std::vector<u32> bcnComputeSpirv;
+        u64 bcnComputeHash = 0;
+        bool savedCache = false;
+    };
+
+    // Safely loads cachePath (if not already loaded), compiles missing starter GCN 1.1
+    // shaders into PersistentShaderCache (skipping already-cached hashes), and saves
+    // cachePath atomically when dirty.
+    PreloadResult preloadShaders(
+        const std::string& cachePath,
+        bool relaxedFrag,
+        std::function<void(const PreloadProgress&)> progressCb = nullptr,
+        const std::atomic<bool>* cancelFlag = nullptr);
+
     // Optional native Vulkan hooks for creating real VkShaderModules / VkPipelines & submitting draws
     using CompilePipelineHook = bool (*)(const PipelineKey& key,
                                          const shader::CompiledSpirvShader& vs,
@@ -119,6 +152,7 @@ private:
     MemoryManager& mem_;
     mutable std::mutex mutex_;
     shader::PersistentShaderCache shaderCache_;
+    std::string loadedCachePath_;
     std::unordered_map<StageAddrKey, StageL1Entry, StageAddrKeyHash> stageL1Cache_;
     gcn::TextureCache texCache_;
     std::unordered_map<PipelineKey, bool, PipelineKeyHash> pipelineCache_;

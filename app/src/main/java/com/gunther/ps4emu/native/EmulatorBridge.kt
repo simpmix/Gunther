@@ -65,6 +65,9 @@ object EmulatorBridge {
     external fun nativeTranslateSampleGcnToGlsl(): String
     external fun nativeCompileSampleGcnToSpirv(): String
     external fun nativeClearShaderCache()
+    external fun nativeStartPreload()
+    external fun nativeGetPreloadStatusJson(): String
+    external fun nativePrewarmGameShaders(dirOrId: String)
     external fun nativeGetMemoryMapText(): String
     external fun nativeGetVulkanInfo(): String
     external fun nativeSetFilterLinear(linear: Boolean)

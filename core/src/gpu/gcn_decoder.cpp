@@ -18,6 +18,10 @@ const char* sop2Name(u32 op) {
         case 1: return "s_sub_u32";
         case 2: return "s_add_i32";
         case 3: return "s_sub_i32";
+        case 6: return "s_min_i32";
+        case 7: return "s_min_u32";
+        case 8: return "s_max_i32";
+        case 9: return "s_max_u32";
         case 10: return "s_cselect_b32";
         case 14: return "s_and_b32";
         case 15: return "s_and_b64";
@@ -40,6 +44,7 @@ const char* sop1Name(u32 op) {
         case 32: return "s_swappc_b64";
         case 33: return "s_setpc_b64";
         case 36: return "s_and_saveexec_b64";
+        case 52: return "s_abs_i32";
         default: return "s_sop1_op";
     }
 }
@@ -132,8 +137,33 @@ const char* vop1Name(u32 op) {
         case 51: return "v_sqrt_f32";
         case 53: return "v_sin_f32";
         case 54: return "v_cos_f32";
+        case 55: return "v_not_b32";
+        case 56: return "v_bfrev_b32";
+        case 57: return "v_ffbh_u32";
+        case 58: return "v_ffbl_b32";
         default: return "v_vop1_op";
     }
+}
+
+const char* vopcName(u32 op) {
+    static constexpr const char* kF32Names[16] = {
+        "v_cmp_f_f32",   "v_cmp_lt_f32",  "v_cmp_eq_f32",  "v_cmp_le_f32",
+        "v_cmp_gt_f32",  "v_cmp_lg_f32",  "v_cmp_ge_f32",  "v_cmp_o_f32",
+        "v_cmp_u_f32",   "v_cmp_nge_f32", "v_cmp_nlg_f32", "v_cmp_ngt_f32",
+        "v_cmp_nle_f32", "v_cmp_neq_f32", "v_cmp_nlt_f32", "v_cmp_tru_f32",
+    };
+    static constexpr const char* kI32Names[8] = {
+        "v_cmp_f_i32",  "v_cmp_lt_i32", "v_cmp_eq_i32", "v_cmp_le_i32",
+        "v_cmp_gt_i32", "v_cmp_lg_i32", "v_cmp_ge_i32", "v_cmp_t_i32",
+    };
+    static constexpr const char* kU32Names[8] = {
+        "v_cmp_f_u32",  "v_cmp_lt_u32", "v_cmp_eq_u32", "v_cmp_le_u32",
+        "v_cmp_gt_u32", "v_cmp_lg_u32", "v_cmp_ge_u32", "v_cmp_t_u32",
+    };
+    if ((op >= 0x80u && op <= 0x8Fu) || (op >= 0xA0u && op <= 0xAFu)) return kI32Names[op & 7u];
+    if ((op >= 0xC0u && op <= 0xCFu) || (op >= 0xE0u && op <= 0xEFu)) return kU32Names[op & 7u];
+    if (op <= 0x3Fu) return kF32Names[op & 0xFu];
+    return "v_cmp_op";
 }
 
 const char* mimgName(u32 op) {
@@ -196,12 +226,15 @@ const char* vop3Name(u32 op) {
         case 336: return "v_alignbit_b32";
         case 340: return "v_med3_f32";
         case 342: return "v_mad_legacy_f32";
+        case 349: return "v_sad_u32";
         case 360: return "v_bcnt_u32_b32";
         case 361: return "v_mul_lo_u32";
         case 362: return "v_mul_hi_u32";
         case 363: return "v_mul_lo_i32";
         case 364: return "v_mul_hi_i32";
         case 367: return "v_ldexp_f32";
+        case 441: return "v_ffbh_u32";
+        case 442: return "v_ffbl_b32";
         default: return "v_vop3_op";
     }
 }
@@ -362,9 +395,9 @@ GcnShaderSummary analyzeGcnShader(const u8* code, std::size_t sizeBytes, std::si
                 info.sizeBytes = 8;
             }
             info.encoding = "VOPC";
-            info.mnemonic = "v_cmp_op";
+            info.mnemonic = vopcName(op);
             summary.maxVgpr = std::max(summary.maxVgpr, vsrc1);
-            std::snprintf(buf, sizeof(buf), "v_cmp_%u vcc, src(%u), v%u", op, src0, vsrc1);
+            std::snprintf(buf, sizeof(buf), "%s vcc, src(%u), v%u", info.mnemonic.c_str(), src0, vsrc1);
             info.disassembly = buf;
             summary.aluOps++;
         } else if ((w0 & 0xFC000000u) == 0xF8000000u && pos + 8 <= sizeBytes) {

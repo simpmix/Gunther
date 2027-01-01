@@ -19,6 +19,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>
 #include <jni.h>
 #include <mutex>
 #include <sstream>
@@ -43,6 +44,27 @@ struct EngineHolder {
     std::atomic<bool> frameReadyFlag_{false};
     std::string cacheDir_;
     std::vector<gunther::f32> drawVertScratch_;
+
+    struct PreloadSnapshot {
+        bool running = false;
+        bool done = false;
+        std::string phase = "CACHE";
+        std::string detail = "Idle";
+        gunther::f32 progress = 0.0f;
+        gunther::u32 shadersCached = 0;
+        gunther::u32 shadersCompiled = 0;
+        gunther::u32 pipelinesWarmed = 0;
+        gunther::u64 elapsedMs = 0;
+    };
+    mutable std::mutex preloadStateMutex_;
+    PreloadSnapshot preloadStatus_{};
+    std::mutex preloadThreadMutex_;
+    std::thread preloadThread_;
+    std::atomic<bool> preloadRunning_{false};
+    std::atomic<bool> preloadStop_{false};
+    std::atomic<bool> preloadDone_{false};
+    std::atomic<bool> preloadSpirvReady_{false};
+    mutable std::mutex cacheDirMutex_;
 
     EngineHolder() : vkBackend(emulator.memory()), audioSink(emulator.audio()) {
         vkBackend.setPipelineHook([](const gunther::gpu::PipelineKey& key,
@@ -127,6 +149,7 @@ struct EngineHolder {
     }
 
     ~EngineHolder() {
+        stopPreload();
         savePersistentCaches();
         emulator.setFrameReadyCallback(nullptr);
         stopPresenter();
@@ -134,10 +157,224 @@ struct EngineHolder {
         emulator.stop();
     }
 
+    std::string getCacheDir() const {
+        std::lock_guard<std::mutex> lock(cacheDirMutex_);
+        return cacheDir_;
+    }
+
+    void setCacheDir(const std::string& dir) {
+        std::lock_guard<std::mutex> lock(cacheDirMutex_);
+        cacheDir_ = dir;
+    }
+
     void savePersistentCaches() const {
-        if (cacheDir_.empty()) return;
-        vkBackend.saveShaderCacheIfDirty(cacheDir_ + "/gunther_shaders.gshc");
-        renderer.savePipelineCacheIfDirty(cacheDir_ + "/gunther_vk.pcache");
+        const std::string dir = getCacheDir();
+        if (dir.empty()) return;
+        vkBackend.saveShaderCacheIfDirty(dir + "/gunther_shaders.gshc");
+        renderer.savePipelineCacheIfDirty(dir + "/gunther_vk.pcache");
+    }
+
+    void updatePreloadStatus(const PreloadSnapshot& snap) {
+        std::lock_guard<std::mutex> lock(preloadStateMutex_);
+        preloadStatus_ = snap;
+    }
+
+    PreloadSnapshot getPreloadStatus() const {
+        std::lock_guard<std::mutex> lock(preloadStateMutex_);
+        return preloadStatus_;
+    }
+
+    void stopPreload() {
+        preloadStop_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(preloadThreadMutex_);
+        if (preloadThread_.joinable()) {
+            preloadThread_.join();
+        }
+        preloadRunning_.store(false, std::memory_order_release);
+    }
+
+    void resetPreloadState() {
+        stopPreload();
+        preloadDone_.store(false, std::memory_order_release);
+        preloadSpirvReady_.store(false, std::memory_order_release);
+        PreloadSnapshot snap;
+        updatePreloadStatus(snap);
+    }
+
+    void startPreload(const std::string& reasonLabel = "", bool allowWarmWhenDone = false) {
+        std::lock_guard<std::mutex> lock(preloadThreadMutex_);
+        if (preloadRunning_.load(std::memory_order_acquire)) return;
+        if (preloadDone_.load(std::memory_order_acquire) && !allowWarmWhenDone &&
+            !renderer.hasPendingWarmShaders()) {
+            return;
+        }
+        if (preloadThread_.joinable()) {
+            preloadThread_.join();
+        }
+        preloadStop_.store(false, std::memory_order_release);
+        preloadRunning_.store(true, std::memory_order_release);
+
+        {
+            PreloadSnapshot init;
+            init.running = true;
+            init.done = false;
+            init.phase = "CACHE";
+            init.detail = reasonLabel.empty() ? "Scanning shader cache" : reasonLabel;
+            init.progress = 0.04f;
+            init.shadersCached = static_cast<gunther::u32>(vkBackend.cachedShaderCount());
+            updatePreloadStatus(init);
+        }
+
+        preloadThread_ = std::thread([this, reasonLabel]() {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto elapsedMs = [&]() -> gunther::u64 {
+                return static_cast<gunther::u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            };
+            const std::string dir = getCacheDir();
+            const std::string gshcPath = dir.empty() ? "" : (dir + "/gunther_shaders.gshc");
+            const std::string pcachePath = dir.empty() ? "" : (dir + "/gunther_vk.pcache");
+#if defined(__ANDROID__)
+            constexpr bool kRelaxedFrag = true;
+#else
+            constexpr bool kRelaxedFrag = false;
+#endif
+            gunther::u32 shadersCached = static_cast<gunther::u32>(vkBackend.cachedShaderCount());
+            gunther::u32 shadersCompiled = 0;
+            gunther::u32 pipelinesWarmed = 0;
+
+            auto res = vkBackend.preloadShaders(
+                gshcPath, kRelaxedFrag,
+                [&](const gunther::gpu::LiverpoolVkBackend::PreloadProgress& p) {
+                    shadersCached = p.shadersCached;
+                    shadersCompiled = p.shadersCompiled;
+                    PreloadSnapshot s;
+                    s.running = true;
+                    s.done = false;
+                    s.phase = p.phase;
+                    s.detail = reasonLabel.empty() ? p.detail : (reasonLabel + " · " + p.detail);
+                    s.progress = p.progress;
+                    s.shadersCached = p.shadersCached;
+                    s.shadersCompiled = p.shadersCompiled;
+                    s.pipelinesWarmed = pipelinesWarmed;
+                    s.elapsedMs = elapsedMs();
+                    updatePreloadStatus(s);
+                },
+                &preloadStop_);
+
+            shadersCached = res.shadersCached;
+            shadersCompiled = res.shadersCompiled;
+
+            if (!preloadStop_.load(std::memory_order_acquire)) {
+                // Build representative VS x PS & CS pipeline warmup specs from starter bank.
+                std::vector<const gunther::shader::CompiledSpirvShader*> vsList;
+                std::vector<const gunther::shader::CompiledSpirvShader*> psList;
+                std::vector<gunther::android::WarmComputeSpec> csSpecs;
+                for (const auto& sh : res.starterShaders) {
+                    if (!sh.valid) continue;
+                    if (sh.stage == gunther::shader::SpvStage::Vertex) vsList.push_back(&sh);
+                    else if (sh.stage == gunther::shader::SpvStage::Fragment) psList.push_back(&sh);
+                    else if (sh.stage == gunther::shader::SpvStage::GLCompute) {
+                        csSpecs.push_back({sh.contentHash, sh.spirv});
+                    }
+                }
+                if (!res.bcnComputeSpirv.empty() && res.bcnComputeHash != 0) {
+                    csSpecs.push_back({res.bcnComputeHash, res.bcnComputeSpirv});
+                }
+
+                std::vector<gunther::android::WarmGraphicsSpec> gfxSpecs;
+                if (!vsList.empty() && !psList.empty()) {
+                    for (std::size_t i = 0; i < psList.size(); ++i) {
+                        const auto* vs = vsList[i % vsList.size()];
+                        const auto* ps = psList[i];
+                        gunther::gpu::PipelineKey pk{};
+                        pk.vsHash = vs->contentHash;
+                        pk.psHash = ps->contentHash;
+                        pk.blendMode = 0u;
+                        pk.cullMode = 0u;
+                        pk.depthControl = 0u;
+                        pk.primitiveType = 4u;
+                        gfxSpecs.push_back({
+                            gunther::gpu::LiverpoolVkBackend::hashPipelineKey(pk),
+                            pk.blendMode, pk.cullMode, pk.depthControl, pk.primitiveType,
+                            vs->spirv, ps->spirv
+                        });
+                    }
+                }
+                renderer.queueWarmShaders(std::move(gfxSpecs), std::move(csSpecs));
+                preloadSpirvReady_.store(true, std::memory_order_release);
+
+                const auto vi = renderer.deviceInfo();
+                if (vi.active && !vi.usingFallback) {
+                    PreloadSnapshot vs;
+                    vs.running = true;
+                    vs.done = false;
+                    vs.phase = "VULKAN";
+                    vs.detail = "Warming VkPipelineCache";
+                    vs.progress = 0.78f;
+                    vs.shadersCached = shadersCached;
+                    vs.shadersCompiled = shadersCompiled;
+                    vs.pipelinesWarmed = pipelinesWarmed;
+                    vs.elapsedMs = elapsedMs();
+                    updatePreloadStatus(vs);
+
+                    pipelinesWarmed = renderer.warmStarterPipelines([&](gunther::u32 done, gunther::u32 total) {
+                        PreloadSnapshot wp;
+                        wp.running = true;
+                        wp.done = false;
+                        wp.phase = "VULKAN";
+                        wp.detail = "Warming pipeline " + std::to_string(done) + "/" + std::to_string(total);
+                        const gunther::f32 frac = total > 0 ? (static_cast<gunther::f32>(done) / static_cast<gunther::f32>(total)) : 1.0f;
+                        wp.progress = 0.78f + 0.18f * frac;
+                        wp.shadersCached = shadersCached;
+                        wp.shadersCompiled = shadersCompiled;
+                        wp.pipelinesWarmed = done;
+                        wp.elapsedMs = elapsedMs();
+                        updatePreloadStatus(wp);
+                    });
+
+                    if (!pcachePath.empty()) {
+                        renderer.savePipelineCacheIfDirty(pcachePath);
+                    }
+                } else {
+                    PreloadSnapshot vs;
+                    vs.running = true;
+                    vs.done = false;
+                    vs.phase = "VULKAN";
+                    vs.detail = "Shaders queued for Vulkan attach";
+                    vs.progress = 0.90f;
+                    vs.shadersCached = shadersCached;
+                    vs.shadersCompiled = shadersCompiled;
+                    vs.pipelinesWarmed = 0u;
+                    vs.elapsedMs = elapsedMs();
+                    updatePreloadStatus(vs);
+                }
+
+                if (!gshcPath.empty()) {
+                    vkBackend.saveShaderCacheIfDirty(gshcPath);
+                }
+            }
+
+            const bool cancelled = preloadStop_.load(std::memory_order_acquire);
+            PreloadSnapshot doneSnap;
+            doneSnap.running = false;
+            doneSnap.done = !cancelled;
+            doneSnap.phase = cancelled ? "CACHE" : "READY";
+            doneSnap.detail = cancelled
+                ? "Preload cancelled"
+                : ("Ready (" + std::to_string(shadersCached) + " cached, " +
+                   std::to_string(pipelinesWarmed) + " pipelines)");
+            doneSnap.progress = cancelled ? 0.0f : 1.0f;
+            doneSnap.shadersCached = shadersCached;
+            doneSnap.shadersCompiled = shadersCompiled;
+            doneSnap.pipelinesWarmed = pipelinesWarmed;
+            doneSnap.elapsedMs = elapsedMs();
+            if (!cancelled) {
+                preloadDone_.store(true, std::memory_order_release);
+            }
+            preloadRunning_.store(false, std::memory_order_release);
+            updatePreloadStatus(doneSnap);
+        });
     }
 
     void startPresenter() {
@@ -215,9 +452,12 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeConfigure(
     cfg.dataRootDir = jstrToStd(env, dataDir);
     cfg.userName = jstrToStd(env, userName);
     if (cfg.userName.empty()) cfg.userName = "GuntherPlayer";
-    if (!cfg.dataRootDir.empty() && engine().cacheDir_ != cfg.dataRootDir) {
-        engine().cacheDir_ = cfg.dataRootDir;
+    if (!cfg.dataRootDir.empty() && engine().getCacheDir() != cfg.dataRootDir) {
+        engine().setCacheDir(cfg.dataRootDir);
         engine().vkBackend.loadShaderCache(cfg.dataRootDir + "/gunther_shaders.gshc");
+        if (engine().vkBackend.hasUnsavedShaders()) {
+            engine().vkBackend.saveShaderCacheIfDirty(cfg.dataRootDir + "/gunther_shaders.gshc");
+        }
     }
     engine().emulator.configure(cfg);
     if (cfg.audioEnabled) engine().audioSink.start();
@@ -275,8 +515,12 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeAttachSurface(
         engine().renderer.attachSurface(win);
         ANativeWindow_release(win); // attachSurface holds its own ref
         engine().vkBackend.clearPipelineCaches(); // New VkDevice has empty pipeline maps; recompile cleanly
-        if (!engine().cacheDir_.empty()) {
-            engine().renderer.loadPipelineCache(engine().cacheDir_ + "/gunther_vk.pcache");
+        const std::string cdir = engine().getCacheDir();
+        if (!cdir.empty()) {
+            engine().renderer.loadPipelineCache(cdir + "/gunther_vk.pcache");
+        }
+        if (engine().renderer.hasPendingWarmShaders() || engine().preloadSpirvReady_.load(std::memory_order_acquire)) {
+            engine().startPreload("Warming Vulkan pipelines", true);
         }
         engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
         engine().startPresenter();
@@ -293,8 +537,12 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSurfaceChanged(
         ANativeWindow_release(win);
         if (deviceRecreated) {
             engine().vkBackend.clearPipelineCaches(); // New VkDevice has empty pipeline maps; recompile cleanly
-            if (!engine().cacheDir_.empty()) {
-                engine().renderer.loadPipelineCache(engine().cacheDir_ + "/gunther_vk.pcache");
+            const std::string cdir = engine().getCacheDir();
+            if (!cdir.empty()) {
+                engine().renderer.loadPipelineCache(cdir + "/gunther_vk.pcache");
+            }
+            if (engine().renderer.hasPendingWarmShaders() || engine().preloadSpirvReady_.load(std::memory_order_acquire)) {
+                engine().startPreload("Re-warming Vulkan pipelines", true);
             }
         }
         engine().lastPresentedFrameId.store(0, std::memory_order_relaxed);
@@ -867,12 +1115,58 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetResolutionScale(JNIEnv*, 
 
 JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeClearShaderCache(JNIEnv*, jobject) {
+    engine().resetPreloadState();
     engine().vkBackend.clearCaches();
     engine().renderer.clearPipelines();
-    if (!engine().cacheDir_.empty()) {
-        std::remove((engine().cacheDir_ + "/gunther_shaders.gshc").c_str());
-        std::remove((engine().cacheDir_ + "/gunther_vk.pcache").c_str());
+    const std::string cdir = engine().getCacheDir();
+    if (!cdir.empty()) {
+        std::remove((cdir + "/gunther_shaders.gshc").c_str());
+        std::remove((cdir + "/gunther_vk.pcache").c_str());
     }
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeStartPreload(JNIEnv*, jobject) {
+    engine().startPreload("", false);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetPreloadStatusJson(JNIEnv* env, jobject) {
+    auto s = engine().getPreloadStatus();
+    const float safeProg = std::isfinite(s.progress) ? std::clamp(s.progress, 0.0f, 1.0f) : 0.0f;
+    std::ostringstream ss;
+    ss << "{"
+       << "\"running\":" << (s.running ? "true" : "false") << ","
+       << "\"done\":" << (s.done ? "true" : "false") << ","
+       << "\"phase\":\"" << escapeJson(s.phase) << "\","
+       << "\"detail\":\"" << escapeJson(s.detail) << "\","
+       << "\"progress\":" << safeProg << ","
+       << "\"shadersCached\":" << s.shadersCached << ","
+       << "\"shadersCompiled\":" << s.shadersCompiled << ","
+       << "\"pipelinesWarmed\":" << s.pipelinesWarmed << ","
+       << "\"elapsedMs\":" << s.elapsedMs
+       << "}";
+    return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativePrewarmGameShaders(
+    JNIEnv* env, jobject, jstring dirOrId) {
+    std::string raw = jstrToStd(env, dirOrId);
+    std::string label;
+    if (!raw.empty()) {
+        std::error_code ec;
+        std::filesystem::path p(raw);
+        auto base = p.filename().string();
+        label = base.empty() ? raw : base;
+        if (label.size() > 36) label.resize(36);
+        // Reject control characters just in case
+        for (char& ch : label) {
+            if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+        }
+        (void)ec;
+    }
+    engine().startPreload(label.empty() ? "Title prewarm" : ("Title: " + label), true);
 }
 
 JNIEXPORT jstring JNICALL

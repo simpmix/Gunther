@@ -1,9 +1,11 @@
 #include "gunther/gpu/vulkan_gpu_backend.h"
 #include "gunther/common/crc32c.h"
 #include "gunther/common/endian.h"
+#include "gunther/gpu/texture_cache/bcn_vk_shaders.h"
 #include "gunther/memory/memory_manager.h"
 
 #include <algorithm>
+#include <chrono>
 #include <vector>
 
 namespace gunther::gpu {
@@ -86,6 +88,7 @@ void LiverpoolVkBackend::clearCaches() {
     computePipelineCache_.clear();
     stageL1Cache_.clear();
     shaderCache_.clear();
+    loadedCachePath_.clear();
     texCache_.clear();
     f32 keepScale = stats_.resolutionScale;
     stats_ = GpuBackendStats{};
@@ -253,7 +256,162 @@ GpuBackendStats LiverpoolVkBackend::backendStats() const {
 bool LiverpoolVkBackend::loadShaderCache(const std::string& path) {
     std::lock_guard<std::mutex> lock(mutex_);
     stageL1Cache_.clear();
-    return shaderCache_.loadFromFile(path);
+    const bool ok = shaderCache_.loadFromFile(path);
+    if (ok) loadedCachePath_ = path;
+    return ok;
+}
+
+LiverpoolVkBackend::PreloadResult LiverpoolVkBackend::preloadShaders(
+    const std::string& cachePath,
+    bool relaxedFrag,
+    std::function<void(const PreloadProgress&)> progressCb,
+    const std::atomic<bool>* cancelFlag) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsedMs = [&]() -> u64 {
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    };
+    auto report = [&](const char* phase, const std::string& detail, f32 progress,
+                      u32 cached, u32 compiled) {
+        if (!progressCb) return;
+        PreloadProgress p;
+        p.phase = phase;
+        p.detail = detail;
+        p.progress = std::clamp(progress, 0.0f, 1.0f);
+        p.shadersCached = cached;
+        p.shadersCompiled = compiled;
+        p.elapsedMs = elapsedMs();
+        progressCb(p);
+    };
+
+    PreloadResult result;
+    u32 currentCached = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!cachePath.empty() && loadedCachePath_ != cachePath) {
+            if (shaderCache_.loadFromFile(cachePath)) {
+                stageL1Cache_.clear();
+            }
+            // Mark path checked even if file does not exist yet so repeated warmups avoid redundant stat/open.
+            loadedCachePath_ = cachePath;
+        }
+        currentCached = static_cast<u32>(shaderCache_.size());
+    }
+    result.shadersCached = currentCached;
+    report("CACHE",
+           currentCached > 0 ? ("Loaded " + std::to_string(currentCached) + " cached shaders")
+                             : "Initialized empty shader cache",
+           0.12f, currentCached, 0u);
+
+    const auto& bank = shader::starterShaderBank();
+    result.starterShaders.reserve(bank.size());
+    const std::size_t totalItems = bank.size() + 1u; // +1 for bundled BCn compute CS
+
+    for (std::size_t i = 0; i < bank.size(); ++i) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            return result;
+        }
+        const auto& desc = bank[i];
+        const auto* bytes = reinterpret_cast<const u8*>(desc.words);
+        const std::size_t sizeBytes = desc.wordCount * sizeof(u32);
+        const u64 hash = fnv1a64(bytes, sizeBytes);
+
+        bool cacheHit = false;
+        shader::CompiledSpirvShader entry;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (const auto* existing = shaderCache_.find(hash, desc.stage)) {
+                entry = *existing;
+                cacheHit = true;
+            }
+        }
+
+        if (cacheHit) {
+            result.shadersSkipped++;
+            result.starterShaders.push_back(std::move(entry));
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stats_.shaderCacheHits++;
+                currentCached = static_cast<u32>(shaderCache_.size());
+            }
+            report("SPIRV", std::string("Cache hit: ") + desc.name,
+                   0.14f + 0.56f * (static_cast<f32>(i + 1u) / static_cast<f32>(totalItems)),
+                   currentCached, result.shadersCompiled);
+            continue;
+        }
+
+        shader::ShaderCompileOptions opts;
+        opts.foldConstants = true;
+        opts.relaxedPrecision = (desc.stage == shader::SpvStage::Fragment) &&
+                                (relaxedFrag || desc.preferRelaxed);
+        shader::CompiledSpirvShader compiled =
+            shader::compileGcnToSpirv(bytes, sizeBytes, desc.stage, 512, opts);
+        if (compiled.valid) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!shaderCache_.find(compiled.contentHash, compiled.stage)) {
+                    shaderCache_.insert(compiled);
+                    stats_.compiledShaders++;
+                }
+                currentCached = static_cast<u32>(shaderCache_.size());
+            }
+            result.shadersCompiled++;
+            result.starterShaders.push_back(std::move(compiled));
+            report("SPIRV", std::string("Compiled: ") + desc.name,
+                   0.14f + 0.56f * (static_cast<f32>(i + 1u) / static_cast<f32>(totalItems)),
+                   currentCached, result.shadersCompiled);
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stats_.failedShaders++;
+                currentCached = static_cast<u32>(shaderCache_.size());
+            }
+            result.shadersFailed++;
+        }
+    }
+
+    if (!(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+        auto bcnSpv = gcn::buildBcnDecompressComputeSpirv();
+        auto chk = shader::validateSpirvBinary(bcnSpv);
+        if (chk.ok) {
+            const u64 bcnHash = fnv1a64(reinterpret_cast<const u8*>(bcnSpv.data()),
+                                        bcnSpv.size() * sizeof(u32));
+            bool insertedBcn = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!shaderCache_.find(bcnHash, shader::SpvStage::GLCompute)) {
+                    shader::CompiledSpirvShader cs;
+                    cs.contentHash = bcnHash;
+                    cs.stage = shader::SpvStage::GLCompute;
+                    cs.spirv = bcnSpv;
+                    cs.bindings.push_back({0, 0, 1, 0});
+                    cs.bindings.push_back({0, 1, 1, 0});
+                    cs.workgroupSizeX = 8;
+                    cs.workgroupSizeY = 8;
+                    cs.workgroupSizeZ = 1;
+                    cs.valid = true;
+                    shaderCache_.insert(std::move(cs));
+                    stats_.compiledShaders++;
+                    insertedBcn = true;
+                } else {
+                    stats_.shaderCacheHits++;
+                }
+                currentCached = static_cast<u32>(shaderCache_.size());
+            }
+            if (insertedBcn) result.shadersCompiled++;
+            else result.shadersSkipped++;
+            result.bcnComputeSpirv = std::move(bcnSpv);
+            result.bcnComputeHash = bcnHash;
+            report("SPIRV", insertedBcn ? "Compiled: cs_bcn_decompress" : "Cache hit: cs_bcn_decompress",
+                   0.72f, currentCached, result.shadersCompiled);
+        }
+    }
+
+    if (!cachePath.empty()) {
+        result.savedCache = saveShaderCacheIfDirty(cachePath);
+    }
+    result.shadersCached = currentCached;
+    return result;
 }
 
 bool LiverpoolVkBackend::saveShaderCache(const std::string& path) const {
