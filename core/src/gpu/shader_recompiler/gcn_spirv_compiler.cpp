@@ -25,6 +25,8 @@ constexpr u16 OpFMul                 = 133;
 constexpr u16 OpFDiv                 = 136;
 constexpr u16 OpUMulExtended         = 151;
 constexpr u16 OpSMulExtended         = 152;
+constexpr u16 OpOrdered              = 162;
+constexpr u16 OpUnordered            = 163;
 constexpr u16 OpIEqual               = 170;
 constexpr u16 OpINotEqual            = 171;
 constexpr u16 OpUGreaterThan         = 172;
@@ -36,11 +38,17 @@ constexpr u16 OpSLessThan            = 177;
 constexpr u16 OpULessThanEqual       = 178;
 constexpr u16 OpSLessThanEqual       = 179;
 constexpr u16 OpFOrdEqual            = 180;
+constexpr u16 OpFUnordEqual          = 181;
 constexpr u16 OpFOrdNotEqual         = 182;
+constexpr u16 OpFUnordNotEqual       = 183;
 constexpr u16 OpFOrdLessThan         = 184;
+constexpr u16 OpFUnordLessThan       = 185;
 constexpr u16 OpFOrdGreaterThan      = 186;
+constexpr u16 OpFUnordGreaterThan    = 187;
 constexpr u16 OpFOrdLessThanEqual    = 188;
+constexpr u16 OpFUnordLessThanEqual  = 189;
 constexpr u16 OpFOrdGreaterThanEqual = 190;
+constexpr u16 OpFUnordGreaterThanEqual = 191;
 constexpr u16 OpShiftRightLogical    = 194;
 constexpr u16 OpShiftRightArithmetic = 195;
 constexpr u16 OpShiftLeftLogical     = 196;
@@ -57,6 +65,7 @@ constexpr u16 OpBitCount             = 205;
 constexpr u32 GlslRoundEven   = 2;
 constexpr u32 GlslTrunc       = 3;
 constexpr u32 GlslFAbs        = 4;
+constexpr u32 GlslSAbs        = 5;
 constexpr u32 GlslFloor       = 8;
 constexpr u32 GlslCeil        = 9;
 constexpr u32 GlslFract       = 10;
@@ -75,6 +84,8 @@ constexpr u32 GlslSMax        = 42;
 constexpr u32 GlslFClamp      = 43;
 constexpr u32 GlslFma         = 50;
 constexpr u32 GlslLdexp       = 53;
+constexpr u32 GlslFindILsb    = 73;
+constexpr u32 GlslFindUMsb    = 75;
 constexpr u16 OpFNegate       = 127;
 
 constexpr std::size_t kRegFileSize = 16;
@@ -385,6 +396,42 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
         return res;
     };
 
+    // Integer bit-scan & SAD helpers (strictly full 32-bit integer precision: never RelaxedPrecision)
+    auto emitFfbhU32 = [&](SpvId a) -> SpvId {
+        SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+        SpvId msb = spv.allocId();
+        spv.emitGlslExt(GlslFindUMsb, u32Ty, msb, {au});
+        SpvId clz = spv.allocId();
+        spv.emitBinary(OpISub, u32Ty, clz, spv.constU32(31u), msb);
+        SpvId isZero = spv.allocId();
+        spv.emitBinary(OpIEqual, boolTy, isZero, au, spv.constU32(0u));
+        SpvId res = spv.allocId();
+        spv.emitSelect(u32Ty, res, isZero, spv.constU32(0xFFFFFFFFu), clz);
+        return lctx.bitcastU2F(spv, f32Ty, res);
+    };
+
+    auto emitFfblB32 = [&](SpvId a) -> SpvId {
+        SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+        SpvId lsb = spv.allocId();
+        spv.emitGlslExt(GlslFindILsb, u32Ty, lsb, {au});
+        return lctx.bitcastU2F(spv, f32Ty, lsb);
+    };
+
+    auto emitSadU32 = [&](SpvId a, SpvId b, SpvId c) -> SpvId {
+        SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+        SpvId bu = lctx.bitcastF2U(spv, u32Ty, b);
+        SpvId cu = lctx.bitcastF2U(spv, u32Ty, c);
+        SpvId hi = spv.allocId();
+        spv.emitGlslExt(GlslUMax, u32Ty, hi, {au, bu});
+        SpvId lo = spv.allocId();
+        spv.emitGlslExt(GlslUMin, u32Ty, lo, {au, bu});
+        SpvId diff = spv.allocId();
+        spv.emitBinary(OpISub, u32Ty, diff, hi, lo);
+        SpvId sum = spv.allocId();
+        spv.emitBinary(OpIAdd, u32Ty, sum, diff, cu);
+        return lctx.bitcastU2F(spv, f32Ty, sum);
+    };
+
     auto emitMulExtended = [&](bool isSigned, bool takeHigh, SpvId a, SpvId b) -> SpvId {
         if (isSigned) {
             if (iMulPairTy == 0) iMulPairTy = spv.typeStruct({i32Ty, i32Ty});
@@ -416,6 +463,15 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
             u32 ssrc0 = ins.word0 & 0xFFu;
             if (op == 3u /*s_mov_b32*/) {
                 sgpr[sdst] = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
+            } else if (op == 52u /*s_abs_i32*/) {
+                SpvId a = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
+                SpvId ai = lctx.bitcastF2I(spv, i32Ty, a);
+                SpvId ri = spv.allocId();
+                spv.emitGlslExt(GlslSAbs, i32Ty, ri, {ai});
+                SpvId nz = spv.allocId();
+                spv.emitBinary(OpINotEqual, boolTy, nz, ri, spv.constI32(0));
+                scc = nz;
+                sgpr[sdst] = lctx.bitcastU2F(spv, f32Ty, ri);
             }
         } else if (ins.encoding == "SOPC") {
             u32 op = (ins.word0 >> 16) & 0x7Fu;
@@ -452,7 +508,29 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
             SpvId b = resolveSrcF32((ins.word0 >> 8) & 0xFFu, ins.word1, vgpr, sgpr, spv, lctx);
             if (op == 0u || op == 2u) sgpr[sdst] = emitBitwiseF32(spv, lctx, OpIAdd, f32Ty, u32Ty, a, b);
             else if (op == 1u || op == 3u) sgpr[sdst] = emitBitwiseF32(spv, lctx, OpISub, f32Ty, u32Ty, a, b);
-            else if (op == 10u /*s_cselect_b32*/) {
+            else if (op == 6u /*s_min_i32*/ || op == 8u /*s_max_i32*/) {
+                const bool isMin = (op == 6u);
+                sgpr[sdst] = emitIntMinMaxF32(spv, lctx, isMin ? GlslSMin : GlslSMax, f32Ty, u32Ty, i32Ty, true, a, b);
+                if (lctx.fold && a == b) scc = spv.constBool(false);
+                else {
+                    SpvId ai = lctx.bitcastF2I(spv, i32Ty, a);
+                    SpvId bi = lctx.bitcastF2I(spv, i32Ty, b);
+                    SpvId cmp = spv.allocId();
+                    spv.emitBinary(isMin ? OpSLessThan : OpSGreaterThan, boolTy, cmp, ai, bi);
+                    scc = cmp;
+                }
+            } else if (op == 7u /*s_min_u32*/ || op == 9u /*s_max_u32*/) {
+                const bool isMin = (op == 7u);
+                sgpr[sdst] = emitIntMinMaxF32(spv, lctx, isMin ? GlslUMin : GlslUMax, f32Ty, u32Ty, i32Ty, false, a, b);
+                if (lctx.fold && a == b) scc = spv.constBool(false);
+                else {
+                    SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+                    SpvId bu = lctx.bitcastF2U(spv, u32Ty, b);
+                    SpvId cmp = spv.allocId();
+                    spv.emitBinary(isMin ? OpULessThan : OpUGreaterThan, boolTy, cmp, au, bu);
+                    scc = cmp;
+                }
+            } else if (op == 10u /*s_cselect_b32*/) {
                 if (scc == spv.constBool(true) || a == b) sgpr[sdst] = a;
                 else if (scc == spv.constBool(false)) sgpr[sdst] = b;
                 else {
@@ -633,16 +711,20 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                 spv.emitUnary(OpConvertUToF, f32Ty, res, byteVal);
                 lctx.markRelaxed(spv, res);
                 vgpr[vdst] = res;
-            } else if (op == 45u) { // v_not_b32
+            } else if (op == 45u || op == 55u) { // v_not_b32
                 SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
                 SpvId ru = spv.allocId();
                 spv.emitUnary(OpNot, u32Ty, ru, au);
                 vgpr[vdst] = lctx.bitcastU2F(spv, f32Ty, ru);
-            } else if (op == 46u) { // v_bfrev_b32
+            } else if (op == 46u || op == 56u) { // v_bfrev_b32
                 SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
                 SpvId ru = spv.allocId();
                 spv.emitUnary(OpBitReverse, u32Ty, ru, au);
                 vgpr[vdst] = lctx.bitcastU2F(spv, f32Ty, ru);
+            } else if (op == 57u) { // v_ffbh_u32 (int bit-scan: NO RelaxedPrecision)
+                vgpr[vdst] = emitFfbhU32(a);
+            } else if (op == 58u) { // v_ffbl_b32 (int bit-scan: NO RelaxedPrecision)
+                vgpr[vdst] = emitFfblB32(a);
             } else {
                 f32 fa = 0.0f;
                 bool ca = lctx.getConst(a, fa);
@@ -706,64 +788,85 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
             SpvId a = resolveSrcF32(ins.word0 & 0x1FFu, ins.word1, vgpr, sgpr, spv, lctx);
             SpvId b = vgpr[vsrc1];
             const u32 cond = op & 0x7u;
-            if (cond == 0u) {
-                vcc = spv.constBool(false);
-            } else if (cond == 7u) {
-                vcc = spv.constBool(true);
-            } else if ((op >= 0x80u && op <= 0x8Fu) || (op >= 0xA0u && op <= 0xAFu)) {
+            if ((op >= 0x80u && op <= 0x8Fu) || (op >= 0xA0u && op <= 0xAFu)) {
                 // Signed i32 compare (never RelaxedPrecision)
-                u16 cmpOp = 0;
-                switch (cond) {
-                    case 1: cmpOp = OpSLessThan; break;
-                    case 2: cmpOp = OpIEqual; break;
-                    case 3: cmpOp = OpSLessThanEqual; break;
-                    case 4: cmpOp = OpSGreaterThan; break;
-                    case 5: cmpOp = OpINotEqual; break;
-                    case 6: cmpOp = OpSGreaterThanEqual; break;
-                    default: break;
-                }
-                if (cmpOp != 0) {
-                    SpvId ai = lctx.bitcastF2I(spv, i32Ty, a);
-                    SpvId bi = lctx.bitcastF2I(spv, i32Ty, b);
-                    SpvId cmp = spv.allocId();
-                    spv.emitBinary(cmpOp, boolTy, cmp, ai, bi);
-                    vcc = cmp;
+                if (cond == 0u) vcc = spv.constBool(false);
+                else if (cond == 7u) vcc = spv.constBool(true);
+                else {
+                    u16 cmpOp = 0;
+                    switch (cond) {
+                        case 1: cmpOp = OpSLessThan; break;
+                        case 2: cmpOp = OpIEqual; break;
+                        case 3: cmpOp = OpSLessThanEqual; break;
+                        case 4: cmpOp = OpSGreaterThan; break;
+                        case 5: cmpOp = OpINotEqual; break;
+                        case 6: cmpOp = OpSGreaterThanEqual; break;
+                        default: break;
+                    }
+                    if (cmpOp != 0) {
+                        SpvId ai = lctx.bitcastF2I(spv, i32Ty, a);
+                        SpvId bi = lctx.bitcastF2I(spv, i32Ty, b);
+                        SpvId cmp = spv.allocId();
+                        spv.emitBinary(cmpOp, boolTy, cmp, ai, bi);
+                        vcc = cmp;
+                    }
                 }
             } else if ((op >= 0xC0u && op <= 0xCFu) || (op >= 0xE0u && op <= 0xEFu)) {
                 // Unsigned u32 compare (never RelaxedPrecision)
-                u16 cmpOp = 0;
-                switch (cond) {
-                    case 1: cmpOp = OpULessThan; break;
-                    case 2: cmpOp = OpIEqual; break;
-                    case 3: cmpOp = OpULessThanEqual; break;
-                    case 4: cmpOp = OpUGreaterThan; break;
-                    case 5: cmpOp = OpINotEqual; break;
-                    case 6: cmpOp = OpUGreaterThanEqual; break;
-                    default: break;
-                }
-                if (cmpOp != 0) {
-                    SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
-                    SpvId bu = lctx.bitcastF2U(spv, u32Ty, b);
-                    SpvId cmp = spv.allocId();
-                    spv.emitBinary(cmpOp, boolTy, cmp, au, bu);
-                    vcc = cmp;
+                if (cond == 0u) vcc = spv.constBool(false);
+                else if (cond == 7u) vcc = spv.constBool(true);
+                else {
+                    u16 cmpOp = 0;
+                    switch (cond) {
+                        case 1: cmpOp = OpULessThan; break;
+                        case 2: cmpOp = OpIEqual; break;
+                        case 3: cmpOp = OpULessThanEqual; break;
+                        case 4: cmpOp = OpUGreaterThan; break;
+                        case 5: cmpOp = OpINotEqual; break;
+                        case 6: cmpOp = OpUGreaterThanEqual; break;
+                        default: break;
+                    }
+                    if (cmpOp != 0) {
+                        SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+                        SpvId bu = lctx.bitcastF2U(spv, u32Ty, b);
+                        SpvId cmp = spv.allocId();
+                        spv.emitBinary(cmpOp, boolTy, cmp, au, bu);
+                        vcc = cmp;
+                    }
                 }
             } else {
-                u16 cmpOp = 0;
-                // GCN V_CMP_*_F32 low 3 bits encode LT(1), EQ(2), LE(3), GT(4), LG(5), GE(6)
-                switch (cond) {
-                    case 1: cmpOp = OpFOrdLessThan; break;
-                    case 2: cmpOp = OpFOrdEqual; break;
-                    case 3: cmpOp = OpFOrdLessThanEqual; break;
-                    case 4: cmpOp = OpFOrdGreaterThan; break;
-                    case 5: cmpOp = OpFOrdNotEqual; break;
-                    case 6: cmpOp = OpFOrdGreaterThanEqual; break;
-                    default: break;
-                }
-                if (cmpOp != 0) {
-                    SpvId cmp = spv.allocId();
-                    spv.emitBinary(cmpOp, boolTy, cmp, a, b);
-                    vcc = cmp;
+                // GCN V_CMP_*_F32 low 4 bits:
+                // 0=F, 1=LT, 2=EQ, 3=LE, 4=GT, 5=LG, 6=GE, 7=O,
+                // 8=U, 9=NGE, 10=NLG, 11=NGT, 12=NLE, 13=NEQ, 14=NLT, 15=TRU
+                const u32 cond4 = op & 0xFu;
+                if (cond4 == 0u) {
+                    vcc = spv.constBool(false);
+                } else if (cond4 == 15u) {
+                    vcc = spv.constBool(true);
+                } else {
+                    u16 cmpOp = 0;
+                    switch (cond4) {
+                        case 1:  cmpOp = OpFOrdLessThan; break;
+                        case 2:  cmpOp = OpFOrdEqual; break;
+                        case 3:  cmpOp = OpFOrdLessThanEqual; break;
+                        case 4:  cmpOp = OpFOrdGreaterThan; break;
+                        case 5:  cmpOp = OpFOrdNotEqual; break;
+                        case 6:  cmpOp = OpFOrdGreaterThanEqual; break;
+                        case 7:  cmpOp = OpOrdered; break;
+                        case 8:  cmpOp = OpUnordered; break;
+                        case 9:  cmpOp = OpFUnordLessThan; break;
+                        case 10: cmpOp = OpFUnordEqual; break;
+                        case 11: cmpOp = OpFUnordLessThanEqual; break;
+                        case 12: cmpOp = OpFUnordGreaterThan; break;
+                        case 13: cmpOp = OpFUnordNotEqual; break;
+                        case 14: cmpOp = OpFUnordGreaterThanEqual; break;
+                        default: break;
+                    }
+                    if (cmpOp != 0) {
+                        SpvId cmp = spv.allocId();
+                        spv.emitBinary(cmpOp, boolTy, cmp, a, b);
+                        vcc = cmp;
+                    }
                 }
             }
         } else if (ins.encoding == "VOP3") {
@@ -942,12 +1045,18 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                 SpvId res = spv.allocId();
                 spv.emitBinary(OpBitwiseOr, u32Ty, res, lo, hi);
                 vgpr[vdst] = lctx.bitcastU2F(spv, f32Ty, res);
+            } else if (vop3Op == 349u /*v_sad_u32*/) {
+                vgpr[vdst] = emitSadU32(rawA, rawB, rawC);
             } else if (vop3Op == 361u /*v_mul_lo_u32*/ || vop3Op == 363u /*v_mul_lo_i32*/) {
                 vgpr[vdst] = emitBitwiseF32(spv, lctx, OpIMul, f32Ty, u32Ty, rawA, rawB);
             } else if (vop3Op == 362u /*v_mul_hi_u32*/) {
                 vgpr[vdst] = emitMulExtended(false, true, rawA, rawB);
             } else if (vop3Op == 364u /*v_mul_hi_i32*/) {
                 vgpr[vdst] = emitMulExtended(true, true, rawA, rawB);
+            } else if (vop3Op == 441u /*v_ffbh_u32*/) {
+                vgpr[vdst] = emitFfbhU32(rawA);
+            } else if (vop3Op == 442u /*v_ffbl_b32*/) {
+                vgpr[vdst] = emitFfblB32(rawA);
             }
             if (wroteFloat) {
                 vgpr[vdst] = clampOut ? emitClamp01(spv, lctx, f32Ty, floatRes, cZero, cOne) : floatRes;
@@ -1272,6 +1381,136 @@ CompiledSpirvShader compileGcnToSpirv(const u8* code, std::size_t sizeBytes, Spv
     auto check = validateSpirvBinary(out.spirv);
     out.valid = check.ok;
     out.error = check.error;
+    return out;
+}
+
+const std::vector<StarterShaderDesc>& starterShaderBank() {
+    static constexpr u32 kVsPassthrough[] = {
+        0xBF810000u, // s_endpgm
+    };
+    static constexpr u32 kVsMath[] = {
+        0x06000301u, // v_add_f32 v0, v1, v1
+        0x10020300u, // v_mul_f32 v1, v0, v1
+        0xD0000000u | (320u << 17) | 2u, (256u << 18) | (257u << 9) | 256u, // v_mad_f32
+        0xF80008CFu, 0x00000000u, // exp pos0 v0 done
+        0xBF810000u,
+    };
+    static constexpr u32 kVsClipUv[] = {
+        0x08000300u,              // v_sub_f32 v0, v0, v1
+        0x1E020300u,              // v_min_f32 v1, v0, v1
+        0x20040301u,              // v_max_f32 v2, v1, v1
+        0x7C000000u | (0x0Eu << 17) | (1u << 9) | 256u, // v_cmp_nlt_f32 vcc, v0, v1
+        0x00000500u,              // v_cndmask_b32 v0, v0, v2
+        0xF80008CFu, 0x00000000u, // exp pos0 v0 done
+        0xBF810000u,
+    };
+    static constexpr u32 kPsSolid[] = {
+        0xF800080Fu, 0x00000000u, // exp mrt0 v0 done
+        0xBF810000u,
+    };
+    static constexpr u32 kPsMathLit[] = {
+        (3u << 25) | (2u << 17) | (1u << 9) | (256u + 0u), // v_add_f32 v2, v0, v1
+        0x7E040200u | (40u << 9), // v_sqrt_f32 v2, s0
+        0xBF840001u,              // s_cbranch_scc0 +1
+        0xF800080Fu, 0x00000202u, // exp mrt0 v2 done
+        0xBF810000u,
+    };
+    static constexpr u32 kPsTextured[] = {
+        0xC8000000u,              // v_interp_p1_f32 v0, attr0.x
+        0xF0800000u, 0x00000404u, // image_sample v4, v4, t#0
+        0x06000301u,              // v_add_f32 v0, v1, v1
+        0x7E044000u,              // v_fract_f32 v2, s0
+        0xD0000000u | (340u << 17) | 1u, 0x00040200u, // v_med3_f32
+        0xF800080Fu, 0x00000004u, // exp mrt0 v4 done
+        0xBF810000u,
+    };
+    static constexpr u32 kPsTexturedFp16[] = {
+        0xC8000000u,              // v_interp_p1_f32 v0, attr0.x
+        0xF0800000u, 0x00000404u, // image_sample v4, v4, t#0
+        (8u << 25) | (4u << 17) | (0u << 9) | 260u, // v_mul_f32 v4, v4, v0
+        (31u << 25) | (5u << 17) | (1u << 9) | 261u,// v_mac_f32 v5, v5, v1
+        0xF800080Fu, 0x00000004u, // exp mrt0 v4 done
+        0xBF810000u,
+    };
+    static constexpr u32 kPsPostFp16[] = {
+        0x7E000000u | (0u << 17) | (34u << 9) | 256u, // v_rcp_f32
+        0x7E000000u | (1u << 17) | (37u << 9) | 257u, // v_exp_f32
+        0x7E000000u | (2u << 17) | (38u << 9) | 258u, // v_log_f32
+        0x7E000000u | (3u << 17) | (41u << 9) | 256u, // v_sin_f32
+        0x7E000000u | (4u << 17) | (42u << 9) | 257u, // v_cos_f32
+        0xF800080Fu, 0x00000000u, // exp mrt0 v0 done
+        0xBF810000u,
+    };
+    static constexpr u32 kPsCullExtOps[] = {
+        0xBE800000u | (4u << 16) | (52u << 8) | 0u, // s_abs_i32 s4, s0
+        0x80000000u | (6u << 23) | (5u << 16) | (1u << 8) | 0u, // s_min_i32
+        0x80000000u | (7u << 23) | (6u << 16) | (1u << 8) | 0u, // s_min_u32
+        0x80000000u | (8u << 23) | (7u << 16) | (1u << 8) | 0u, // s_max_i32
+        0x80000000u | (9u << 23) | (8u << 16) | (1u << 8) | 0u, // s_max_u32
+        0x85020100u,              // s_cselect_b32 s2, s0, s1
+        0x7E000000u | (2u << 17) | (57u << 9) | 256u, // v_ffbh_u32 v2, v0
+        0x7E000000u | (3u << 17) | (58u << 9) | 256u, // v_ffbl_b32 v3, v0
+        0xD0000000u | (349u << 17) | 4u, (258u << 18) | (257u << 9) | 256u, // v_sad_u32
+        0x7C000000u | (0x0Eu << 17) | (1u << 9) | 256u, // v_cmp_nlt_f32
+        0x7C000000u | (0x09u << 17) | (1u << 9) | 256u, // v_cmp_nge_f32
+        0x7C000000u | (0x0Cu << 17) | (1u << 9) | 256u, // v_cmp_nle_f32
+        0x7C000000u | (0x0Bu << 17) | (1u << 9) | 256u, // v_cmp_ngt_f32
+        0xF800080Fu, 0x00000004u, // exp mrt0 v4 done
+        0xBF810000u,
+    };
+    static constexpr u32 kCsBarrier[] = {
+        0xBF8A0000u, // s_barrier
+        0xBF810000u, // s_endpgm
+    };
+    static constexpr u32 kCsLdsMubuf[] = {
+        0xD8000000u, 0x00000000u, // DS
+        0xE0000000u, 0x00000100u, // MUBUF
+        0xBF8A0000u,              // s_barrier
+        0xBF810000u,              // s_endpgm
+    };
+    static constexpr u32 kCsCullBits[] = {
+        0xE0000000u, 0x00000100u, // MUBUF
+        0x7E000000u | (2u << 17) | (57u << 9) | 256u, // v_ffbh_u32
+        0x7E000000u | (3u << 17) | (58u << 9) | 256u, // v_ffbl_b32
+        0xD0000000u | (349u << 17) | 4u, (258u << 18) | (257u << 9) | 256u, // v_sad_u32
+        0x80000000u | (7u << 23) | (5u << 16) | (1u << 8) | 0u, // s_min_u32
+        0x80000000u | (9u << 23) | (6u << 16) | (1u << 8) | 0u, // s_max_u32
+        0xBF8A0000u,              // s_barrier
+        0xBF810000u,              // s_endpgm
+    };
+
+    static const std::vector<StarterShaderDesc> kBank = {
+        {"vs_passthrough",   SpvStage::Vertex,    false, kVsPassthrough,  sizeof(kVsPassthrough) / 4},
+        {"vs_math_xform",    SpvStage::Vertex,    false, kVsMath,         sizeof(kVsMath) / 4},
+        {"vs_clip_uv",       SpvStage::Vertex,    false, kVsClipUv,       sizeof(kVsClipUv) / 4},
+        {"ps_solid",         SpvStage::Fragment,  false, kPsSolid,        sizeof(kPsSolid) / 4},
+        {"ps_math_lit",      SpvStage::Fragment,  false, kPsMathLit,      sizeof(kPsMathLit) / 4},
+        {"ps_textured",      SpvStage::Fragment,  false, kPsTextured,     sizeof(kPsTextured) / 4},
+        {"ps_textured_fp16", SpvStage::Fragment,  true,  kPsTexturedFp16, sizeof(kPsTexturedFp16) / 4},
+        {"ps_post_fp16",     SpvStage::Fragment,  true,  kPsPostFp16,     sizeof(kPsPostFp16) / 4},
+        {"ps_cull_extops",   SpvStage::Fragment,  false, kPsCullExtOps,   sizeof(kPsCullExtOps) / 4},
+        {"cs_barrier",       SpvStage::GLCompute, false, kCsBarrier,      sizeof(kCsBarrier) / 4},
+        {"cs_lds_mubuf",     SpvStage::GLCompute, false, kCsLdsMubuf,     sizeof(kCsLdsMubuf) / 4},
+        {"cs_cull_bits",     SpvStage::GLCompute, false, kCsCullBits,     sizeof(kCsCullBits) / 4},
+    };
+    return kBank;
+}
+
+std::vector<CompiledSpirvShader> compileStarterShaderBank(bool relaxedFrag) {
+    const auto& bank = starterShaderBank();
+    std::vector<CompiledSpirvShader> out;
+    out.reserve(bank.size());
+    for (const auto& desc : bank) {
+        ShaderCompileOptions opts;
+        opts.foldConstants = true;
+        opts.relaxedPrecision = (desc.stage == SpvStage::Fragment) && (relaxedFrag || desc.preferRelaxed);
+        out.push_back(compileGcnToSpirv(
+            reinterpret_cast<const u8*>(desc.words),
+            desc.wordCount * sizeof(u32),
+            desc.stage,
+            512,
+            opts));
+    }
     return out;
 }
 

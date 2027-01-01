@@ -36,10 +36,25 @@ struct ShaderCompileOptions {
     bool relaxedPrecision = false; // Emit RelaxedPrecision (FP16) on Fragment ALU for Adreno/Mali GPUs
 };
 
+struct StarterShaderDesc {
+    const char* name = "";
+    SpvStage stage = SpvStage::Fragment;
+    bool preferRelaxed = false;
+    const u32* words = nullptr;
+    std::size_t wordCount = 0;
+};
+
 // Clean-room GCN 1.1 (GFX7 / Liverpool) -> Binary SPIR-V 1.3 Shader Recompiler + persistent disk cache.
 CompiledSpirvShader compileGcnToSpirv(const u8* code, std::size_t sizeBytes, SpvStage stage,
                                       std::size_t maxInstructions = 512,
                                       const ShaderCompileOptions& opts = {});
+
+// Representative GCN 1.1 starter shader bank used for proactive startup preloading.
+const std::vector<StarterShaderDesc>& starterShaderBank();
+
+// Compiles every shader in starterShaderBank() to SPIR-V 1.3 (enabling RelaxedPrecision on
+// fragment variants when relaxedFrag is true or the descriptor explicitly requests FP16).
+std::vector<CompiledSpirvShader> compileStarterShaderBank(bool relaxedFrag = false);
 
 // Persistent per-title shader cache (.gshc) eliminating mobile shader-compile stutter across launches.
 class PersistentShaderCache {

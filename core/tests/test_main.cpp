@@ -2839,6 +2839,134 @@ void testProjectValkyrie(const std::string& assetsDir) {
             CHECK(evOk && clkOk && attrOk && gnmOk,
                   "New HLE symbols (kevent accessors, ClockGetres, PthreadAttr, Gnm) execute with exact bounded semantics");
         }
+
+        // 8) v8.0 GCN 1.1 lighting/culling/math opcodes (v_ffbh_u32, v_ffbl_b32, v_sad_u32, s_abs_i32,
+        //    s_min/max_i32/u32, unordered VOPC nlt/nge/nle/ngt/o/u) + RelaxedPrecision safety + preloadShaders()
+        {
+            const u32 cullOpsPs[] = {
+                0xBE800000u | (4u << 16) | (52u << 8) | 0u,                         // s_abs_i32 s4, s0
+                0x80000000u | (6u << 23) | (5u << 16) | (1u << 8) | 0u,             // s_min_i32 s5, s0, s1
+                0x80000000u | (7u << 23) | (6u << 16) | (1u << 8) | 0u,             // s_min_u32 s6, s0, s1
+                0x80000000u | (8u << 23) | (7u << 16) | (1u << 8) | 0u,             // s_max_i32 s7, s0, s1
+                0x80000000u | (9u << 23) | (8u << 16) | (1u << 8) | 0u,             // s_max_u32 s8, s0, s1
+                0x85020100u,                                                        // s_cselect_b32 s2, s0, s1
+                0x7E000000u | (2u << 17) | (57u << 9) | 256u,                       // v_ffbh_u32 v2, v0
+                0x7E000000u | (3u << 17) | (58u << 9) | 256u,                       // v_ffbl_b32 v3, v0
+                0xD0000000u | (349u << 17) | 4u, (258u << 18) | (257u << 9) | 256u, // v_sad_u32 v4, v0, v1, v2
+                0x7C000000u | (0x07u << 17) | (1u << 9) | 256u,                     // v_cmp_o_f32 vcc, v0, v1
+                0x7C000000u | (0x08u << 17) | (1u << 9) | 256u,                     // v_cmp_u_f32 vcc, v0, v1
+                0x7C000000u | (0x09u << 17) | (1u << 9) | 256u,                     // v_cmp_nge_f32 vcc, v0, v1
+                0x7C000000u | (0x0Bu << 17) | (1u << 9) | 256u,                     // v_cmp_ngt_f32 vcc, v0, v1
+                0x7C000000u | (0x0Cu << 17) | (1u << 9) | 256u,                     // v_cmp_nle_f32 vcc, v0, v1
+                0x7C000000u | (0x0Eu << 17) | (1u << 9) | 256u,                     // v_cmp_nlt_f32 vcc, v0, v1
+                0x00000900u,                                                        // v_cndmask_b32 v0, v0, v4
+                0xF800080Fu, 0x00000000u,                                           // exp mrt0, v0
+                0xBF810000u,                                                        // s_endpgm
+            };
+            auto sum = analyzeGcnShader(reinterpret_cast<const u8*>(cullOpsPs), sizeof(cullOpsPs));
+            bool namesOk = sum.instructions.size() == 18 &&
+                           sum.instructions[0].mnemonic == "s_abs_i32" &&
+                           sum.instructions[1].mnemonic == "s_min_i32" &&
+                           sum.instructions[2].mnemonic == "s_min_u32" &&
+                           sum.instructions[3].mnemonic == "s_max_i32" &&
+                           sum.instructions[4].mnemonic == "s_max_u32" &&
+                           sum.instructions[6].mnemonic == "v_ffbh_u32" &&
+                           sum.instructions[7].mnemonic == "v_ffbl_b32" &&
+                           sum.instructions[8].mnemonic == "v_sad_u32" &&
+                           sum.instructions[9].mnemonic == "v_cmp_o_f32" &&
+                           sum.instructions[10].mnemonic == "v_cmp_u_f32" &&
+                           sum.instructions[11].mnemonic == "v_cmp_nge_f32" &&
+                           sum.instructions[12].mnemonic == "v_cmp_ngt_f32" &&
+                           sum.instructions[13].mnemonic == "v_cmp_nle_f32" &&
+                           sum.instructions[14].mnemonic == "v_cmp_nlt_f32";
+
+            shader::ShaderCompileOptions ro{}; ro.foldConstants = true; ro.relaxedPrecision = true;
+            auto spv = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(cullOpsPs), sizeof(cullOpsPs),
+                                                 shader::SpvStage::Fragment);
+            auto spvR = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(cullOpsPs), sizeof(cullOpsPs),
+                                                  shader::SpvStage::Fragment, 512, ro);
+            // Collect RelaxedPrecision IDs and verify NONE of them decorate integer/bool/bitcast/extops!
+            std::vector<u32> relaxedIds;
+            bool sawOrdered = false, sawUnordered = false, sawFUnordLt = false, sawFUnordGe = false;
+            bool sawSAbs = false, sawFindUMsb = false, sawFindILsb = false;
+            bool badRelaxed = false;
+            for (std::size_t pos = 5; pos < spvR.spirv.size();) {
+                u32 wc = spvR.spirv[pos] >> 16;
+                u16 op = static_cast<u16>(spvR.spirv[pos] & 0xFFFFu);
+                if (op == 71u && wc == 3u && spvR.spirv[pos + 2] == 0u) {
+                    relaxedIds.push_back(spvR.spirv[pos + 1]);
+                }
+                if (wc == 0) break;
+                pos += wc;
+            }
+            auto isRelaxed = [&](u32 id) -> bool {
+                for (u32 r : relaxedIds) if (r == id) return true;
+                return false;
+            };
+            for (std::size_t pos = 5; pos < spvR.spirv.size();) {
+                u32 wc = spvR.spirv[pos] >> 16;
+                u16 op = static_cast<u16>(spvR.spirv[pos] & 0xFFFFu);
+                if (op == 162u) sawOrdered = true;
+                if (op == 163u) sawUnordered = true;
+                if (op == 185u) sawFUnordLt = true;
+                if (op == 191u) sawFUnordGe = true;
+                if (op == 124u /*OpBitcast*/ && wc >= 3u && isRelaxed(spvR.spirv[pos + 2])) badRelaxed = true;
+                if (op == 12u /*OpExtInst*/ && wc >= 5u) {
+                    u32 extOp = spvR.spirv[pos + 4];
+                    if (extOp == 5u) sawSAbs = true;
+                    if (extOp == 73u) sawFindILsb = true;
+                    if (extOp == 75u) sawFindUMsb = true;
+                    if ((extOp == 5u || extOp == 38u || extOp == 39u || extOp == 41u || extOp == 42u ||
+                         extOp == 73u || extOp == 75u) && isRelaxed(spvR.spirv[pos + 2])) {
+                        badRelaxed = true;
+                    }
+                }
+                if (wc == 0) break;
+                pos += wc;
+            }
+            CHECK(namesOk && spv.valid && spvR.valid && !badRelaxed &&
+                  sawOrdered && sawUnordered && sawFUnordLt && sawFUnordGe &&
+                  sawSAbs && sawFindUMsb && sawFindILsb,
+                  "v8.0 GCN opcodes (ffbh/ffbl/sad/s_abs/s_min/s_max/unordered VOPC) compile cleanly without integer RelaxedPrecision");
+
+            // Starter shader bank & LiverpoolVkBackend::preloadShaders() cold compile -> atomic save -> warm cache hit!
+            const std::string preloadPath = "test_preload_bank.gshc";
+            std::error_code ec;
+            std::filesystem::remove(preloadPath, ec);
+            auto bank = shader::compileStarterShaderBank(true);
+            bool allBankValid = !bank.empty();
+            for (const auto& s : bank) if (!s.valid) allBankValid = false;
+
+            gpu::LiverpoolVkBackend vkCold(mm);
+            std::vector<std::string> phases;
+            f32 lastProg = -1.0f;
+            bool monoProg = true;
+            auto rCold = vkCold.preloadShaders(preloadPath, true, [&](const gpu::LiverpoolVkBackend::PreloadProgress& p) {
+                phases.emplace_back(p.phase);
+                if (p.progress < lastProg) monoProg = false;
+                lastProg = p.progress;
+            });
+            const std::size_t expectedTotal = shader::starterShaderBank().size() + 1u; // +BCn CS
+            bool coldOk = allBankValid && rCold.shadersFailed == 0 &&
+                          rCold.shadersCompiled == expectedTotal &&
+                          rCold.shadersSkipped == 0 &&
+                          rCold.savedCache && monoProg && !phases.empty() &&
+                          phases.front() == "CACHE" &&
+                          std::filesystem::exists(preloadPath, ec) &&
+                          !std::filesystem::exists(preloadPath + ".tmp", ec) &&
+                          !rCold.bcnComputeSpirv.empty() && rCold.bcnComputeHash != 0;
+
+            gpu::LiverpoolVkBackend vkWarm(mm);
+            auto rWarm = vkWarm.preloadShaders(preloadPath, true);
+            bool warmOk = rWarm.shadersFailed == 0 &&
+                          rWarm.shadersCompiled == 0 &&
+                          rWarm.shadersSkipped == expectedTotal &&
+                          rWarm.shadersCached == expectedTotal &&
+                          rWarm.starterShaders.size() == shader::starterShaderBank().size();
+            std::filesystem::remove(preloadPath, ec);
+            CHECK(coldOk && warmOk,
+                  "LiverpoolVkBackend::preloadShaders compiles starter bank + BCn CS atomically and skips cached hashes on warm start");
+        }
     }
 }
 
@@ -2895,10 +3023,22 @@ void dumpSpirvForValidation(const std::string& outDir) {
     writeSpv("valkyrie_ps_tex.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psTexCode), sizeof(psTexCode), shader::SpvStage::Fragment).spirv);
     writeSpv("valkyrie_ps_extops.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psExtOps), sizeof(psExtOps), shader::SpvStage::Fragment).spirv);
     writeSpv("valkyrie_ps_extops_relaxed.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psExtOps), sizeof(psExtOps), shader::SpvStage::Fragment, 512, relaxedOpts).spirv);
+    // Dump every starter bank module (both standard & RelaxedPrecision FP16 fragment variants)
+    const auto& sbank = shader::starterShaderBank();
+    for (const auto& desc : sbank) {
+        auto sh = shader::compileGcnToSpirv(
+            reinterpret_cast<const u8*>(desc.words), desc.wordCount * sizeof(u32), desc.stage);
+        writeSpv(std::string("starter_") + desc.name + ".spv", sh.spirv);
+        if (desc.stage == shader::SpvStage::Fragment) {
+            auto shR = shader::compileGcnToSpirv(
+                reinterpret_cast<const u8*>(desc.words), desc.wordCount * sizeof(u32), desc.stage, 512, relaxedOpts);
+            writeSpv(std::string("starter_") + desc.name + "_relaxed.spv", shR.spirv);
+        }
+    }
     writeSpv("valkyrie_cs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csCode), sizeof(csCode), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_cs_lds_mubuf.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csLdsMubuf), sizeof(csLdsMubuf), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_bcn_compute.spv", gcn::buildBcnDecompressComputeSpirv());
-    std::cout << "[spv] Dumped 10 SPIR-V 1.3 modules to " << outDir << "\n";
+    std::cout << "[spv] Dumped " << (10 + sbank.size() + 6) << " SPIR-V 1.3 modules to " << outDir << "\n";
 }
 
 int main(int argc, char** argv) {

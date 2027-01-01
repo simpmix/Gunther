@@ -4,6 +4,7 @@
 
 #include <android/native_window.h>
 #include <array>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -24,11 +25,30 @@ struct VulkanDeviceInfo {
     u32 vendorId = 0;
     u32 maxImageDimension2D = 0;
     bool supportsBcCompression = false;
+    bool samplerAnisotropy = false;
+    f32 maxAnisotropy = 1.0f;
     u32 compiledPipelines = 0;
     u32 computePipelines = 0;
+    u32 descriptorPoolCount = 0;
+    u32 cachedGuestTextures = 0;
     u64 offscreenDraws = 0;
     bool offscreenActive = false;
     u64 pipelineCacheBytes = 0;
+};
+
+struct WarmGraphicsSpec {
+    u64 keyHash = 0;
+    u32 blendMode = 0;
+    u32 cullMode = 0;
+    u32 depthControl = 0;
+    u32 primitiveType = 4; // DI_PT_TRILIST
+    std::vector<u32> vsSpirv;
+    std::vector<u32> psSpirv;
+};
+
+struct WarmComputeSpec {
+    u64 csHash = 0;
+    std::vector<u32> csSpirv;
 };
 
 // Real Vulkan 1.1+ Android swapchain presenter & batched offscreen 3D pipeline executor.
@@ -66,6 +86,11 @@ public:
                                       const std::vector<u32>& psSpirv);
     bool compileComputePipeline(u64 csHash, const std::vector<u32>& csSpirv);
 
+    // Proactive background pipeline warmup (safe to queue before Vulkan attaches)
+    void queueWarmShaders(std::vector<WarmGraphicsSpec> gfx, std::vector<WarmComputeSpec> cs);
+    bool hasPendingWarmShaders() const;
+    u32 warmStarterPipelines(std::function<void(u32 done, u32 total)> progressCb = nullptr);
+
     // vertices: tightly packed float[8] per vertex { pos.xyzw, color.rgba }
     bool submitOffscreenDraw(u64 keyHash, const f32* vertices8, u32 vertexCount,
                              u32 width, u32 height,
@@ -73,7 +98,8 @@ public:
 
 private:
     static constexpr u32 kOffscreenSlots = 2;
-    static constexpr u32 kMaxCachedGuestTextures = 64;
+    static constexpr u32 kGuestSetsPerPool = 64;
+    static constexpr u32 kMaxCachedGuestTextures = 256;
 
     struct HostArena {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -141,6 +167,8 @@ private:
     bool createDefaultTextureResources();
     void destroyDefaultTextureResources();
     void destroyGuestTextureCache();
+    bool createDescriptorPoolLocked(bool includeCompute);
+    VkDescriptorSet allocGuestDescSetLocked();
 
     bool ensureHostArena(HostArena& arena, VkBufferUsageFlags usage,
                          VkDeviceSize minSlotBytes, VkDeviceSize defaultTotalBytes,
@@ -181,6 +209,8 @@ private:
     VkDeviceSize minUboAlign_ = 256;
     VkDeviceSize nonCoherentAtomSize_ = 64;
     VkDeviceSize vertexAlign_ = 256;
+    bool anisotropyEnabled_ = false;
+    f32 maxAnisotropy_ = 1.0f;
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchainFormat_ = VK_FORMAT_R8G8B8A8_UNORM;
@@ -228,9 +258,10 @@ private:
     VkDescriptorSetLayout computeDescLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout defaultPipelineLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout computePipelineLayout_ = VK_NULL_HANDLE;
-    VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
+    std::vector<VkDescriptorPool> descriptorPools_;
+    u32 allocatedGuestSets_ = 0;
     VkDescriptorSet defaultTexDescSet_ = VK_NULL_HANDLE;
-    VkSampler samplers_[2]{}; // 0=nearest clamp, 1=linear clamp
+    VkSampler samplers_[2]{}; // 0=nearest clamp, 1=linear clamp (+4x anisotropy when supported)
 
     VkImage defaultWhiteImage_ = VK_NULL_HANDLE;
     VkDeviceMemory defaultWhiteMemory_ = VK_NULL_HANDLE;
@@ -257,6 +288,8 @@ private:
 
     std::unordered_map<u64, VkPipeline> graphicsPipelineMap_;
     std::unordered_map<u64, VkPipeline> computePipelineMap_;
+    std::vector<WarmGraphicsSpec> pendingWarmGraphics_;
+    std::vector<WarmComputeSpec> pendingWarmCompute_;
     u64 nextAnonPipelineKey_ = 0xF000000000000000ULL;
     mutable bool pipelineCacheDirty_ = false;
 };

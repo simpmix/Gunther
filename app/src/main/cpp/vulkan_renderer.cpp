@@ -213,6 +213,10 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     VkPhysicalDeviceFeatures feats{};
     vkGetPhysicalDeviceFeatures(physicalDevice_, &feats);
     info_.supportsBcCompression = (feats.textureCompressionBC == VK_TRUE);
+    anisotropyEnabled_ = (feats.samplerAnisotropy == VK_TRUE) && (props.limits.maxSamplerAnisotropy > 1.0f);
+    maxAnisotropy_ = anisotropyEnabled_ ? std::min(4.0f, props.limits.maxSamplerAnisotropy) : 1.0f;
+    info_.samplerAnisotropy = anisotropyEnabled_;
+    info_.maxAnisotropy = maxAnisotropy_;
     minUboAlign_ = std::max<VkDeviceSize>(16, props.limits.minUniformBufferOffsetAlignment);
     nonCoherentAtomSize_ = std::max<VkDeviceSize>(1, props.limits.nonCoherentAtomSize);
     vertexAlign_ = alignUpSize(std::max<VkDeviceSize>(kVertexStrideBytes,
@@ -237,6 +241,11 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &priority;
 
+    VkPhysicalDeviceFeatures enabledFeats{};
+    if (anisotropyEnabled_) {
+        enabledFeats.samplerAnisotropy = VK_TRUE;
+    }
+
     const char* devExts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -244,6 +253,7 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = 1;
     dci.ppEnabledExtensionNames = devExts;
+    dci.pEnabledFeatures = anisotropyEnabled_ ? &enabledFeats : nullptr;
 
     if (vkCreateDevice(physicalDevice_, &dci, nullptr, &device_) != VK_SUCCESS) {
         VLOGE("vkCreateDevice failed");
@@ -398,36 +408,26 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     cplci.pSetLayouts = computeDescLayout_ != VK_NULL_HANDLE ? &computeDescLayout_ : nullptr;
     vkCreatePipelineLayout(device_, &cplci, nullptr, &computePipelineLayout_);
 
-    // Pool sized for default texture + 64 cached guest textures + compute descriptors.
-    VkDescriptorPoolSize poolSizes[2]{};
-    poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxCachedGuestTextures + 8u};
-    poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24u};
-    VkDescriptorPoolCreateInfo dpci{};
-    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = kMaxCachedGuestTextures + 32u;
-    dpci.poolSizeCount = 2;
-    dpci.pPoolSizes = poolSizes;
-    vkCreateDescriptorPool(device_, &dpci, nullptr, &descriptorPool_);
-
-    if (descriptorPool_ != VK_NULL_HANDLE && graphicsDescLayout_ != VK_NULL_HANDLE) {
-        std::vector<VkDescriptorSetLayout> layouts(1u + kMaxCachedGuestTextures, graphicsDescLayout_);
-        std::vector<VkDescriptorSet> sets(1u + kMaxCachedGuestTextures, VK_NULL_HANDLE);
+    // Multi-pool descriptor allocator: start with pool 0 (default texture + compute SSBOs + first 64 guest textures);
+    // grows additional pools on demand up to kMaxCachedGuestTextures (256).
+    descriptorPools_.clear();
+    allocatedGuestSets_ = 0;
+    if (createDescriptorPoolLocked(true) && graphicsDescLayout_ != VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        dsai.descriptorPool = descriptorPool_;
-        dsai.descriptorSetCount = static_cast<u32>(layouts.size());
-        dsai.pSetLayouts = layouts.data();
-        if (vkAllocateDescriptorSets(device_, &dsai, sets.data()) == VK_SUCCESS) {
-            defaultTexDescSet_ = sets[0];
-            freeGuestDescSets_.assign(sets.begin() + 1, sets.end());
+        dsai.descriptorPool = descriptorPools_.front();
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &graphicsDescLayout_;
+        if (vkAllocateDescriptorSets(device_, &dsai, &defaultTexDescSet_) == VK_SUCCESS) {
             defaultTexReady_ = createDefaultTextureResources();
         }
     }
 
     if (!createSwapchain()) return false;
-    VLOGI("Vulkan initialized on %s (API %s BCn=%s depth=%d align=%llu/%llu)",
+    VLOGI("Vulkan initialized on %s (API %s BCn=%s aniso=%.1fx depth=%d align=%llu/%llu)",
           info_.deviceName.c_str(), info_.apiVersion.c_str(),
           info_.supportsBcCompression ? "HW" : "SPIRV+CPU",
+          anisotropyEnabled_ ? maxAnisotropy_ : 0.0f,
           static_cast<int>(depthFormat_),
           static_cast<unsigned long long>(minUboAlign_),
           static_cast<unsigned long long>(nonCoherentAtomSize_));
@@ -702,6 +702,72 @@ bool VulkanRenderer::advanceToNextSlotLocked(u32 targetW, u32 targetH, bool* dev
     return ensureBatchOpenLocked(targetW, targetH, deviceLostOut);
 }
 
+bool VulkanRenderer::createDescriptorPoolLocked(bool includeCompute) {
+    if (device_ == VK_NULL_HANDLE) return false;
+    VkDescriptorPoolSize poolSizes[2]{};
+    u32 sizeCount = 1;
+    poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kGuestSetsPerPool + (includeCompute ? 8u : 0u)};
+    if (includeCompute) {
+        poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24u};
+        sizeCount = 2;
+    }
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = kGuestSetsPerPool + (includeCompute ? 32u : 0u);
+    dpci.poolSizeCount = sizeCount;
+    dpci.pPoolSizes = poolSizes;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(device_, &dpci, nullptr, &pool) != VK_SUCCESS || pool == VK_NULL_HANDLE) {
+        return false;
+    }
+    descriptorPools_.push_back(pool);
+    info_.descriptorPoolCount = static_cast<u32>(descriptorPools_.size());
+    return true;
+}
+
+VkDescriptorSet VulkanRenderer::allocGuestDescSetLocked() {
+    if (!freeGuestDescSets_.empty()) {
+        VkDescriptorSet ds = freeGuestDescSets_.back();
+        freeGuestDescSets_.pop_back();
+        return ds;
+    }
+    if (allocatedGuestSets_ >= kMaxCachedGuestTextures || graphicsDescLayout_ == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
+    auto tryAlloc = [&](VkDescriptorPool pool) -> VkResult {
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = pool;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &graphicsDescLayout_;
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        VkResult r = vkAllocateDescriptorSets(device_, &dsai, &ds);
+        if (r == VK_SUCCESS && ds != VK_NULL_HANDLE) {
+            allocatedGuestSets_++;
+            freeGuestDescSets_.push_back(ds);
+        }
+        return r;
+    };
+    if (!descriptorPools_.empty()) {
+        VkResult r = tryAlloc(descriptorPools_.back());
+        if (r == VK_SUCCESS && !freeGuestDescSets_.empty()) {
+            VkDescriptorSet ds = freeGuestDescSets_.back();
+            freeGuestDescSets_.pop_back();
+            return ds;
+        }
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) {
+            return VK_NULL_HANDLE;
+        }
+    }
+    if (!createDescriptorPoolLocked(false)) return VK_NULL_HANDLE;
+    if (tryAlloc(descriptorPools_.back()) == VK_SUCCESS && !freeGuestDescSets_.empty()) {
+        VkDescriptorSet ds = freeGuestDescSets_.back();
+        freeGuestDescSets_.pop_back();
+        return ds;
+    }
+    return VK_NULL_HANDLE;
+}
+
 bool VulkanRenderer::createDefaultTextureResources() {
     auto makeSampler = [&](VkFilter filter) -> VkSampler {
         VkSamplerCreateInfo sci{};
@@ -712,6 +778,9 @@ bool VulkanRenderer::createDefaultTextureResources() {
         sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        const bool useAniso = (filter == VK_FILTER_LINEAR) && anisotropyEnabled_;
+        sci.anisotropyEnable = useAniso ? VK_TRUE : VK_FALSE;
+        sci.maxAnisotropy = useAniso ? maxAnisotropy_ : 1.0f;
         VkSampler s = VK_NULL_HANDLE;
         vkCreateSampler(device_, &sci, nullptr, &s);
         return s;
@@ -827,6 +896,7 @@ void VulkanRenderer::destroyGuestTextureCache() {
         if (e.descSet) freeGuestDescSets_.push_back(e.descSet);
     }
     guestTexCache_.clear();
+    info_.cachedGuestTextures = 0;
 }
 
 VkDescriptorSet VulkanRenderer::getOrUploadGuestTextureLocked(const u8* rgba, u32 width, u32 height,
@@ -846,12 +916,10 @@ VkDescriptorSet VulkanRenderer::getOrUploadGuestTextureLocked(const u8* rgba, u3
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(width) * height * 4u;
     if (bytes > kMaxStagingBytes / kOffscreenSlots) return VK_NULL_HANDLE;
 
-    // Acquire a descriptor set (evicting oldest completed LRU entry if cache is full).
-    VkDescriptorSet descSet = VK_NULL_HANDLE;
-    if (!freeGuestDescSets_.empty()) {
-        descSet = freeGuestDescSets_.back();
-        freeGuestDescSets_.pop_back();
-    } else {
+    // Acquire a descriptor set (grows new VkDescriptorPool on demand up to 256 cached textures,
+    // then evicts oldest completed LRU entry).
+    VkDescriptorSet descSet = allocGuestDescSetLocked();
+    if (descSet == VK_NULL_HANDLE) {
         auto findEvict = [&]() -> decltype(guestTexCache_.end()) {
             auto best = guestTexCache_.end();
             for (auto it = guestTexCache_.begin(); it != guestTexCache_.end(); ++it) {
@@ -886,6 +954,7 @@ VkDescriptorSet VulkanRenderer::getOrUploadGuestTextureLocked(const u8* rgba, u3
         if (victim->second.memory) vkFreeMemory(device_, victim->second.memory, nullptr);
         descSet = victim->second.descSet;
         guestTexCache_.erase(victim);
+        info_.cachedGuestTextures = static_cast<u32>(guestTexCache_.size());
     }
 
     // Ensure staging arena has room in active slot (grow or rotate slot cleanly if needed).
@@ -1010,6 +1079,7 @@ VkDescriptorSet VulkanRenderer::getOrUploadGuestTextureLocked(const u8* rgba, u3
     vkUpdateDescriptorSets(device_, 1, &wds, 0, nullptr);
 
     guestTexCache_[key] = entry;
+    info_.cachedGuestTextures = static_cast<u32>(guestTexCache_.size());
     return descSet;
 }
 
@@ -1330,12 +1400,17 @@ void VulkanRenderer::destroyVulkan() {
             if (p != VK_NULL_HANDLE) vkDestroyPipeline(device_, p, nullptr);
         }
         computePipelineMap_.clear();
-        if (descriptorPool_ != VK_NULL_HANDLE) {
-            vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
-            descriptorPool_ = VK_NULL_HANDLE;
-            defaultTexDescSet_ = VK_NULL_HANDLE;
-            freeGuestDescSets_.clear();
+        for (auto pool : descriptorPools_) {
+            if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, pool, nullptr);
         }
+        descriptorPools_.clear();
+        allocatedGuestSets_ = 0;
+        defaultTexDescSet_ = VK_NULL_HANDLE;
+        freeGuestDescSets_.clear();
+        info_.descriptorPoolCount = 0;
+        info_.cachedGuestTextures = 0;
+        anisotropyEnabled_ = false;
+        maxAnisotropy_ = 1.0f;
         if (computePipelineLayout_ != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(device_, computePipelineLayout_, nullptr);
             computePipelineLayout_ = VK_NULL_HANDLE;
@@ -1807,6 +1882,8 @@ void VulkanRenderer::clearPipelines() {
     }
     graphicsPipelineMap_.clear();
     computePipelineMap_.clear();
+    pendingWarmGraphics_.clear();
+    pendingWarmCompute_.clear();
     pipelineCacheDirty_ = false;
     offscreenClearedThisFrame_ = false;
     offscreenHasContent_ = false;
@@ -2022,6 +2099,57 @@ bool VulkanRenderer::compileComputePipeline(u64 csHash, const std::vector<u32>& 
     info_.computePipelines = static_cast<u32>(computePipelineMap_.size());
     VLOGI("Compiled native VkComputePipeline #%u", info_.computePipelines);
     return true;
+}
+
+void VulkanRenderer::queueWarmShaders(std::vector<WarmGraphicsSpec> gfx,
+                                      std::vector<WarmComputeSpec> cs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pendingWarmGraphics_ = std::move(gfx);
+    pendingWarmCompute_ = std::move(cs);
+}
+
+bool VulkanRenderer::hasPendingWarmShaders() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !pendingWarmGraphics_.empty() || !pendingWarmCompute_.empty();
+}
+
+u32 VulkanRenderer::warmStarterPipelines(std::function<void(u32 done, u32 total)> progressCb) {
+    std::vector<WarmGraphicsSpec> gfx;
+    std::vector<WarmComputeSpec> cs;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (device_ == VK_NULL_HANDLE || info_.usingFallback ||
+            offscreenRenderPass_ == VK_NULL_HANDLE) {
+            return 0u;
+        }
+        gfx = std::move(pendingWarmGraphics_);
+        cs = std::move(pendingWarmCompute_);
+        pendingWarmGraphics_.clear();
+        pendingWarmCompute_.clear();
+    }
+
+    const u32 total = static_cast<u32>(gfx.size() + cs.size());
+    if (total == 0u) return 0u;
+
+    u32 warmed = 0u;
+    u32 done = 0u;
+    for (const auto& g : gfx) {
+        if (compileGraphicsPipelineKeyed(g.keyHash, g.blendMode, g.cullMode,
+                                         g.depthControl, g.primitiveType,
+                                         g.vsSpirv, g.psSpirv)) {
+            warmed++;
+        }
+        done++;
+        if (progressCb) progressCb(done, total);
+    }
+    for (const auto& c : cs) {
+        if (compileComputePipeline(c.csHash, c.csSpirv)) {
+            warmed++;
+        }
+        done++;
+        if (progressCb) progressCb(done, total);
+    }
+    return warmed;
 }
 
 bool VulkanRenderer::submitOffscreenDraw(u64 keyHash, const f32* vertices8, u32 vertexCount,
