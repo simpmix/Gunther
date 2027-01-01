@@ -349,6 +349,14 @@ void AArch64Emitter::fmul4s(u8 vd, u8 vn, u8 vm) { emitWord(0x6E20DC00u | ((vm &
 void AArch64Emitter::fdiv4s(u8 vd, u8 vn, u8 vm) { emitWord(0x6E20FC00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u)); }
 void AArch64Emitter::fmax4s(u8 vd, u8 vn, u8 vm) { emitWord(0x4E20F400u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u)); }
 void AArch64Emitter::fmin4s(u8 vd, u8 vn, u8 vm) { emitWord(0x4EA0F400u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u)); }
+void AArch64Emitter::fcmgt4s(u8 vd, u8 vn, u8 vm) { emitWord(0x6EA0E400u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u)); }
+void AArch64Emitter::bsl16b(u8 vd, u8 vn, u8 vm) { emitWord(0x6E601C00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u)); }
+void AArch64Emitter::fmovOne4s(u8 vd) { emitWord(0x4F03F600u | (vd & 31u)); }
+void AArch64Emitter::movLaneS(u8 vd, u8 dstLane, u8 vn, u8 srcLane) {
+    u32 imm5 = ((static_cast<u32>(dstLane) & 3u) << 3) | 0x04u;
+    u32 imm4 = (static_cast<u32>(srcLane) & 3u) << 2;
+    emitWord(0x6E000400u | (imm5 << 16) | (imm4 << 11) | ((vn & 31u) << 5) | (vd & 31u));
+}
 void AArch64Emitter::fmla4s(u8 vd, u8 vn, u8 vm) { emitWord(0x4E20CC00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u)); }
 void AArch64Emitter::fsqrt4s(u8 vd, u8 vn) { emitWord(0x6EA1F800u | ((vn & 31u) << 5) | (vd & 31u)); }
 void AArch64Emitter::vand16b(u8 vd, u8 vn, u8 vm) { emitWord(0x4E201C00u | ((vm & 31u) << 16) | ((vn & 31u) << 5) | (vd & 31u)); }

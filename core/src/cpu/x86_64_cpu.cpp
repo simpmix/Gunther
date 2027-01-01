@@ -83,6 +83,42 @@ GUNTHER_NOINLINE bool writeMemSlow(MemoryManager& mem, u64 ea, int size, u64 val
     return mem.fastWriteBytes(ea, &val, static_cast<std::size_t>(size));
 }
 
+inline f32 flushSubnormalF32(f32 x) {
+    u32 bits = std::bit_cast<u32>(x);
+    if ((bits & 0x7F800000u) == 0u && (bits & 0x007FFFFFu) != 0u) [[unlikely]] {
+        return std::bit_cast<f32>(bits & 0x80000000u);
+    }
+    return x;
+}
+
+inline f64 flushSubnormalF64(f64 x) {
+    u64 bits = std::bit_cast<u64>(x);
+    if ((bits & 0x7FF0000000000000ULL) == 0ULL && (bits & 0x000FFFFFFFFFFFFFULL) != 0ULL) [[unlikely]] {
+        return std::bit_cast<f64>(bits & 0x8000000000000000ULL);
+    }
+    return x;
+}
+
+inline f64 roundWithMode(f64 v, u32 mode) {
+    switch (mode & 3u) {
+        case 0: { // IEEE round-to-nearest ties-to-even (independent of host fegetround())
+            if (!std::isfinite(v)) [[unlikely]] return v;
+            f64 fl = std::floor(v);
+            f64 diff = v - fl;
+            if (diff > 0.5) {
+                f64 r = fl + 1.0;
+                return (r == 0.0) ? std::copysign(0.0, v) : r;
+            }
+            if (diff < 0.5) return fl;
+            f64 even = (std::fmod(fl, 2.0) == 0.0) ? fl : (fl + 1.0);
+            return (even == 0.0) ? std::copysign(0.0, v) : even;
+        }
+        case 1: return std::floor(v);
+        case 2: return std::ceil(v);
+        default: return std::trunc(v);
+    }
+}
+
 } // namespace
 
 X86_64Cpu::X86_64Cpu(MemoryManager& mem) : mem_(mem) {}
@@ -474,7 +510,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
     if (op2 == 0xAE) {
         if (pos >= avail) { fault("Truncated 0F AE"); return StepOutcome::Fault; }
         u8 nextB = code[pos];
-        if (nextB >= 0xE8 && nextB <= 0xFF) {
+        if (nextB >= 0xE8) {
             ++pos; // LFENCE/MFENCE/SFENCE are serializing NOPs in our interpreter
             state_.rip = ripStart + pos;
             return StepOutcome::Ok;
@@ -485,6 +521,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         }
         if (m.reg == 2 && m.mod != 3) {
             if (!mem_.fastReadBytes(m.ea, &state_.mxcsr, 4)) { fault("LDMXCSR read fault"); return StepOutcome::Fault; }
+            state_.mxcsr &= 0xFFFFu;
         } else if (m.reg == 3 && m.mod != 3) {
             if (!mem_.fastWriteBytes(m.ea, &state_.mxcsr, 4)) { fault("STMXCSR write fault"); return StepOutcome::Fault; }
         }
@@ -494,7 +531,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
 
     // RDTSC (0F 31)
     if (op2 == 0x31) {
-        u64 t = state_.cycles * 16 + state_.instructionsExecuted;
+        u64 t = state_.cycles * 16 + state_.instructionsExecuted + state_.tscOffset;
         state_.gpr[RAX] = t & 0xFFFFFFFFULL;
         state_.gpr[RDX] = (t >> 32) & 0xFFFFFFFFULL;
         state_.rip = ripStart + pos;
@@ -1016,7 +1053,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         return StepOutcome::Fault;
     }
 
-    // Three-byte SSE4.1 escape (0F 3A): ROUNDSS(0A), ROUNDSD(0B), PEXTRD(16), PINSRD(22)
+    // Three-byte SSE4.1 escape (0F 3A): ROUNDPS(08), ROUNDSS(0A), ROUNDSD(0B), PEXTRD(16), PINSRD(22), DPPS(40)
     if (op2 == 0x3A) {
         mix_.simdOps++;
         if (pos >= avail) { fault("Truncated 0F 3A"); return StepOutcome::Fault; }
@@ -1030,23 +1067,52 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         if (!ok) { fault("Truncated 0F 3A imm8"); return StepOutcome::Fault; }
         int rx = m.reg | (rexR ? 8 : 0);
         int rmIdx = m.rm | (rexB ? 8 : 0);
-        if (op66 && (op3 == 0x0A || op3 == 0x0B)) {
-            auto roundMode = [&](f64 v) -> f64 {
-                switch (imm & 3u) {
-                    case 0: return std::rint(v);
-                    case 1: return std::floor(v);
-                    case 2: return std::ceil(v);
-                    default: return std::trunc(v);
+        if (op66 && (op3 == 0x08 || op3 == 0x0A || op3 == 0x0B)) {
+            const u32 rmode = (imm & 4u) ? ((state_.mxcsr >> 13) & 3u) : (imm & 3u);
+            if (op3 == 0x08) { // ROUNDPS
+                XmmReg src{};
+                if (m.mod == 3) src = state_.xmm[rmIdx];
+                else if (!mem_.fastReadBytes(m.ea, src.bytes, 16)) { fault("ROUNDPS read fault"); return StepOutcome::Fault; }
+                const bool daz = (state_.mxcsr & 0x0040u) != 0;
+                for (int i = 0; i < 4; ++i) {
+                    f32 v = src.f32At(i);
+                    if (daz) [[unlikely]] v = flushSubnormalF32(v);
+                    state_.xmm[rx].setF32At(i, static_cast<f32>(roundWithMode(static_cast<f64>(v), rmode)));
                 }
-            };
-            if (op3 == 0x0A) {
+            } else if (op3 == 0x0A) {
                 f32 v = (m.mod == 3) ? state_.xmm[rmIdx].f32At(0) : 0.0f;
                 if (m.mod != 3 && !mem_.fastReadBytes(m.ea, &v, 4)) { fault("ROUNDSS read fault"); return StepOutcome::Fault; }
-                state_.xmm[rx].setF32At(0, static_cast<f32>(roundMode(v)));
+                if (state_.mxcsr & 0x0040u) [[unlikely]] v = flushSubnormalF32(v);
+                state_.xmm[rx].setF32At(0, static_cast<f32>(roundWithMode(static_cast<f64>(v), rmode)));
             } else {
                 f64 v = (m.mod == 3) ? state_.xmm[rmIdx].f64At(0) : 0.0;
                 if (m.mod != 3 && !mem_.fastReadBytes(m.ea, &v, 8)) { fault("ROUNDSD read fault"); return StepOutcome::Fault; }
-                state_.xmm[rx].setF64At(0, roundMode(v));
+                if (state_.mxcsr & 0x0040u) [[unlikely]] v = flushSubnormalF64(v);
+                state_.xmm[rx].setF64At(0, roundWithMode(v, rmode));
+            }
+            state_.rip = ripStart + pos;
+            return StepOutcome::Ok;
+        }
+        if (op66 && op3 == 0x40) { // DPPS (SSE4.1 dot product)
+            XmmReg src{};
+            if (m.mod == 3) src = state_.xmm[rmIdx];
+            else if (!mem_.fastReadBytes(m.ea, src.bytes, 16)) { fault("DPPS read fault"); return StepOutcome::Fault; }
+            const bool daz = (state_.mxcsr & 0x0040u) != 0;
+            const bool ftz = (state_.mxcsr & 0x8000u) != 0;
+            f32 sum = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                if (imm & (1u << (4 + i))) {
+                    f32 a = state_.xmm[rx].f32At(i);
+                    f32 b = src.f32At(i);
+                    if (daz) [[unlikely]] { a = flushSubnormalF32(a); b = flushSubnormalF32(b); }
+                    f32 prod = a * b;
+                    if (ftz) [[unlikely]] prod = flushSubnormalF32(prod);
+                    sum += prod;
+                    if (ftz) [[unlikely]] sum = flushSubnormalF32(sum);
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                state_.xmm[rx].setF32At(i, (imm & (1u << i)) ? sum : 0.0f);
             }
             state_.rip = ripStart + pos;
             return StepOutcome::Ok;
@@ -1258,31 +1324,43 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         XmmReg s{};
         int sz = repF3 ? 4 : (repF2 ? 8 : 16);
         if (!loadXmmRm(m, rmX, sz, s)) { fault("SSE math read fault"); return StepOutcome::Fault; }
+        const bool daz = (state_.mxcsr & 0x0040u) != 0;
+        const bool ftz = (state_.mxcsr & 0x8000u) != 0;
+        const bool isMinMax = (op2 == 0x5D || op2 == 0x5F);
         auto applyF32 = [&](f32 a, f32 b) -> f32 {
+            if (daz) [[unlikely]] { a = flushSubnormalF32(a); b = flushSubnormalF32(b); }
+            f32 r = a;
             switch (op2) {
-                case 0x51: return std::sqrt(b);
-                case 0x52: return 1.0f / std::sqrt(b);
-                case 0x53: return 1.0f / b;
-                case 0x58: return a + b;
-                case 0x59: return a * b;
-                case 0x5C: return a - b;
-                case 0x5D: return std::min(a, b);
-                case 0x5E: return a / b;
-                case 0x5F: return std::max(a, b);
-                default: return a;
+                case 0x51: r = std::sqrt(b); break;
+                case 0x52: r = 1.0f / std::sqrt(b); break;
+                case 0x53: r = 1.0f / b; break;
+                case 0x58: r = a + b; break;
+                case 0x59: r = a * b; break;
+                case 0x5C: r = a - b; break;
+                // Exact x86 MIN/MAX semantics: return second operand (b) on NaN or equal signed zero.
+                case 0x5D: r = (a < b) ? a : b; break;
+                case 0x5E: r = a / b; break;
+                case 0x5F: r = (a > b) ? a : b; break;
+                default: break;
             }
+            if (ftz && !isMinMax) [[unlikely]] r = flushSubnormalF32(r);
+            return r;
         };
         auto applyF64 = [&](f64 a, f64 b) -> f64 {
+            if (daz) [[unlikely]] { a = flushSubnormalF64(a); b = flushSubnormalF64(b); }
+            f64 r = a;
             switch (op2) {
-                case 0x51: return std::sqrt(b);
-                case 0x58: return a + b;
-                case 0x59: return a * b;
-                case 0x5C: return a - b;
-                case 0x5D: return std::min(a, b);
-                case 0x5E: return a / b;
-                case 0x5F: return std::max(a, b);
-                default: return a;
+                case 0x51: r = std::sqrt(b); break;
+                case 0x58: r = a + b; break;
+                case 0x59: r = a * b; break;
+                case 0x5C: r = a - b; break;
+                case 0x5D: r = (a < b) ? a : b; break;
+                case 0x5E: r = a / b; break;
+                case 0x5F: r = (a > b) ? a : b; break;
+                default: break;
             }
+            if (ftz && !isMinMax) [[unlikely]] r = flushSubnormalF64(r);
+            return r;
         };
         if (repF3) {
             state_.xmm[rx].setF32At(0, applyF32(state_.xmm[rx].f32At(0), s.f32At(0)));
@@ -1371,7 +1449,7 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
             if (std::isnan(v) || std::isinf(v)) {
                 iv = is64 ? std::numeric_limits<i64>::min() : static_cast<i64>(std::numeric_limits<i32>::min());
             } else {
-                f64 rv = (op2 == 0x2C) ? std::trunc(v) : std::rint(v);
+                f64 rv = (op2 == 0x2C) ? std::trunc(v) : roundWithMode(v, (state_.mxcsr >> 13) & 3u);
                 if (is64) {
                     if (rv < -9223372036854775808.0 || rv >= 9223372036854775808.0) iv = std::numeric_limits<i64>::min();
                     else iv = static_cast<i64>(rv);
@@ -1469,11 +1547,14 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
         int rmX = m.rm | (rexB ? 8 : 0);
         XmmReg s{};
         if (!loadXmmRm(m, rmX, 16, s)) { fault("CVT5B read fault"); return StepOutcome::Fault; }
+        const u32 rmode = (state_.mxcsr >> 13) & 3u;
+        const bool daz = (state_.mxcsr & 0x0040u) != 0;
         for (int i = 0; i < 4; ++i) {
             if (repF3 || op66) {
                 f32 v = s.f32At(i);
-                f32 rv = repF3 ? std::trunc(v) : std::rint(v);
-                i32 iv = (!std::isfinite(rv) || rv < -2147483648.0f || rv >= 2147483648.0f)
+                if (daz) [[unlikely]] v = flushSubnormalF32(v);
+                f64 rv = repF3 ? std::trunc(static_cast<f64>(v)) : roundWithMode(static_cast<f64>(v), rmode);
+                i32 iv = (!std::isfinite(rv) || rv < -2147483648.0 || rv >= 2147483648.0)
                              ? std::numeric_limits<i32>::min()
                              : static_cast<i32>(rv);
                 state_.xmm[rx].setU32At(i, static_cast<u32>(iv));
@@ -1631,6 +1712,46 @@ StepOutcome X86_64Cpu::execTwoByte(const u8* code, std::size_t avail, std::size_
             for (int i = 0; i < 4; ++i) {
                 state_.xmm[rx].setU32At(i, cmp(state_.xmm[rx].f32At(i), s.f32At(i)) ? 0xFFFFFFFFu : 0u);
             }
+        }
+        state_.rip = ripStart + pos;
+        return StepOutcome::Ok;
+    }
+
+    // SSE3 horizontal FP: HADDPS(F2 0F 7C), HSUBPS(F2 0F 7D), HADDPD(66 0F 7C), HSUBPD(66 0F 7D)
+    if ((repF2 || op66) && (op2 == 0x7C || op2 == 0x7D)) {
+        mix_.simdOps++;
+        ModRM m{};
+        if (!decodeModRM(code, avail, pos, rexB, rexX, addr32, segOverride, m, ripStart)) {
+            fault("Bad HADD/HSUB ModRM"); return StepOutcome::Fault;
+        }
+        int rx = m.reg | (rexR ? 8 : 0);
+        int rmX = m.rm | (rexB ? 8 : 0);
+        XmmReg s{};
+        if (!loadXmmRm(m, rmX, 16, s)) { fault("HADD/HSUB read fault"); return StepOutcome::Fault; }
+        XmmReg d = state_.xmm[rx];
+        const bool daz = (state_.mxcsr & 0x0040u) != 0;
+        const bool ftz = (state_.mxcsr & 0x8000u) != 0;
+        const bool isSub = (op2 == 0x7D);
+        if (repF2) {
+            auto hop = [&](f32 a, f32 b) -> f32 {
+                if (daz) [[unlikely]] { a = flushSubnormalF32(a); b = flushSubnormalF32(b); }
+                f32 r = isSub ? (a - b) : (a + b);
+                if (ftz) [[unlikely]] r = flushSubnormalF32(r);
+                return r;
+            };
+            state_.xmm[rx].setF32At(0, hop(d.f32At(0), d.f32At(1)));
+            state_.xmm[rx].setF32At(1, hop(d.f32At(2), d.f32At(3)));
+            state_.xmm[rx].setF32At(2, hop(s.f32At(0), s.f32At(1)));
+            state_.xmm[rx].setF32At(3, hop(s.f32At(2), s.f32At(3)));
+        } else {
+            auto hop = [&](f64 a, f64 b) -> f64 {
+                if (daz) [[unlikely]] { a = flushSubnormalF64(a); b = flushSubnormalF64(b); }
+                f64 r = isSub ? (a - b) : (a + b);
+                if (ftz) [[unlikely]] r = flushSubnormalF64(r);
+                return r;
+            };
+            state_.xmm[rx].setF64At(0, hop(d.f64At(0), d.f64At(1)));
+            state_.xmm[rx].setF64At(1, hop(s.f64At(0), s.f64At(1)));
         }
         state_.rip = ripStart + pos;
         return StepOutcome::Ok;
@@ -3065,27 +3186,38 @@ StepOutcome X86_64Cpu::stepSlow(VAddr ripStart) {
                     else { r.setLo64(xl ^ yl); r.setHi64(xh ^ yh); }
                     return r;
                 };
+                const bool daz = (state_.mxcsr & 0x0040u) != 0;
+                const bool ftz = (state_.mxcsr & 0x8000u) != 0;
+                const bool isMinMax = (vop == 0x5D || vop == 0x5F);
                 auto applyF32 = [&](f32 a, f32 b) -> f32 {
+                    if (daz) [[unlikely]] { a = flushSubnormalF32(a); b = flushSubnormalF32(b); }
+                    f32 r = a;
                     switch (vop) {
-                        case 0x58: return a + b;
-                        case 0x5C: return a - b;
-                        case 0x59: return a * b;
-                        case 0x5E: return a / b;
-                        case 0x5D: return a < b ? a : b;
-                        case 0x5F: return a > b ? a : b;
-                        default: return a;
+                        case 0x58: r = a + b; break;
+                        case 0x5C: r = a - b; break;
+                        case 0x59: r = a * b; break;
+                        case 0x5E: r = a / b; break;
+                        case 0x5D: r = a < b ? a : b; break;
+                        case 0x5F: r = a > b ? a : b; break;
+                        default: break;
                     }
+                    if (ftz && !isMinMax) [[unlikely]] r = flushSubnormalF32(r);
+                    return r;
                 };
                 auto applyF64 = [&](f64 a, f64 b) -> f64 {
+                    if (daz) [[unlikely]] { a = flushSubnormalF64(a); b = flushSubnormalF64(b); }
+                    f64 r = a;
                     switch (vop) {
-                        case 0x58: return a + b;
-                        case 0x5C: return a - b;
-                        case 0x59: return a * b;
-                        case 0x5E: return a / b;
-                        case 0x5D: return a < b ? a : b;
-                        case 0x5F: return a > b ? a : b;
-                        default: return a;
+                        case 0x58: r = a + b; break;
+                        case 0x5C: r = a - b; break;
+                        case 0x59: r = a * b; break;
+                        case 0x5E: r = a / b; break;
+                        case 0x5D: r = a < b ? a : b; break;
+                        case 0x5F: r = a > b ? a : b; break;
+                        default: break;
                     }
+                    if (ftz && !isMinMax) [[unlikely]] r = flushSubnormalF64(r);
+                    return r;
                 };
                 if (vop == 0x54 || vop == 0x56 || vop == 0x57) {
                     outLo = applyBitwise(aLo, srcLo);
@@ -4339,6 +4471,20 @@ std::string X86_64Cpu::disassembleAt(VAddr addr, std::size_t* outLen) const {
             std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "subss" : (repF2 ? "subsd" : (op66 ? "subpd" : "subps")));
         } else if (op2 == 0x5E) {
             std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "divss" : (repF2 ? "divsd" : (op66 ? "divpd" : "divps")));
+        } else if (op2 == 0x51) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "sqrtss" : (repF2 ? "sqrtsd" : (op66 ? "sqrtpd" : "sqrtps")));
+        } else if (op2 == 0x52) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "rsqrtss" : "rsqrtps");
+        } else if (op2 == 0x53) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "rcpss" : "rcpps");
+        } else if (op2 == 0x5D) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "minss" : (repF2 ? "minsd" : (op66 ? "minpd" : "minps")));
+        } else if (op2 == 0x5F) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF3 ? "maxss" : (repF2 ? "maxsd" : (op66 ? "maxpd" : "maxps")));
+        } else if (op2 == 0x7C && (repF2 || op66)) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF2 ? "haddps" : "haddpd");
+        } else if (op2 == 0x7D && (repF2 || op66)) {
+            std::snprintf(buf, sizeof(buf), "%s ...", repF2 ? "hsubps" : "hsubpd");
         } else if (op2 == 0xB6 || op2 == 0xB7) {
             std::snprintf(buf, sizeof(buf), "movzx ...");
         } else if (op2 == 0xBE || op2 == 0xBF) {

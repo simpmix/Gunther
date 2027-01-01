@@ -51,6 +51,14 @@ bool isShiftOp(IrOp op) {
     return op == IrOp::Shl || op == IrOp::Shr || op == IrOp::Sar || op == IrOp::Ror;
 }
 
+bool isVecOp(IrOp op) {
+    return op >= IrOp::VecAddF32 && op <= IrOp::VecShuffleF32;
+}
+
+bool isUnaryVecOp(IrOp op) {
+    return op == IrOp::VecSqrtF32 || op == IrOp::VecRsqrtF32 || op == IrOp::VecRcpF32;
+}
+
 bool fitsImm12(u64 val) {
     return val <= 4095ULL;
 }
@@ -236,10 +244,10 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
         }
         if (ins.op == IrOp::ReadXmm || ins.op == IrOp::WriteXmm) {
             usedXmmMask |= static_cast<u16>(1u << (ins.reg & 15u));
-        } else if (ins.op >= IrOp::VecAddF32 && ins.op <= IrOp::VecSubI32) {
+        } else if (isVecOp(ins.op)) {
             usedXmmMask |= static_cast<u16>(1u << (ins.reg & 15u));
             usedXmmMask |= static_cast<u16>(1u << ((ins.imm >> 0) & 15u));
-            if (ins.op != IrOp::VecSqrtF32) {
+            if (!isUnaryVecOp(ins.op)) {
                 usedXmmMask |= static_cast<u16>(1u << ((ins.imm >> 4) & 15u));
             }
         }
@@ -537,20 +545,48 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                           static_cast<u8>(16u + ((ins.imm >> 0) & 15u)),
                           static_cast<u8>(16u + ((ins.imm >> 4) & 15u)));
                 break;
-            case IrOp::VecMinF32:
-                em.fmin4s(static_cast<u8>(16u + (ins.reg & 15u)),
-                          static_cast<u8>(16u + ((ins.imm >> 0) & 15u)),
-                          static_cast<u8>(16u + ((ins.imm >> 4) & 15u)));
+            case IrOp::VecMinF32: {
+                // Exact x86 MINPS semantics (returns second operand on NaN or equal signed zero);
+                // ARM64 FMIN differs (minNum/-0.0). V0 is free caller-saved NEON scratch (XMM0..15 -> V16..31).
+                const u8 vd = static_cast<u8>(16u + (ins.reg & 15u));
+                const u8 vn = static_cast<u8>(16u + ((ins.imm >> 0) & 15u));
+                const u8 vm = static_cast<u8>(16u + ((ins.imm >> 4) & 15u));
+                em.fcmgt4s(0, vm, vn);   // mask = (src > dst) <=> (dst < src); false on NaN & ±0.0
+                em.bsl16b(0, vn, vm);    // V0 = mask ? dst : src (preserves exact NaN payload / sign of 0)
+                em.vorr16b(vd, 0, 0);    // alias-safe writeback
                 break;
-            case IrOp::VecMaxF32:
-                em.fmax4s(static_cast<u8>(16u + (ins.reg & 15u)),
-                          static_cast<u8>(16u + ((ins.imm >> 0) & 15u)),
-                          static_cast<u8>(16u + ((ins.imm >> 4) & 15u)));
+            }
+            case IrOp::VecMaxF32: {
+                // Exact x86 MAXPS semantics (returns second operand on NaN or equal signed zero).
+                const u8 vd = static_cast<u8>(16u + (ins.reg & 15u));
+                const u8 vn = static_cast<u8>(16u + ((ins.imm >> 0) & 15u));
+                const u8 vm = static_cast<u8>(16u + ((ins.imm >> 4) & 15u));
+                em.fcmgt4s(0, vn, vm);   // mask = (dst > src); false on NaN & ±0.0
+                em.bsl16b(0, vn, vm);    // V0 = mask ? dst : src
+                em.vorr16b(vd, 0, 0);    // alias-safe writeback
                 break;
+            }
             case IrOp::VecSqrtF32:
                 em.fsqrt4s(static_cast<u8>(16u + (ins.reg & 15u)),
                            static_cast<u8>(16u + ((ins.imm >> 0) & 15u)));
                 break;
+            case IrOp::VecRsqrtF32: {
+                // Exact IEEE-754 1.0f / sqrt(x) matching X86_64Cpu and IrInterpreter (alias-safe via V0/V1).
+                const u8 vd = static_cast<u8>(16u + (ins.reg & 15u));
+                const u8 vn = static_cast<u8>(16u + ((ins.imm >> 0) & 15u));
+                em.fsqrt4s(0, vn);
+                em.fmovOne4s(1);
+                em.fdiv4s(vd, 1, 0);
+                break;
+            }
+            case IrOp::VecRcpF32: {
+                // Exact IEEE-754 1.0f / x matching X86_64Cpu and IrInterpreter (alias-safe via V0).
+                const u8 vd = static_cast<u8>(16u + (ins.reg & 15u));
+                const u8 vn = static_cast<u8>(16u + ((ins.imm >> 0) & 15u));
+                em.fmovOne4s(0);
+                em.fdiv4s(vd, 0, vn);
+                break;
+            }
             case IrOp::VecAnd:
                 em.vand16b(static_cast<u8>(16u + (ins.reg & 15u)),
                            static_cast<u8>(16u + ((ins.imm >> 0) & 15u)),
@@ -576,6 +612,19 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                           static_cast<u8>(16u + ((ins.imm >> 0) & 15u)),
                           static_cast<u8>(16u + ((ins.imm >> 4) & 15u)));
                 break;
+            case IrOp::VecShuffleF32: {
+                // SHUFPS dst, src, imm8 — alias-safe assembly into V0 then MOV to Vd.
+                const u8 vd = static_cast<u8>(16u + (ins.reg & 15u));
+                const u8 vn = static_cast<u8>(16u + ((ins.imm >> 0) & 15u));
+                const u8 vm = static_cast<u8>(16u + ((ins.imm >> 4) & 15u));
+                const u8 imm8 = static_cast<u8>((ins.imm >> 8) & 0xFFu);
+                em.movLaneS(0, 0, vn, static_cast<u8>(imm8 & 3u));
+                em.movLaneS(0, 1, vn, static_cast<u8>((imm8 >> 2) & 3u));
+                em.movLaneS(0, 2, vm, static_cast<u8>((imm8 >> 4) & 3u));
+                em.movLaneS(0, 3, vm, static_cast<u8>((imm8 >> 6) & 3u));
+                em.vorr16b(vd, 0, 0);
+                break;
+            }
 
             case IrOp::BranchIf:
                 if (!flagsValid || (!lastFlagsSub && ((ins.reg & 0xFu) == 0x6u || (ins.reg & 0xFu) == 0x7u))) {

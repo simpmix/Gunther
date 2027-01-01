@@ -147,6 +147,10 @@ void registerLibSceVideoOut(HleRegistry& reg) {
         cpu.gpr[RAX] = SCE_OK;
     });
     reg.registerFunc(kMod, "sceVideoOutGetEventCount", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
+    reg.registerFunc(kMod, "sceVideoOutGetDeviceCapabilityInfo", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u64>(0));
+        cpu.gpr[RAX] = SCE_OK;
+    });
     reg.registerFunc(kMod, "sceVideoOutIsFlipPending", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
     reg.registerFunc(kMod, "sceVideoOutConfigureOutputMode", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "sceVideoOutAdjustColor", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
@@ -282,6 +286,7 @@ void registerLibSceGnmDriver(HleRegistry& reg) {
     reg.registerFunc(kMod, "sceGnmInsertPushMarker", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "sceGnmInsertWaitFlipDone", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "sceGnmGetNumCUs", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 18; }); // Base PS4 Liverpool
+    reg.registerFunc(kMod, "sceGnmGetGpuCoreClockFrequency", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 800000000ULL; }); // 800 MHz Liverpool
     reg.registerFunc(kMod, "sceGnmSetWaveLimitMultipliers", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "sceGnmSubmitCommandBuffersForGpuDebugger", [](HleContext& ctx, CpuState& cpu) {
         u32 count = static_cast<u32>(cpu.gpr[RDI]);

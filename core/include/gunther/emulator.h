@@ -186,6 +186,7 @@ private:
     void prepareRuntimeEnvironment(const LoadedModule& mod);
     void renderIdleBanner();
     void updateCpuSnapshotLocked();
+    void publishCpuSnapshot();
     void recordFrameSample(f32 frameMs, f32 mips);
     bool stepScheduler(u64& outMinSleepUs); // Returns false if all guest threads finished
     bool pauseWorkerAndWait(bool* outSettled = nullptr) const;
@@ -238,6 +239,7 @@ private:
     mutable CpuState cachedCpuSnapshot_{};
     mutable CpuMixStats cachedCpuMix_{};
     mutable std::string cachedDisasm_;
+    mutable VAddr lastDisasmRip_ = ~0ULL;
     mutable u64 lastTeleTimeUs_ = 0;
     mutable u64 lastTeleFrames_ = 0;
     mutable u64 lastTeleInstrs_ = 0;

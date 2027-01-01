@@ -708,6 +708,27 @@ void registerLibSceLibcInternal(HleRegistry& reg) {
     reg.registerFunc(kMod, "ceilf", [](HleContext&, CpuState& cpu) {
         cpu.xmm[0].setF32At(0, std::ceil(cpu.xmm[0].f32At(0)));
     });
+    reg.registerFunc(kMod, "asinf", [](HleContext&, CpuState& cpu) {
+        cpu.xmm[0].setF32At(0, std::asin(cpu.xmm[0].f32At(0)));
+    });
+    reg.registerFunc(kMod, "acosf", [](HleContext&, CpuState& cpu) {
+        cpu.xmm[0].setF32At(0, std::acos(cpu.xmm[0].f32At(0)));
+    });
+    reg.registerFunc(kMod, "truncf", [](HleContext&, CpuState& cpu) {
+        cpu.xmm[0].setF32At(0, std::trunc(cpu.xmm[0].f32At(0)));
+    });
+    reg.registerFunc(kMod, "hypotf", [](HleContext&, CpuState& cpu) {
+        cpu.xmm[0].setF32At(0, std::hypot(cpu.xmm[0].f32At(0), cpu.xmm[1].f32At(0)));
+    });
+    reg.registerFunc(kMod, "pow", [](HleContext&, CpuState& cpu) {
+        cpu.xmm[0].setF64At(0, std::pow(cpu.xmm[0].f64At(0), cpu.xmm[1].f64At(0)));
+    });
+    reg.registerFunc(kMod, "tan", [](HleContext&, CpuState& cpu) {
+        cpu.xmm[0].setF64At(0, std::tan(cpu.xmm[0].f64At(0)));
+    });
+    reg.registerFunc(kMod, "fmod", [](HleContext&, CpuState& cpu) {
+        cpu.xmm[0].setF64At(0, std::fmod(cpu.xmm[0].f64At(0), cpu.xmm[1].f64At(0)));
+    });
     reg.registerFunc(kMod, "srand", [](HleContext& ctx, CpuState& cpu) {
         ctx.rngState = static_cast<u32>(cpu.gpr[RDI]) | 1u;
     });

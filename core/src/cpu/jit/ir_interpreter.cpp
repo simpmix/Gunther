@@ -1,6 +1,7 @@
 #include "gunther/cpu/jit/ir_interpreter.h"
 #include "gunther/memory/memory_manager.h"
 
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -8,6 +9,14 @@
 namespace gunther::jit {
 
 namespace {
+
+inline f32 flushSubnormalF32(f32 x) {
+    u32 bits = std::bit_cast<u32>(x);
+    if ((bits & 0x7F800000u) == 0u && (bits & 0x007FFFFFu) != 0u) [[unlikely]] {
+        return std::bit_cast<f32>(bits & 0x80000000u);
+    }
+    return x;
+}
 
 u64 maskSize(u64 v, u8 sz) {
     switch (sz) {
@@ -243,11 +252,18 @@ IrExecResult executeIrBlock(const IrBlock& block, CpuState& state, MemoryManager
             case IrOp::VecSubF32:
             case IrOp::VecMulF32:
             case IrOp::VecDivF32:
+            case IrOp::VecFmaF32:
             case IrOp::VecMinF32:
             case IrOp::VecMaxF32:
+            case IrOp::VecSqrtF32:
+            case IrOp::VecRsqrtF32:
+            case IrOp::VecRcpF32:
             case IrOp::VecAnd:
             case IrOp::VecOr:
-            case IrOp::VecXor: {
+            case IrOp::VecXor:
+            case IrOp::VecAddI32:
+            case IrOp::VecSubI32:
+            case IrOp::VecShuffleF32: {
                 u8 dst = ins.reg & 15u;
                 u8 aIdx = static_cast<u8>(ins.imm & 15u);
                 u8 bIdx = static_cast<u8>((ins.imm >> 4) & 15u);
@@ -257,19 +273,45 @@ IrExecResult executeIrBlock(const IrBlock& block, CpuState& state, MemoryManager
                 if (ins.op == IrOp::VecAnd) { r.setLo64(a.lo64() & b.lo64()); r.setHi64(a.hi64() & b.hi64()); }
                 else if (ins.op == IrOp::VecOr) { r.setLo64(a.lo64() | b.lo64()); r.setHi64(a.hi64() | b.hi64()); }
                 else if (ins.op == IrOp::VecXor) { r.setLo64(a.lo64() ^ b.lo64()); r.setHi64(a.hi64() ^ b.hi64()); }
-                else {
+                else if (ins.op == IrOp::VecAddI32) {
+                    for (int k = 0; k < 4; ++k) r.setU32At(k, a.u32At(k) + b.u32At(k));
+                } else if (ins.op == IrOp::VecSubI32) {
+                    for (int k = 0; k < 4; ++k) r.setU32At(k, a.u32At(k) - b.u32At(k));
+                } else if (ins.op == IrOp::VecShuffleF32) {
+                    u8 imm8 = static_cast<u8>((ins.imm >> 8) & 0xFFu);
+                    r.setU32At(0, a.u32At(imm8 & 3u));
+                    r.setU32At(1, a.u32At((imm8 >> 2) & 3u));
+                    r.setU32At(2, b.u32At((imm8 >> 4) & 3u));
+                    r.setU32At(3, b.u32At((imm8 >> 6) & 3u));
+                } else {
+                    const bool daz = (state.mxcsr & 0x0040u) != 0;
+                    const bool ftz = (state.mxcsr & 0x8000u) != 0;
+                    const XmmReg dPrev = state.xmm[dst];
                     for (int k = 0; k < 4; ++k) {
                         f32 x = a.f32At(k), y = b.f32At(k);
+                        if (daz) [[unlikely]] {
+                            x = flushSubnormalF32(x);
+                            y = flushSubnormalF32(y);
+                        }
                         f32 z = x;
+                        bool applyFtz = ftz;
                         switch (ins.op) {
                             case IrOp::VecAddF32: z = x + y; break;
                             case IrOp::VecSubF32: z = x - y; break;
                             case IrOp::VecMulF32: z = x * y; break;
                             case IrOp::VecDivF32: z = x / y; break;
-                            case IrOp::VecMinF32: z = x < y ? x : y; break;
-                            case IrOp::VecMaxF32: z = x > y ? x : y; break;
+                            case IrOp::VecFmaF32:
+                                z = std::fmaf(x, y, daz ? flushSubnormalF32(dPrev.f32At(k)) : dPrev.f32At(k));
+                                break;
+                            // Exact x86 MINPS/MAXPS semantics: return second operand (y) on NaN or equal signed zero.
+                            case IrOp::VecMinF32: z = x < y ? x : y; applyFtz = false; break;
+                            case IrOp::VecMaxF32: z = x > y ? x : y; applyFtz = false; break;
+                            case IrOp::VecSqrtF32: z = std::sqrt(x); break;
+                            case IrOp::VecRsqrtF32: z = 1.0f / std::sqrt(x); break;
+                            case IrOp::VecRcpF32: z = 1.0f / x; break;
                             default: break;
                         }
+                        if (applyFtz) [[unlikely]] z = flushSubnormalF32(z);
                         r.setF32At(k, z);
                     }
                 }

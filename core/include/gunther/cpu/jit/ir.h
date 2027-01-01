@@ -94,6 +94,9 @@ enum class IrOp : u16 {
     VecXor,
     VecAddI32,
     VecSubI32,
+    VecRsqrtF32,
+    VecRcpF32,
+    VecShuffleF32,
     // Block control / exits
     FallbackStep,
     BranchIf,
