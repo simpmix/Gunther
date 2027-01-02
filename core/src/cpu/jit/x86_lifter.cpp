@@ -329,10 +329,11 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                     flagsStale = false;
                     cfStale = false;
                     handled = true;
-                } else if (subOp == 0 && pos + 5 <= avail) {
+                } else if ((subOp == 0 || subOp == 1) && pos + 5 <= avail) {
                     pos++;
                     i64 simm = readI32(buf, pos);
-                    emitAluAndFlags(blk, 4 /*AND*/, dstReg, emitReadGpr(blk, dstReg, sz), emitConst(blk, static_cast<u64>(simm), sz), sz, true);
+                    u64 immVal = (sz == 8) ? static_cast<u64>(simm) : static_cast<u32>(simm);
+                    emitAluAndFlags(blk, 4 /*AND*/, dstReg, emitReadGpr(blk, dstReg, sz), emitConst(blk, immVal, sz), sz, true);
                     flagsStale = false;
                     cfStale = false;
                     handled = true;
@@ -346,6 +347,22 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
             flagsStale = false;
             cfStale = false;
             handled = true;
+        } else if ((op == 0x69 || op == 0x6B) && pos < avail) { // IMUL r, r, imm32 / imm8
+            const std::size_t immSz = (op == 0x6B) ? 1u : 4u;
+            u8 modrm = buf[pos];
+            if (((modrm >> 6) & 3u) == 3u && pos + 1u + immSz <= avail) {
+                pos++;
+                u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+                u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                i64 simm = (op == 0x6B) ? static_cast<i8>(buf[pos++]) : readI32(buf, pos);
+                u64 immVal = (sz == 8) ? static_cast<u64>(simm) : static_cast<u32>(simm);
+                ValueId res = blk.emit({IrOp::IMul, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue,
+                                        emitReadGpr(blk, src, sz), emitConst(blk, immVal, sz), kInvalidValue, 0, 0, sz});
+                emitWriteGpr(blk, dst, res, sz);
+                // Exact IMUL CF/OF signed-overflow flags are not modeled yet; guard later Jcc/CMOVcc.
+                flagsStale = true;
+                handled = true;
+            }
         } else if (op == 0x63 && rexW && pos < avail) { // MOVSXD r64, r/m32
             u8 modrm = buf[pos];
             u8 mod = (modrm >> 6) & 3u;
@@ -588,6 +605,45 @@ IrBlock liftX86BlockToIr(const MemoryManager& mem, VAddr startRip, u32 maxGuestI
                 ValueId res = blk.emit({IrOp::IMul, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue,
                                         emitReadGpr(blk, dst, sz), emitReadGpr(blk, src, sz), kInvalidValue, 0, 0, sz});
                 emitWriteGpr(blk, dst, res, sz);
+                flagsStale = true;
+                handled = true;
+            }
+            if (!handled && (!op66 || rexW) && !repF3 && !repF2 && (op2 == 0xBC || op2 == 0xBD) && ((modrm >> 6) & 3u) == 3u) {
+                // BSF (0F BC) / BSR (0F BD) reg-reg: exact X86_64Cpu semantics (src==0 -> ZF=1 & full 64-bit dst preserved;
+                // src!=0 -> ZF=0 & 32-bit zero-extended index written; CF/PF/AF/SF/OF left untouched).
+                pos++;
+                u8 dst = static_cast<u8>(((modrm >> 3) & 7u) | (rexR ? 8 : 0));
+                u8 src = static_cast<u8>((modrm & 7u) | (rexB ? 8 : 0));
+                ValueId srcVal = emitReadGpr(blk, src, sz);
+                ValueId oldDst64 = emitReadGpr(blk, dst, 8);
+                ValueId idx = kInvalidValue;
+                if (op2 == 0xBC) {
+                    idx = blk.emit({IrOp::Ctz, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue,
+                                    srcVal, kInvalidValue, kInvalidValue, 0, 0, sz});
+                } else {
+                    ValueId lz = blk.emit({IrOp::Clz, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue,
+                                           srcVal, kInvalidValue, kInvalidValue, 0, 0, sz});
+                    idx = blk.emit({IrOp::Sub, sz == 8 ? IrType::U64 : IrType::U32, kInvalidValue,
+                                    emitConst(blk, sz == 8 ? 63u : 31u, sz), lz, kInvalidValue, 0, 0, sz});
+                }
+                IrInst sel{};
+                sel.op = IrOp::Select;
+                sel.type = IrType::U64;
+                sel.a = oldDst64;
+                sel.b = idx;
+                sel.c = srcVal;
+                sel.imm = sz;
+                sel.byteSize = 8;
+                emitWriteGpr(blk, dst, blk.emit(sel), 8);
+                IrInst wf{};
+                wf.op = IrOp::WriteFlag;
+                wf.type = IrType::Void;
+                wf.a = srcVal;
+                wf.reg = IrFlag::ZF;
+                wf.byteSize = sz;
+                wf.flagsWritten = IrFlag::ZF;
+                blk.emit(wf);
+                // Guard later Jcc/CMOVcc so AArch64 backend never branches on non-NZCV ZF update.
                 flagsStale = true;
                 handled = true;
             }

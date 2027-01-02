@@ -99,6 +99,8 @@ struct TelemetrySnapshot {
     u32 activeThreads = 1;
     u64 guardedFaults = 0;
     u64 watchdogTriggers = 0;
+    int coreAffinityMode = 0;
+    bool lowHeatPacing = true;
 };
 
 class Emulator {
@@ -140,6 +142,10 @@ public:
     void setWatchdogEnabled(bool enabled);
     void setDecodeCacheEnabled(bool enabled);
     bool decodeCacheEnabled() const { return cpu_.decodeCacheEnabled(); }
+    void setCoreAffinityMode(int mode); // 0=AUTO/PRIME+BIG, 1=MAX_PRIME, 2=BIG_ONLY_COOL, 3=EFFICIENCY
+    int coreAffinityMode() const { return coreAffinityMode_.load(std::memory_order_relaxed); }
+    void setLowHeatPacing(bool enabled);
+    bool lowHeatPacing() const { return lowHeatPacing_.load(std::memory_order_relaxed); }
 
     // Time-Travel Rewind Ring Buffer (thread-safe)
     void captureRewindPoint();
@@ -219,6 +225,8 @@ private:
     std::atomic<bool> rewindEnabled_{true};
     std::atomic<u32> rewindIntervalMs_{1200};
     std::atomic<bool> watchdogEnabled_{true};
+    std::atomic<int> coreAffinityMode_{0};
+    std::atomic<bool> lowHeatPacing_{true};
     std::thread worker_;
     mutable std::recursive_mutex opMutex_;
     mutable std::mutex stateMutex_;

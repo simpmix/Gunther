@@ -179,10 +179,40 @@ IrExecResult executeIrBlock(const IrBlock& block, CpuState& state, MemoryManager
                 break;
             }
 
-            case IrOp::Select:
-                vals[ins.dst] = evalCc(state, ins.reg)
+            case IrOp::Select: {
+                bool cond = false;
+                if (ins.c != kInvalidValue) {
+                    const u8 condSz = ins.imm ? static_cast<u8>(ins.imm) : ins.byteSize;
+                    cond = (maskSize(getVal(ins.c), condSz) == 0);
+                } else {
+                    cond = evalCc(state, ins.reg);
+                }
+                vals[ins.dst] = cond
                                     ? maskSize(getVal(ins.a), ins.byteSize)
                                     : maskSize(getVal(ins.b), ins.byteSize);
+                break;
+            }
+
+            case IrOp::Ctz: {
+                const u64 m = maskSize(getVal(ins.a), ins.byteSize);
+                const u32 bits = static_cast<u32>(ins.byteSize) * 8u;
+                vals[ins.dst] = (m == 0) ? bits : static_cast<u64>(std::countr_zero(m));
+                break;
+            }
+
+            case IrOp::Clz: {
+                const u64 m = maskSize(getVal(ins.a), ins.byteSize);
+                const u32 bits = static_cast<u32>(ins.byteSize) * 8u;
+                vals[ins.dst] = (m == 0) ? bits : static_cast<u64>(std::countl_zero(m) - (64 - static_cast<int>(bits)));
+                break;
+            }
+
+            case IrOp::WriteFlag:
+                if (ins.reg == IrFlag::ZF) {
+                    state.setFlag(RFlags::ZF, maskSize(getVal(ins.a), ins.byteSize) == 0);
+                } else {
+                    out.hitFallback = true;
+                }
                 break;
 
             case IrOp::Shl: {

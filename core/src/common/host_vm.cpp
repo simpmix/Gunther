@@ -468,6 +468,8 @@ namespace {
 #if defined(__linux__) || defined(__ANDROID__)
 struct ProbedTopology {
     CpuTopology info;
+    std::vector<int> primeIds;
+    std::vector<int> bigIds;
     std::vector<int> perfIds;
     std::vector<int> effIds;
 };
@@ -512,14 +514,18 @@ const ProbedTopology& probedTopology() {
 
         if (maxScore > 0) {
             for (unsigned i = 0; i < n; ++i) {
-                u32 s = score[i];
+                const u64 s = score[i];
+                const u64 m = maxScore;
                 if (s == 0) {
+                    out.bigIds.push_back(static_cast<int>(i));
                     out.perfIds.push_back(static_cast<int>(i));
                     out.info.perfCores++;
-                } else if (s * 100u >= maxScore * 92u) {
+                } else if (s * 100ULL >= m * 92ULL) {
+                    out.primeIds.push_back(static_cast<int>(i));
                     out.perfIds.push_back(static_cast<int>(i));
                     out.info.primeCores++;
-                } else if (s * 100u >= maxScore * 72u) {
+                } else if (s * 100ULL >= m * 72ULL) {
+                    out.bigIds.push_back(static_cast<int>(i));
                     out.perfIds.push_back(static_cast<int>(i));
                     out.info.perfCores++;
                 } else {
@@ -559,22 +565,48 @@ CpuTopology queryCpuTopology() {
 
 void hintThreadCoreClass(CoreClass cls) {
 #if defined(__linux__) || defined(__ANDROID__)
-    if (cls == CoreClass::Any) return;
     const auto& topo = probedTopology();
     if (topo.info.totalCores < 4) return;
-    const std::vector<int>* chosen = nullptr;
-    if (cls == CoreClass::Performance && !topo.perfIds.empty()) {
-        chosen = &topo.perfIds;
-    } else if (cls == CoreClass::Efficiency && topo.effIds.size() >= 2) {
-        chosen = &topo.effIds;
-    }
-    if (!chosen || chosen->empty()) return;
     cpu_set_t set;
     CPU_ZERO(&set);
-    for (int id : *chosen) {
-        if (id >= 0 && id < CPU_SETSIZE) CPU_SET(id, &set);
+    int added = 0;
+    if (cls == CoreClass::Any) {
+        const unsigned limit = std::min<unsigned>(topo.info.totalCores, static_cast<unsigned>(CPU_SETSIZE));
+        for (unsigned id = 0; id < limit; ++id) {
+            CPU_SET(static_cast<int>(id), &set);
+            ++added;
+        }
+    } else {
+        const std::vector<int>* chosen = nullptr;
+        switch (cls) {
+            case CoreClass::Performance:
+                if (!topo.perfIds.empty()) chosen = &topo.perfIds;
+                break;
+            case CoreClass::BigOnly:
+                if (!topo.bigIds.empty()) chosen = &topo.bigIds;
+                else if (!topo.perfIds.empty()) chosen = &topo.perfIds;
+                break;
+            case CoreClass::PrimeOnly:
+                if (!topo.primeIds.empty()) chosen = &topo.primeIds;
+                else if (!topo.perfIds.empty()) chosen = &topo.perfIds;
+                break;
+            case CoreClass::Efficiency:
+                if (topo.effIds.size() >= 2) chosen = &topo.effIds;
+                break;
+            case CoreClass::Any:
+                break;
+        }
+        if (!chosen || chosen->empty()) return;
+        for (int id : *chosen) {
+            if (id >= 0 && id < CPU_SETSIZE) {
+                CPU_SET(id, &set);
+                ++added;
+            }
+        }
     }
-    sched_setaffinity(0, sizeof(set), &set);
+    if (added > 0) {
+        sched_setaffinity(0, sizeof(set), &set);
+    }
 #else
     (void)cls;
 #endif

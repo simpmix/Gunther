@@ -102,11 +102,13 @@ struct CpuTopology {
 
 CpuTopology queryCpuTopology();
 
-// Pin current host thread to performance ("big"/prime) or efficiency ("little") cores on Android/Linux.
+// Pin current host thread to a CPU cluster tier on Android/Linux.
 enum class CoreClass : u8 {
     Any = 0,
-    Performance = 1,
-    Efficiency = 2,
+    Performance = 1, // Prime + Big cores (balanced peak throughput)
+    Efficiency = 2,  // Little / efficiency cores
+    BigOnly = 3,     // Performance/big cores excluding ultra-hot Prime cluster (fallback: Performance)
+    PrimeOnly = 4,   // Ultra-fast Prime cluster only (fallback: Performance)
 };
 void hintThreadCoreClass(CoreClass cls);
 

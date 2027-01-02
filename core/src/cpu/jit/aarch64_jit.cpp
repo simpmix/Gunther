@@ -433,6 +433,17 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 break;
 
             case IrOp::Select: {
+                if (ins.c != kInvalidValue) {
+                    if (rflagsDirty) {
+                        emitMaterializeRflags(em, lastFlagsSub);
+                        rflagsDirty = false;
+                    }
+                    const bool condIs64 = (ins.imm == 8);
+                    em.addsImm(kXzr, ra.get(ins.c), 0, condIs64);
+                    flagsValid = false;
+                    em.csel(ra.alloc(ins.dst), ra.get(ins.a), ra.get(ins.b), A64Cond::EQ, is64);
+                    break;
+                }
                 u8 cc = ins.reg & 0xFu;
                 if (!flagsValid || (!lastFlagsSub && (cc == 0x6u || cc == 0x7u))) {
                     needsFallback = true;
@@ -465,9 +476,37 @@ void AArch64JitBackend::lowerIrToAArch64(const IrBlock& block, AArch64Emitter& e
                 break;
             }
 
+            case IrOp::Ctz: {
+                u8 dstReg = ra.alloc(ins.dst);
+                u8 srcReg = ra.get(ins.a);
+                em.rbit(kRegTmp0, srcReg, is64);
+                em.clz(dstReg, kRegTmp0, is64);
+                break;
+            }
+
             case IrOp::Clz:
                 em.clz(ra.alloc(ins.dst), ra.get(ins.a), is64);
                 break;
+
+            case IrOp::WriteFlag: {
+                if (ins.reg != IrFlag::ZF || ins.a == kInvalidValue) {
+                    needsFallback = true;
+                    break;
+                }
+                if (rflagsDirty) {
+                    emitMaterializeRflags(em, lastFlagsSub);
+                    rflagsDirty = false;
+                }
+                em.addsImm(kXzr, ra.get(ins.a), 0, is64);
+                flagsValid = false;
+                em.ldrUnsigned(kRegTmp0, kRegCpuState, rflagsByteOffset(), 8);
+                em.movImm64(kRegTmp2, ~RFlags::ZF);
+                em.andReg(kRegTmp0, kRegTmp0, kRegTmp2, true, false);
+                em.cset(kRegTmp1, A64Cond::EQ, true);
+                em.orrRegLsl(kRegTmp0, kRegTmp0, kRegTmp1, 6, true);
+                em.strUnsigned(kRegTmp0, kRegCpuState, rflagsByteOffset(), 8);
+                break;
+            }
 
             case IrOp::Bswap:
                 em.rev(ra.alloc(ins.dst), ra.get(ins.a), is64);

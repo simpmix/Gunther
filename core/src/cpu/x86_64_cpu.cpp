@@ -4107,6 +4107,8 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
     u64 hleCallsSnap = mix_.hleCalls;
     DecodedInst* prevSlot = nullptr;
 #if defined(__aarch64__)
+    static constexpr u32 kMaxJitCompilesPerSlice = 4u;
+    u32 jitCompilesThisSlice = 0;
     bool isBlockEntry = true;
     auto isBranchOp = [](FastOp k) -> bool {
         return k == FastOp::JccRel || k == FastOp::JmpRel || k == FastOp::CallRel ||
@@ -4174,25 +4176,38 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                         }
                     } else {
                         if (blockHeat_.size() > 65536u) [[unlikely]] blockHeat_.clear();
-                        if (++blockHeat_[curRip] == jitHotThreshold_) [[unlikely]] {
+                        u32& heat = blockHeat_[curRip];
+                        if (heat < jitHotThreshold_) {
+                            ++heat;
+                        }
+                        if (heat == jitHotThreshold_ && jitCompilesThisSlice < kMaxJitCompilesPerSlice) [[unlikely]] {
+                            ++jitCompilesThisSlice;
                             auto irBlk = jit::liftX86BlockToIr(mem_, curRip, 64);
+                            bool compiledOk = false;
                             if (!irBlk.endsWithFallback && !irBlk.endsWithRet && irBlk.guestInstCount >= 2 &&
                                 (!irBlk.touchesMemory || fastmem)) {
                                 const auto* cb = jitBackend_->compileIrBlock(irBlk, codeGen);
-                                if (cb && cb->guestInstCount > 0 && cb->guestInstCount <= fuel) {
-                                    u64 rem = jitBackend_->execute(cb, state_, fuel);
-                                    u64 ran = (rem <= fuel) ? (fuel - rem) : 0;
-                                    if (ran > 0) {
-                                        jitBlockHits_++;
-                                        executed += ran;
-                                        state_.instructionsExecuted += ran;
-                                        state_.cycles += ran;
-                                        b += (ran - 1);
-                                        prevSlot = nullptr;
-                                        isBlockEntry = true;
-                                        continue;
+                                if (cb) {
+                                    compiledOk = true;
+                                    if (cb->guestInstCount > 0 && cb->guestInstCount <= fuel) {
+                                        u64 rem = jitBackend_->execute(cb, state_, fuel);
+                                        u64 ran = (rem <= fuel) ? (fuel - rem) : 0;
+                                        if (ran > 0) {
+                                            jitBlockHits_++;
+                                            executed += ran;
+                                            state_.instructionsExecuted += ran;
+                                            state_.cycles += ran;
+                                            b += (ran - 1);
+                                            prevSlot = nullptr;
+                                            isBlockEntry = true;
+                                            continue;
+                                        }
                                     }
                                 }
+                            }
+                            if (!compiledOk) {
+                                // Mark non-liftable / rejected block dormant so we don't re-lift every slice.
+                                heat = 0xFFFFFFFFu;
                             }
                         }
                     }

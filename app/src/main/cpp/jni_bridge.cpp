@@ -693,7 +693,9 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetTelemetryJson(JNIEnv* env
        << "\"bcnNative\":\"" << (vi.supportsBcCompression ? "HW" : "SPIRV+CPU") << "\","
        << "\"jitBlocks\":" << engine().emulator.cpu().jitStats().compiledBlocks << ","
        << "\"jitHits\":" << engine().emulator.cpu().jitBlockHits() << ","
-       << "\"jitNative\":" << (engine().emulator.cpu().jitStats().nativeExecEnabled ? "true" : "false")
+       << "\"jitNative\":" << (engine().emulator.cpu().jitStats().nativeExecEnabled ? "true" : "false") << ","
+       << "\"coreMode\":" << t.coreAffinityMode << ","
+       << "\"lowHeatPacing\":" << (t.lowHeatPacing ? "true" : "false")
        << "}";
     return env->NewStringUTF(ss.str().c_str());
 }
@@ -887,6 +889,16 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetWatchdogEnabled(JNIEnv*, 
 JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetDecodeCacheEnabled(JNIEnv*, jobject, jboolean enabled) {
     engine().emulator.setDecodeCacheEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetCoreAffinityMode(JNIEnv*, jobject, jint mode) {
+    engine().emulator.setCoreAffinityMode(static_cast<int>(mode));
+}
+
+JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetLowHeatPacing(JNIEnv*, jobject, jboolean enabled) {
+    engine().emulator.setLowHeatPacing(enabled == JNI_TRUE);
 }
 
 JNIEXPORT jstring JNICALL
