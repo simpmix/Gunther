@@ -18,9 +18,12 @@ namespace {
 constexpr u64 kFenceTimeoutNs = 500ULL * 1000ULL * 1000ULL;
 constexpr VkDeviceSize kDefaultDrawVbArenaBytes = 4ULL * 1024ULL * 1024ULL;  // 2 MiB/slot (65,536 verts/slot)
 constexpr VkDeviceSize kMaxDrawVbArenaBytes     = 32ULL * 1024ULL * 1024ULL; // 16 MiB/slot max
+constexpr VkDeviceSize kDefaultDrawIbArenaBytes = 1ULL * 1024ULL * 1024ULL;  // 512 KiB/slot (131,072 indices/slot)
+constexpr VkDeviceSize kMaxDrawIbArenaBytes     = 8ULL * 1024ULL * 1024ULL;  // 4 MiB/slot max
 constexpr VkDeviceSize kDefaultStagingBytes     = 4ULL * 1024ULL * 1024ULL;  // 2 MiB/slot
 constexpr VkDeviceSize kMaxStagingBytes         = 32ULL * 1024ULL * 1024ULL; // 16 MiB/slot max
 constexpr VkDeviceSize kVertexStrideBytes       = sizeof(f32) * 8u;          // 32B
+constexpr VkDeviceSize kIndexElemBytes          = sizeof(u32);               // 4B
 constexpr u32 kSpirvMagic                       = 0x07230203u;
 } // namespace
 
@@ -221,6 +224,7 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     nonCoherentAtomSize_ = std::max<VkDeviceSize>(1, props.limits.nonCoherentAtomSize);
     vertexAlign_ = alignUpSize(std::max<VkDeviceSize>(kVertexStrideBytes,
                                std::max(minUboAlign_, nonCoherentAtomSize_)), kVertexStrideBytes);
+    indexAlign_ = alignUpSize(std::max<VkDeviceSize>(kIndexElemBytes, nonCoherentAtomSize_), kIndexElemBytes);
 
     char verBuf[64];
     std::snprintf(verBuf, sizeof(verBuf), "%u.%u.%u",
@@ -436,9 +440,10 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
 
 bool VulkanRenderer::ensureHostArena(HostArena& arena, VkBufferUsageFlags usage,
                                      VkDeviceSize minSlotBytes, VkDeviceSize defaultTotalBytes,
-                                     VkDeviceSize maxTotalBytes) {
-    const VkDeviceSize neededTotal = alignUpSize(minSlotBytes * kOffscreenSlots,
-                                                 std::max<VkDeviceSize>(vertexAlign_, kOffscreenSlots * vertexAlign_));
+                                     VkDeviceSize maxTotalBytes, VkDeviceSize slotAlign) {
+    const VkDeviceSize align = (slotAlign > 0) ? slotAlign : vertexAlign_;
+    const VkDeviceSize totalAlign = kOffscreenSlots * align;
+    const VkDeviceSize neededTotal = alignUpSize(minSlotBytes * kOffscreenSlots, totalAlign);
     if (arena.buffer != VK_NULL_HANDLE && arena.mapped != nullptr && arena.slotCap() >= minSlotBytes) {
         return true;
     }
@@ -448,7 +453,7 @@ bool VulkanRenderer::ensureHostArena(HostArena& arena, VkBufferUsageFlags usage,
     if (arena.size > 0 && allocBytes < arena.size * 2) {
         allocBytes = std::min(maxTotalBytes, arena.size * 2);
     }
-    allocBytes = alignUpSize(std::max(allocBytes, neededTotal), kOffscreenSlots * vertexAlign_);
+    allocBytes = alignUpSize(std::max(allocBytes, neededTotal), totalAlign);
     if (allocBytes > maxTotalBytes) allocBytes = neededTotal;
 
     VkBuffer newBuf = VK_NULL_HANDLE;
@@ -559,6 +564,7 @@ void VulkanRenderer::resetBoundBatchStateLocked() {
     boundPipeline_ = VK_NULL_HANDLE;
     boundDescSet_ = VK_NULL_HANDLE;
     boundVb_ = VK_NULL_HANDLE;
+    boundIb_ = VK_NULL_HANDLE;
     boundViewportW_ = 0;
     boundViewportH_ = 0;
 }
@@ -598,6 +604,7 @@ bool VulkanRenderer::ensureBatchOpenLocked(u32 targetW, u32 targetH, bool* devic
     if (vkBeginCommandBuffer(slot.cmd, &bi) != VK_SUCCESS) return false;
 
     drawVbArena_.slotCursor[activeSlot_] = 0;
+    drawIbArena_.slotCursor[activeSlot_] = 0;
     uploadStagingArena_.slotCursor[activeSlot_] = 0;
     batchOpen_ = true;
     renderPassOpen_ = false;
@@ -641,6 +648,7 @@ void VulkanRenderer::ensureRenderPassOpenLocked(u32 targetW, u32 targetH) {
     boundPipeline_ = VK_NULL_HANDLE;
     boundDescSet_ = VK_NULL_HANDLE;
     boundVb_ = VK_NULL_HANDLE;
+    boundIb_ = VK_NULL_HANDLE;
 }
 
 void VulkanRenderer::endRenderPassIfOpenLocked() {
@@ -662,6 +670,7 @@ bool VulkanRenderer::flushOffscreenBatchLocked(bool* deviceLostOut) {
     }
 
     flushArenaRange(drawVbArena_, drawVbArena_.slotBase(activeSlot_), drawVbArena_.slotCursor[activeSlot_]);
+    flushArenaRange(drawIbArena_, drawIbArena_.slotBase(activeSlot_), drawIbArena_.slotCursor[activeSlot_]);
     flushArenaRange(uploadStagingArena_, uploadStagingArena_.slotBase(activeSlot_), uploadStagingArena_.slotCursor[activeSlot_]);
 
     if (!slot.fenceUnsignaled) {
@@ -1268,6 +1277,26 @@ bool VulkanRenderer::createSwapchain() {
         usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
 
+    // Thermal-safe present mode selection: strictly prefer VK_PRESENT_MODE_FIFO_KHR (vsync, tear-free,
+    // prevents runaway uncapped frame heat/throttling on mobile GPUs) over MAILBOX/IMMEDIATE.
+    VkPresentModeKHR chosenPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+    u32 modeCount = 0;
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice_, surface_, &modeCount, nullptr) == VK_SUCCESS &&
+        modeCount > 0) {
+        std::vector<VkPresentModeKHR> modes(modeCount);
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice_, surface_, &modeCount, modes.data()) == VK_SUCCESS) {
+            bool hasFifo = false;
+            for (VkPresentModeKHR m : modes) {
+                if (m == VK_PRESENT_MODE_FIFO_KHR) { hasFifo = true; break; }
+            }
+            if (!hasFifo && !modes.empty()) {
+                chosenPresentMode = modes[0];
+                VLOGW("Surface did not advertise FIFO present mode; falling back to mode %d",
+                      static_cast<int>(chosenPresentMode));
+            }
+        }
+    }
+
     VkSwapchainCreateInfoKHR swci{};
     swci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     swci.surface = surface_;
@@ -1280,10 +1309,12 @@ bool VulkanRenderer::createSwapchain() {
     swci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     swci.preTransform = caps.currentTransform;
     swci.compositeAlpha = alphaMode;
-    swci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    swci.presentMode = chosenPresentMode;
     swci.clipped = VK_TRUE;
 
     if (vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_) != VK_SUCCESS) return false;
+    VLOGI("Swapchain %ux%u created with presentMode=%d (thermal-safe FIFO preferred)",
+          swapchainExtent_.width, swapchainExtent_.height, static_cast<int>(chosenPresentMode));
 
     u32 realCount = 0;
     vkGetSwapchainImagesKHR(device_, swapchain_, &realCount, nullptr);
@@ -1387,6 +1418,7 @@ void VulkanRenderer::destroyVulkan() {
         }
         retiredBuffers_.clear();
         destroyHostArena(drawVbArena_);
+        destroyHostArena(drawIbArena_);
         destroyHostArena(uploadStagingArena_);
         destroyGuestTextureCache();
         destroyDefaultTextureResources();
@@ -2172,10 +2204,12 @@ bool VulkanRenderer::submitOffscreenDraw(u64 keyHash, const f32* vertices8, u32 
     if (vbBytes > kMaxDrawVbArenaBytes / kOffscreenSlots) return false;
 
     bool deviceLost = false;
+    const VkBuffer prevVb = drawVbArena_.buffer;
     if (!ensureHostArena(drawVbArena_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                         vbBytes, kDefaultDrawVbArenaBytes, kMaxDrawVbArenaBytes)) {
+                         vbBytes, kDefaultDrawVbArenaBytes, kMaxDrawVbArenaBytes, vertexAlign_)) {
         return false;
     }
+    if (drawVbArena_.buffer != prevVb) boundVb_ = VK_NULL_HANDLE;
     if (!ensureBatchOpenLocked(targetW, targetH, &deviceLost)) {
         if (deviceLost) { destroyVulkan(); info_.usingFallback = true; }
         return false;
@@ -2237,6 +2271,134 @@ bool VulkanRenderer::submitOffscreenDraw(u64 keyHash, const f32* vertices8, u32 
     }
     const u32 firstVertex = static_cast<u32>(vbOffset / kVertexStrideBytes);
     vkCmdDraw(cmd, vertexCount, 1, firstVertex, 0);
+
+    offscreenHasContent_ = true;
+    info_.offscreenActive = true;
+    info_.offscreenDraws++;
+    return true;
+}
+
+bool VulkanRenderer::submitOffscreenDrawIndexed(u64 keyHash, const f32* vertices8, u32 vertexCount,
+                                                const u32* indices, u32 indexCount,
+                                                u32 width, u32 height,
+                                                const u8* texRgba, u32 texW, u32 texH, u64 texHash) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (device_ == VK_NULL_HANDLE || info_.usingFallback || !vertices8 || vertexCount == 0 ||
+        !indices || indexCount == 0 || width == 0 || height == 0 ||
+        offscreenRenderPass_ == VK_NULL_HANDLE || offscreenClearRenderPass_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    // Overflow-safe size checks before multiplying.
+    const VkDeviceSize maxVbSlotBytes = kMaxDrawVbArenaBytes / kOffscreenSlots;
+    const VkDeviceSize maxIbSlotBytes = kMaxDrawIbArenaBytes / kOffscreenSlots;
+    if (static_cast<VkDeviceSize>(vertexCount) > maxVbSlotBytes / kVertexStrideBytes ||
+        static_cast<VkDeviceSize>(indexCount) > maxIbSlotBytes / kIndexElemBytes) {
+        return false;
+    }
+    // Strict GPU bounds safety: guarantee every 32-bit index references a valid vertex [0, vertexCount).
+    for (u32 i = 0; i < indexCount; ++i) {
+        if (indices[i] >= vertexCount) {
+            return false;
+        }
+    }
+    auto it = graphicsPipelineMap_.find(keyHash);
+    if (it == graphicsPipelineMap_.end() || it->second == VK_NULL_HANDLE) return false;
+
+    const u32 targetW = std::clamp(width, 64u, 1920u);
+    const u32 targetH = std::clamp(height, 64u, 1080u);
+    if (!createOffscreenTargets(targetW, targetH)) return false;
+
+    const VkDeviceSize vbBytes = static_cast<VkDeviceSize>(vertexCount) * kVertexStrideBytes;
+    const VkDeviceSize ibBytes = static_cast<VkDeviceSize>(indexCount) * kIndexElemBytes;
+
+    bool deviceLost = false;
+    const VkBuffer prevVb = drawVbArena_.buffer;
+    if (!ensureHostArena(drawVbArena_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                         vbBytes, kDefaultDrawVbArenaBytes, kMaxDrawVbArenaBytes, vertexAlign_)) {
+        return false;
+    }
+    if (drawVbArena_.buffer != prevVb) boundVb_ = VK_NULL_HANDLE;
+
+    const VkBuffer prevIb = drawIbArena_.buffer;
+    if (!ensureHostArena(drawIbArena_, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                         ibBytes, kDefaultDrawIbArenaBytes, kMaxDrawIbArenaBytes, indexAlign_)) {
+        return false;
+    }
+    if (drawIbArena_.buffer != prevIb) boundIb_ = VK_NULL_HANDLE;
+
+    if (!ensureBatchOpenLocked(targetW, targetH, &deviceLost)) {
+        if (deviceLost) { destroyVulkan(); info_.usingFallback = true; }
+        return false;
+    }
+
+    // Reserve aligned slices inside active slot rings (never overwrites in-flight slot).
+    VkDeviceSize vbCursor = alignUpSize(drawVbArena_.slotCursor[activeSlot_], vertexAlign_);
+    VkDeviceSize ibCursor = alignUpSize(drawIbArena_.slotCursor[activeSlot_], indexAlign_);
+    if (vbCursor + vbBytes > drawVbArena_.slotCap() || ibCursor + ibBytes > drawIbArena_.slotCap()) {
+        if (!advanceToNextSlotLocked(targetW, targetH, &deviceLost)) {
+            if (deviceLost) { destroyVulkan(); info_.usingFallback = true; }
+            return false;
+        }
+        vbCursor = 0;
+        ibCursor = 0;
+    }
+
+    // Resolve cached guest texture descriptor (only breaks render pass on a cold cache miss).
+    VkDescriptorSet activeSet = defaultTexReady_ ? defaultTexDescSet_ : VK_NULL_HANDLE;
+    if (texRgba && texW > 0 && texH > 0) {
+        VkDescriptorSet gSet = getOrUploadGuestTextureLocked(texRgba, texW, texH, texHash, filterLinear_, &deviceLost);
+        if (deviceLost) {
+            destroyVulkan();
+            info_.usingFallback = true;
+            return false;
+        }
+        if (gSet != VK_NULL_HANDLE) activeSet = gSet;
+    }
+    if (activeSet == VK_NULL_HANDLE) return false;
+
+    // Recompute both cursors in case texture upload rotated slots.
+    vbCursor = alignUpSize(drawVbArena_.slotCursor[activeSlot_], vertexAlign_);
+    ibCursor = alignUpSize(drawIbArena_.slotCursor[activeSlot_], indexAlign_);
+    if (vbCursor + vbBytes > drawVbArena_.slotCap() || ibCursor + ibBytes > drawIbArena_.slotCap()) {
+        if (!advanceToNextSlotLocked(targetW, targetH, &deviceLost)) {
+            if (deviceLost) { destroyVulkan(); info_.usingFallback = true; }
+            return false;
+        }
+        vbCursor = 0;
+        ibCursor = 0;
+    }
+
+    const VkDeviceSize vbOffset = drawVbArena_.slotBase(activeSlot_) + vbCursor;
+    const VkDeviceSize ibOffset = drawIbArena_.slotBase(activeSlot_) + ibCursor;
+    std::memcpy(static_cast<u8*>(drawVbArena_.mapped) + vbOffset, vertices8, static_cast<std::size_t>(vbBytes));
+    std::memcpy(static_cast<u8*>(drawIbArena_.mapped) + ibOffset, indices, static_cast<std::size_t>(ibBytes));
+    drawVbArena_.slotCursor[activeSlot_] = vbCursor + vbBytes;
+    drawIbArena_.slotCursor[activeSlot_] = ibCursor + ibBytes;
+
+    ensureRenderPassOpenLocked(targetW, targetH);
+    VkCommandBuffer cmd = offscreenSlots_[activeSlot_].cmd;
+
+    if (boundPipeline_ != it->second) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, it->second);
+        boundPipeline_ = it->second;
+    }
+    if (boundDescSet_ != activeSet) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                defaultPipelineLayout_, 0, 1, &activeSet, 0, nullptr);
+        boundDescSet_ = activeSet;
+    }
+    if (boundVb_ != drawVbArena_.buffer) {
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &drawVbArena_.buffer, &zero);
+        boundVb_ = drawVbArena_.buffer;
+    }
+    if (boundIb_ != drawIbArena_.buffer) {
+        vkCmdBindIndexBuffer(cmd, drawIbArena_.buffer, 0, VK_INDEX_TYPE_UINT32);
+        boundIb_ = drawIbArena_.buffer;
+    }
+    const u32 firstIndex = static_cast<u32>(ibOffset / kIndexElemBytes);
+    const i32 vertexOffset = static_cast<i32>(vbOffset / kVertexStrideBytes);
+    vkCmdDrawIndexed(cmd, indexCount, 1, firstIndex, vertexOffset, 0);
 
     offscreenHasContent_ = true;
     info_.offscreenActive = true;

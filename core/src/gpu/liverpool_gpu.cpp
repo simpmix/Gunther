@@ -264,12 +264,20 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
 
                     u64 maxIdx = 0;
                     bool anyOverflow = false;
-                    for (u32 k = 0; k < indexCount; ++k) {
-                        u32 idx = is32 ? readLE32(indexScratch_.data() + k * 4u)
-                                       : static_cast<u32>(readLE16(indexScratch_.data() + k * 2u));
-                        u64 effIdx = static_cast<u64>(idx) + static_cast<u64>(indexOffset);
-                        if (effIdx > 0xFFFFFFFFULL) { anyOverflow = true; continue; }
-                        if (effIdx > maxIdx) maxIdx = effIdx;
+                    const u8* idxBytesPtr = indexScratch_.data();
+                    if (is32) {
+                        for (u32 k = 0; k < indexCount; ++k) {
+                            u64 effIdx = static_cast<u64>(readLE32(idxBytesPtr + static_cast<std::size_t>(k) * 4u)) +
+                                         static_cast<u64>(indexOffset);
+                            if (effIdx > 0xFFFFFFFFULL) { anyOverflow = true; continue; }
+                            if (effIdx > maxIdx) maxIdx = effIdx;
+                        }
+                    } else {
+                        for (u32 k = 0; k < indexCount; ++k) {
+                            u64 effIdx = static_cast<u64>(readLE16(idxBytesPtr + static_cast<std::size_t>(k) * 2u)) +
+                                         static_cast<u64>(indexOffset);
+                            if (effIdx > maxIdx) maxIdx = effIdx;
+                        }
                     }
 
                     // Batch-read dense vertex buffers in 1 lock; fall back to sparse per-vertex reads otherwise.
@@ -279,20 +287,28 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                         vbScratch_.resize(static_cast<std::size_t>(vbCount));
                         if (mem_.readBytes(vbAddr, vbScratch_.data(), static_cast<std::size_t>(vbCount) * sizeof(GpuVertex))) {
                             vertexScratch_.resize(indexCount);
-                            for (u32 k = 0; k < indexCount; ++k) {
-                                u32 idx = is32 ? readLE32(indexScratch_.data() + k * 4u)
-                                               : static_cast<u32>(readLE16(indexScratch_.data() + k * 2u));
-                                vertexScratch_[k] = vbScratch_[static_cast<std::size_t>(idx) + static_cast<std::size_t>(indexOffset)];
+                            const GpuVertex* __restrict srcVerts = vbScratch_.data();
+                            GpuVertex* __restrict dstVerts = vertexScratch_.data();
+                            if (is32) {
+                                for (u32 k = 0; k < indexCount; ++k) {
+                                    u32 idx = readLE32(idxBytesPtr + static_cast<std::size_t>(k) * 4u);
+                                    dstVerts[k] = srcVerts[static_cast<std::size_t>(idx) + static_cast<std::size_t>(indexOffset)];
+                                }
+                            } else {
+                                for (u32 k = 0; k < indexCount; ++k) {
+                                    u32 idx = static_cast<u32>(readLE16(idxBytesPtr + static_cast<std::size_t>(k) * 2u));
+                                    dstVerts[k] = srcVerts[static_cast<std::size_t>(idx) + static_cast<std::size_t>(indexOffset)];
+                                }
                             }
                             batched = true;
                         }
                     }
                     if (!batched) {
                         vertexScratch_.clear();
-                        vertexScratch_.reserve(indexCount);
+                        if (vertexScratch_.capacity() < indexCount) vertexScratch_.reserve(indexCount);
                         for (u32 k = 0; k < indexCount; ++k) {
-                            u32 idx = is32 ? readLE32(indexScratch_.data() + k * 4u)
-                                           : static_cast<u32>(readLE16(indexScratch_.data() + k * 2u));
+                            u32 idx = is32 ? readLE32(idxBytesPtr + static_cast<std::size_t>(k) * 4u)
+                                           : static_cast<u32>(readLE16(idxBytesPtr + static_cast<std::size_t>(k) * 2u));
                             u64 effIdx = static_cast<u64>(idx) + static_cast<u64>(indexOffset);
                             if (effIdx > 0xFFFFFFFFULL) continue;
                             u64 byteOff = effIdx * sizeof(GpuVertex);
@@ -442,7 +458,10 @@ void LiverpoolGpu::executePacket(u32 opcode, const u32* payload, u32 count, int 
                 std::memcpy(&fw, &payload[2], 4);
                 std::memcpy(&fh, &payload[3], 4);
                 u32 col = payload[4];
-                if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fw) || !std::isfinite(fh)) break;
+                if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fw) || !std::isfinite(fh) ||
+                    fw <= 0.0f || fh <= 0.0f) {
+                    break;
+                }
                 i32 x0, y0, x1, y1;
                 if (count >= 6 && (payload[5] & 1u)) {
                     // Normalized 0..640x360 virtual space scaled to actual framebuffer (resolution-independent!)
@@ -813,6 +832,13 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
         return;
     }
 
+    // Early-out collapsed/degenerate triangles (e.g., triangle-strip stitch primitives) before transform.
+    if ((v0.x == v1.x && v0.y == v1.y) ||
+        (v1.x == v2.x && v1.y == v2.y) ||
+        (v2.x == v0.x && v2.y == v0.y)) {
+        return;
+    }
+
     // Vertices are in NDC [-1, +1] for X, Y and [0, 1] for Z
     f32 hw = static_cast<f32>(fbWidth_) * 0.5f;
     f32 hh = static_cast<f32>(fbHeight_) * 0.5f;
@@ -831,8 +857,6 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     if ((scMode & 0x2u) && !isFront) return;
     if ((scMode & 0x1u) && isFront) return;
 
-    f32 invArea = 1.0f / area;
-
     f32 fMinX = std::clamp(std::floor(std::min({x0, x1, x2})), -16384.0f, 16384.0f);
     f32 fMaxX = std::clamp(std::ceil(std::max({x0, x1, x2})), -16384.0f, 16384.0f);
     f32 fMinY = std::clamp(std::floor(std::min({y0, y1, y2})), -16384.0f, 16384.0f);
@@ -844,6 +868,8 @@ void LiverpoolGpu::rasterizeTriangle(const GpuVertex& v0, const GpuVertex& v1, c
     i32 maxY = static_cast<i32>(fMaxY);
     computeScissorLocked(minX, minY, maxX, maxY);
     if (minX > maxX || minY > maxY) return;
+
+    const f32 invArea = 1.0f / area;
 
     // Fast path for flat-shaded triangles (identical vertex colors — avoids 3x per-pixel color interpolation)
     const u32 blendMode = contextRegs_[LiverpoolReg::CB_BLEND0_CONTROL] & 3u;

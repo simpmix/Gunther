@@ -2967,6 +2967,114 @@ void testProjectValkyrie(const std::string& assetsDir) {
             CHECK(coldOk && warmOk,
                   "LiverpoolVkBackend::preloadShaders compiles starter bank + BCn CS atomically and skips cached hashes on warm start");
         }
+
+        // 9) v7.5 scalar bit-manipulation SOP1 ops (s_not_b32, s_brev_b32, s_bcnt1_i32_b32, s_ff1_i32_b32)
+        //    + v_min3/v_max3 partial/full constant folding + v_add_i32/v_sub_i32/v_ashrrev_i32 folding
+        {
+            const u32 scalarBitPs[] = {
+                0xBE800000u | (1u << 16) | (7u << 8)  | 0u, // s_not_b32 s1, s0
+                0xBE800000u | (2u << 16) | (11u << 8) | 1u, // s_brev_b32 s2, s1
+                0xBE800000u | (3u << 16) | (15u << 8) | 2u, // s_bcnt1_i32_b32 s3, s2
+                0xBE800000u | (4u << 16) | (19u << 8) | 3u, // s_ff1_i32_b32 s4, s3
+                0x85050400u,                                // s_cselect_b32 s5, s0, s4
+                0x06000005u,                                // v_add_f32 v0, s5, v0
+                0xF800080Fu, 0x00000000u,                   // exp mrt0, v0
+                0xBF810000u,                                // s_endpgm
+            };
+            auto sum = analyzeGcnShader(reinterpret_cast<const u8*>(scalarBitPs), sizeof(scalarBitPs));
+            bool namesOk = sum.instructions.size() == 8 &&
+                           sum.instructions[0].mnemonic == "s_not_b32" &&
+                           sum.instructions[1].mnemonic == "s_brev_b32" &&
+                           sum.instructions[2].mnemonic == "s_bcnt1_i32_b32" &&
+                           sum.instructions[3].mnemonic == "s_ff1_i32_b32";
+
+            shader::ShaderCompileOptions optNoFoldRelaxed{};
+            optNoFoldRelaxed.foldConstants = false;
+            optNoFoldRelaxed.relaxedPrecision = true;
+            shader::ShaderCompileOptions optFold{};
+            optFold.foldConstants = true;
+            optFold.relaxedPrecision = false;
+            auto spvR = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(scalarBitPs), sizeof(scalarBitPs),
+                                                  shader::SpvStage::Fragment, 512, optNoFoldRelaxed);
+            auto spvF = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(scalarBitPs), sizeof(scalarBitPs),
+                                                  shader::SpvStage::Fragment, 512, optFold);
+            std::vector<u32> relaxedIds;
+            for (std::size_t pos = 5; pos < spvR.spirv.size();) {
+                u32 wc = spvR.spirv[pos] >> 16;
+                u16 op = static_cast<u16>(spvR.spirv[pos] & 0xFFFFu);
+                if (op == 71u && wc == 3u && spvR.spirv[pos + 2] == 0u) relaxedIds.push_back(spvR.spirv[pos + 1]);
+                if (wc == 0) break;
+                pos += wc;
+            }
+            auto isRel = [&](u32 id) -> bool {
+                for (u32 r : relaxedIds) if (r == id) return true;
+                return false;
+            };
+            bool sawNot = false, sawBrev = false, sawBcnt = false, sawFindILsb = false, badRel = false;
+            for (std::size_t pos = 5; pos < spvR.spirv.size();) {
+                u32 wc = spvR.spirv[pos] >> 16;
+                u16 op = static_cast<u16>(spvR.spirv[pos] & 0xFFFFu);
+                if (op == 200u /*OpNot*/) { sawNot = true; if (wc >= 3u && isRel(spvR.spirv[pos + 2])) badRel = true; }
+                if (op == 204u /*OpBitReverse*/) { sawBrev = true; if (wc >= 3u && isRel(spvR.spirv[pos + 2])) badRel = true; }
+                if (op == 205u /*OpBitCount*/) { sawBcnt = true; if (wc >= 3u && isRel(spvR.spirv[pos + 2])) badRel = true; }
+                if (op == 12u /*OpExtInst*/ && wc >= 5u && spvR.spirv[pos + 4] == 73u /*FindILsb*/) {
+                    sawFindILsb = true;
+                    if (isRel(spvR.spirv[pos + 2])) badRel = true;
+                }
+                if (wc == 0) break;
+                pos += wc;
+            }
+            CHECK(namesOk && spvR.valid && spvF.valid && !badRel &&
+                  sawNot && sawBrev && sawBcnt && sawFindILsb,
+                  "v7.5 SOP1 bit ops (s_not/s_brev/s_bcnt1/s_ff1) emit core SPIR-V ops without RelaxedPrecision");
+
+            // Folding test: partial-const v_min3/v_max3 + duplicate-arg v_min3 + chained v_add_i32/v_sub_i32/v_ashrrev_i32
+            const u32 foldPs[] = {
+                // v_min3_f32 v1, 2.0(244), 1.0(242), v0  -> folds to min(1.0, v0)
+                0xD0000000u | (330u << 17) | 1u, (256u << 18) | (242u << 9) | 244u,
+                // v_max3_f32 v2, v1, v1, 0.5(240)        -> folds to max(v1, 0.5)
+                0xD0000000u | (331u << 17) | 2u, (240u << 18) | (257u << 9) | 257u,
+                // v_min3_f32 v3, 1.0, 2.0, 4.0           -> folds to const 1.0
+                0xD0000000u | (330u << 17) | 3u, (246u << 18) | (244u << 9) | 242u,
+                // v_max3_f32 v4, 1.0, 2.0, 4.0           -> folds to const 4.0
+                0xD0000000u | (331u << 17) | 4u, (246u << 18) | (244u << 9) | 242u,
+                // s_mov_b32 s0, 0 ; s_mov_b32 s1, 1
+                0xBE800380u,
+                0xBE810381u,
+                // v_sub_i32 v5, s0, s1 (VOP3 promoted 294) -> const bits 0xC0800000 (-1.0f-ish sub = exact u32)
+                0xD0000000u | (294u << 17) | 5u, (1u << 9) | 0u,
+                // v_add_i32 v6, s0, s1 (VOP3 promoted 293) -> const bits 0x3F800000
+                0xD0000000u | (293u << 17) | 6u, (1u << 9) | 0u,
+                // v_ashrrev_i32 v7, s1, v5 (VOP3 280)      -> folds shifted const bits
+                0xD0000000u | (280u << 17) | 7u, (261u << 9) | 1u,
+                0xF800080Fu, 0x00000002u, // exp mrt0, v2
+                0xBF810000u,
+            };
+            shader::ShaderCompileOptions optUnfold{}; optUnfold.foldConstants = false;
+            auto uSpv = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(foldPs), sizeof(foldPs),
+                                                  shader::SpvStage::Fragment, 512, optUnfold);
+            auto fSpv = shader::compileGcnToSpirv(reinterpret_cast<const u8*>(foldPs), sizeof(foldPs),
+                                                  shader::SpvStage::Fragment, 512, optFold);
+            auto countOp = [](const std::vector<u32>& words, u16 targetOp, u32 extOp = 0xFFFFFFFFu) -> u32 {
+                u32 n = 0;
+                for (std::size_t pos = 5; pos < words.size();) {
+                    u32 wc = words[pos] >> 16;
+                    u16 op = static_cast<u16>(words[pos] & 0xFFFFu);
+                    if (op == targetOp && (extOp == 0xFFFFFFFFu || (wc >= 5u && words[pos + 4] == extOp))) ++n;
+                    if (wc == 0) break;
+                    pos += wc;
+                }
+                return n;
+            };
+            u32 fMinUnfold = countOp(uSpv.spirv, 12u, 37u), fMinFold = countOp(fSpv.spirv, 12u, 37u);
+            u32 fMaxUnfold = countOp(uSpv.spirv, 12u, 40u), fMaxFold = countOp(fSpv.spirv, 12u, 40u);
+            u32 iAddFold = countOp(fSpv.spirv, 128u), iSubFold = countOp(fSpv.spirv, 130u), ashrFold = countOp(fSpv.spirv, 195u);
+            CHECK(uSpv.valid && fSpv.valid && fSpv.spirv.size() < uSpv.spirv.size() &&
+                  fMinFold == 1u && fMinUnfold == 4u &&
+                  fMaxFold == 1u && fMaxUnfold == 4u &&
+                  iAddFold == 0u && iSubFold == 0u && ashrFold == 0u,
+                  "v7.5 constant folding shrinks v_min3/v_max3 (4->1) and fully folds v_add_i32/v_sub_i32/v_ashrrev_i32");
+        }
     }
 }
 
@@ -3038,7 +3146,33 @@ void dumpSpirvForValidation(const std::string& outDir) {
     writeSpv("valkyrie_cs.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csCode), sizeof(csCode), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_cs_lds_mubuf.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(csLdsMubuf), sizeof(csLdsMubuf), shader::SpvStage::GLCompute).spirv);
     writeSpv("valkyrie_bcn_compute.spv", gcn::buildBcnDecompressComputeSpirv());
-    std::cout << "[spv] Dumped " << (10 + sbank.size() + 6) << " SPIR-V 1.3 modules to " << outDir << "\n";
+    const u32 psScalarBits[] = {
+        0xBE800000u | (1u << 16) | (7u << 8)  | 0u,
+        0xBE800000u | (2u << 16) | (11u << 8) | 1u,
+        0xBE800000u | (3u << 16) | (15u << 8) | 2u,
+        0xBE800000u | (4u << 16) | (19u << 8) | 3u,
+        0x85050400u,
+        0x06000005u,
+        0xF800080Fu, 0x00000000u,
+        0xBF810000u,
+    };
+    const u32 psFoldMinMaxInt[] = {
+        0xD0000000u | (330u << 17) | 1u, (256u << 18) | (242u << 9) | 244u,
+        0xD0000000u | (331u << 17) | 2u, (240u << 18) | (257u << 9) | 257u,
+        0xD0000000u | (330u << 17) | 3u, (246u << 18) | (244u << 9) | 242u,
+        0xD0000000u | (331u << 17) | 4u, (246u << 18) | (244u << 9) | 242u,
+        0xBE800380u, 0xBE810381u,
+        0xD0000000u | (294u << 17) | 5u, (1u << 9) | 0u,
+        0xD0000000u | (293u << 17) | 6u, (1u << 9) | 0u,
+        0xD0000000u | (280u << 17) | 7u, (261u << 9) | 1u,
+        0xF800080Fu, 0x00000002u,
+        0xBF810000u,
+    };
+    shader::ShaderCompileOptions noFoldRel{}; noFoldRel.foldConstants = false; noFoldRel.relaxedPrecision = true;
+    writeSpv("valkyrie_ps_scalar_bits.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psScalarBits), sizeof(psScalarBits), shader::SpvStage::Fragment, 512, shader::ShaderCompileOptions{false, false}).spirv);
+    writeSpv("valkyrie_ps_scalar_bits_relaxed.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psScalarBits), sizeof(psScalarBits), shader::SpvStage::Fragment, 512, noFoldRel).spirv);
+    writeSpv("valkyrie_ps_fold_minmax_int.spv", shader::compileGcnToSpirv(reinterpret_cast<const u8*>(psFoldMinMaxInt), sizeof(psFoldMinMaxInt), shader::SpvStage::Fragment).spirv);
+    std::cout << "[spv] Dumped " << (10 + sbank.size() + 6 + 3) << " SPIR-V 1.3 modules to " << outDir << "\n";
 }
 
 int main(int argc, char** argv) {
