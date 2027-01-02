@@ -36,6 +36,20 @@ struct VulkanDeviceInfo {
     u64 pipelineCacheBytes = 0;
 };
 
+struct GpuProbeInfo {
+    bool available = false;
+    std::string deviceName = "Unavailable";
+    std::string apiVersion = "N/A";
+    u32 vendorId = 0;
+    u32 deviceId = 0;
+    u32 driverVersion = 0;
+    u32 maxImageDimension2D = 0;
+    f32 maxSamplerAnisotropy = 1.0f;
+    bool supportsBcCompression = false;
+    bool supportsFloat16 = false;
+    u64 uniformBufferAlignment = 256;
+};
+
 struct WarmGraphicsSpec {
     u64 keyHash = 0;
     u32 blendMode = 0;
@@ -69,6 +83,8 @@ public:
     void presentFrame(const u8* rgba, u32 width, u32 height);
     void setFilterLinear(bool linear);
     VulkanDeviceInfo deviceInfo() const;
+    GpuProbeInfo probeHardwareCapabilities() const;
+    void applyTuningProfile(f32 maxAniso, u32 descPoolChunk, u64 vbArenaBytes, u64 ibArenaBytes);
 
     // Live Vulkan 3D pipeline compilation, persistent VkPipelineCache & offscreen draw submission
     bool loadPipelineCache(const std::string& path);
@@ -217,6 +233,10 @@ private:
     VkDeviceSize indexAlign_ = 64;
     bool anisotropyEnabled_ = false;
     f32 maxAnisotropy_ = 1.0f;
+    f32 tunedMaxAnisotropy_ = 4.0f;
+    u32 tunedDescPoolChunk_ = kGuestSetsPerPool;
+    VkDeviceSize tunedVbArenaBytes_ = 4ULL * 1024ULL * 1024ULL;
+    VkDeviceSize tunedIbArenaBytes_ = 1ULL * 1024ULL * 1024ULL;
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swapchainFormat_ = VK_FORMAT_R8G8B8A8_UNORM;

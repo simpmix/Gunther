@@ -56,21 +56,21 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-private val PreloadPhases = listOf("CACHE", "SPIRV", "VULKAN", "READY")
+private val PreloadPhases = listOf("CPU", "BENCH", "GPU", "TUNE", "CACHE", "READY")
 
 private val EngineeringTips = listOf(
+    "Live boot probe tunes FP16, BCn, anisotropy, VB/IB rings & JIT caps per SoC.",
     "Persistent .gshc cache skips redundant GCN → SPIR-V compiles across boots.",
-    "Tier-1 AArch64 JIT lowers packed SSE/FP math directly onto ARMv8 NEON.",
-    "Warm VkPipelineCache eliminates mid-frame shader stutter during 3D draws.",
-    "Drag or tap the Sheared Monolith crest for live 3D tilt & impulse feedback.",
-    "Cycle 5 palettes anytime from the 01 DECK masthead pill — PHM / VLV / MDN / MRH / STR."
+    "28 starter shaders + 8 staple textures pre-warm loading screens & UI quads.",
+    "Snapdragon Adreno, Dimensity Mali/Immortalis & Exynos Xclipse use custom presets.",
+    "Adaptive Sweet Spot holds peak clocks without tripping Android thermal throttling."
 )
 
 /**
- * Dynamic real-time shader preloading startup screen displayed on boot before `01 DECK`.
- * Calls [EmulatorBridge.nativeStartPreload] and polls [EmulatorBridge.nativeGetPreloadStatusJson]
- * every ~80 ms until `done == true` (holding at least ~1.0s + 300ms READY beat), or exits
- * immediately when the user taps `SKIP ▸` while background preloading continues cleanly.
+ * Dynamic hardware check, per-SoC/per-GPU tuning & shader/texture preloading startup screen.
+ * Runs 6 live native phases (CPU -> BENCH -> GPU -> TUNE -> CACHE -> READY) paired with the
+ * ~8.2 s concert-hall symphony orchestra opening, holding comfortably (~5.4 s minimum) while
+ * staying instantly skippable via `SKIP ▸`.
  */
 @Composable
 fun StartupLoadingScreen(
@@ -151,8 +151,8 @@ fun StartupLoadingScreen(
                     sfx?.play(SfxType.CONFIRM)
                 }
                 val elapsed = SystemClock.elapsedRealtime() - startTimeMs
-                val minRemain = (1000L - elapsed).coerceAtLeast(0L)
-                delay(maxOf(300L, minRemain))
+                val minRemain = (5400L - elapsed).coerceAtLeast(0L)
+                delay(maxOf(450L, minRemain))
                 finishOnce(fromSkip = false)
                 break
             }
@@ -181,8 +181,10 @@ fun StartupLoadingScreen(
     val phaseAccent by animateColorAsState(
         targetValue = when (status.phase.uppercase()) {
             "READY" -> palette.cyan
-            "VULKAN" -> palette.magenta
-            "SPIRV" -> palette.yellow
+            "CACHE", "VULKAN" -> palette.magenta
+            "TUNE" -> palette.yellow
+            "GPU" -> palette.cyan
+            "BENCH" -> palette.yellow
             else -> palette.primary
         },
         animationSpec = tween(MotionTokens.TAB_MS, easing = MotionTokens.EaseStandard),
@@ -253,7 +255,7 @@ fun StartupLoadingScreen(
                             )
                         }
                         Text(
-                            text = "VALKYRIE // SHADER WARMUP",
+                            text = "VALKYRIE // HARDWARE TUNE & CACHE",
                             style = MonoTabularStyle,
                             color = palette.textMuted,
                             fontSize = 8.4.sp,
@@ -437,9 +439,9 @@ fun StartupLoadingScreen(
                                 text = if (completed) "✓ $phase" else phase,
                                 style = MonoTabularStyle,
                                 color = txtCol,
-                                fontSize = 7.4.sp,
+                                fontSize = 6.2.sp,
                                 fontWeight = FontWeight.Black,
-                                letterSpacing = 0.5.sp,
+                                letterSpacing = 0.2.sp,
                                 maxLines = 1
                             )
                         }
@@ -476,15 +478,91 @@ fun StartupLoadingScreen(
                     )
                 }
 
-                // Real tabular telemetry counters grid
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // Live Detected Hardware & Custom Tuning Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.surface.copy(alpha = 0.94f))
+                        .border(1.dp, phaseAccent.copy(alpha = 0.45f))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    StartupCounterCell("CACHED", status.shadersCached.toString(), palette.cyan, Modifier.weight(1f))
-                    StartupCounterCell("COMPILED", status.shadersCompiled.toString(), palette.yellow, Modifier.weight(1f))
-                    StartupCounterCell("PIPELINES", status.pipelinesWarmed.toString(), palette.magenta, Modifier.weight(1f))
-                    StartupCounterCell("ELAPSED", "${status.elapsedMs}ms", palette.ink, Modifier.weight(1f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = status.socLabel.ifBlank { "PROBING SoC..." },
+                            style = MonoTabularStyle,
+                            color = palette.ink,
+                            fontSize = 8.4.sp,
+                            fontWeight = FontWeight.Black,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = status.gpuLabel.ifBlank { "VULKAN 1.1+" },
+                            style = MonoTabularStyle,
+                            color = palette.cyan,
+                            fontSize = 7.6.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = status.tuneSummary.ifBlank { "Evaluating per-chip FP16, BCn, TBDR arena & JIT budget..." },
+                        style = MonoTabularStyle,
+                        color = palette.yellow,
+                        fontSize = 7.2.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MiniSpecBadge(if (status.fp16Mode) "FP16 2x" else "FP32", palette.cyan, Modifier.weight(1f))
+                        MiniSpecBadge(status.bcnMode.ifBlank { "BCn" }, palette.magenta, Modifier.weight(1f))
+                        MiniSpecBadge(
+                            if (status.aniso > 0f) "%.0fx ANISO".format(status.aniso) else "ANISO",
+                            palette.yellow,
+                            Modifier.weight(1f)
+                        )
+                        MiniSpecBadge(
+                            if (status.jitCap > 0) "JIT ${status.jitCap}/SL" else "JIT",
+                            palette.primary,
+                            Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                // Real tabular telemetry counters grid (2 compact rows of 3)
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StartupCounterCell(
+                            "CPU MB/s",
+                            if (status.cpuBwMBs > 1f) "%.0f".format(status.cpuBwMBs) else "—",
+                            palette.yellow,
+                            Modifier.weight(1f)
+                        )
+                        StartupCounterCell("SHD CACHED", status.shadersCached.toString(), palette.cyan, Modifier.weight(1f))
+                        StartupCounterCell("COMPILED", status.shadersCompiled.toString(), palette.magenta, Modifier.weight(1f))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StartupCounterCell("TEX WARM", status.texturesWarmed.toString(), palette.cyan, Modifier.weight(1f))
+                        StartupCounterCell("PIPES", status.pipelinesWarmed.toString(), palette.primary, Modifier.weight(1f))
+                        StartupCounterCell("ELAPSED", "${status.elapsedMs}ms", palette.ink, Modifier.weight(1f))
+                    }
                 }
             }
 
@@ -515,6 +593,32 @@ fun StartupLoadingScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun MiniSpecBadge(
+    text: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    val palette = P
+    Box(
+        modifier = modifier
+            .background(palette.inkDark)
+            .border(1.dp, accent.copy(alpha = 0.50f))
+            .padding(vertical = 2.5.dp, horizontal = 3.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = MonoTabularStyle,
+            color = accent,
+            fontSize = 6.2.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

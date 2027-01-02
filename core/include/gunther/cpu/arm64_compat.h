@@ -34,8 +34,69 @@ struct HostArchProfile {
     std::string layerSummary;  // Honest compatibility layer description
 };
 
+enum class SocVendor : u8 {
+    Unknown = 0,
+    QualcommSnapdragon = 1,
+    MediaTekDimensity = 2,
+    SamsungExynos = 3,
+    GoogleTensor = 4,
+    HiSiliconKirin = 5,
+    X86Host = 6,
+};
+
+enum class GpuVendor : u8 {
+    Unknown = 0,
+    Adreno = 1,
+    Mali = 2,
+    Immortalis = 3,
+    XclipseRdna = 4,
+    PowerVr = 5,
+    SoftwareFallback = 6,
+    Desktop = 7,
+};
+
+struct CpuBenchResult {
+    f32 memBandwidthMBs = 0.0f;
+    f32 crcBandwidthMBs = 0.0f;
+    f32 elapsedMs = 0.0f;
+};
+
+struct HardwareTuningProfile {
+    SocVendor socVendor = SocVendor::Unknown;
+    GpuVendor gpuVendor = GpuVendor::Unknown;
+    u32 androidApi = 0;
+    std::string socLabel = "Generic ARM64";
+    std::string gpuLabel = "Vulkan 1.1+";
+    std::string tuneSummary = "Balanced mobile preset";
+    bool preferRelaxedFp16 = true;
+    bool predecodeBcnAggressive = false;
+    f32 anisotropyLevel = 2.0f;
+    u32 descriptorPoolChunk = 48;
+    u64 vbArenaBytes = 4ULL * 1024ULL * 1024ULL;
+    u64 ibArenaBytes = 1ULL * 1024ULL * 1024ULL;
+    u32 jitHotThreshold = 16;
+    u32 jitBurstCap = 4;
+    f32 recommendedResScale = 0.85f;
+    f32 sweetSpotHeadroom = 0.70f;
+    i32 recommendedCoreMode = 0; // 0=AUTO SWEET SPOT
+    bool lowHeatPacingDefault = true;
+};
+
+// Feed Android Build metadata so SoC/tier classification works accurately even when sysfs is restricted.
+void setAndroidDeviceHints(const std::string& socModel, const std::string& hardware,
+                           const std::string& board, u32 apiLevel);
+
 const HostArchProfile& hostArchProfile();
 std::string describeHostArch();
+CpuBenchResult runCpuProbeBench();
+HardwareTuningProfile computeHardwareTuningProfile(
+    const std::string& gpuDeviceName,
+    u32 gpuVendorId,
+    bool gpuSupportsBc,
+    bool gpuSupportsFp16,
+    f32 gpuMaxAniso,
+    u32 maxImageDim,
+    const CpuBenchResult* bench = nullptr);
 
 namespace simd {
 

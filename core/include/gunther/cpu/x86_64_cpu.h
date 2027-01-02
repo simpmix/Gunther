@@ -73,7 +73,13 @@ public:
     // Live Gunther-DynIR AArch64 JIT controls & telemetry (active on __aarch64__ hosts)
     void setJitEnabled(bool enabled);
     bool jitEnabled() const { return jitEnabled_; }
-    void setJitHotThreshold(u32 hits) { jitHotThreshold_ = hits > 0 ? hits : 1u; }
+    void setJitHotThreshold(u32 hits) { jitHotThreshold_.store(hits > 0 ? hits : 1u, std::memory_order_relaxed); }
+    void setJitTuning(u32 hotThreshold, u32 burstCap) {
+        jitHotThreshold_.store(hotThreshold < 4u ? 4u : (hotThreshold > 256u ? 256u : hotThreshold), std::memory_order_relaxed);
+        jitBurstCap_.store(burstCap < 1u ? 1u : (burstCap > 32u ? 32u : burstCap), std::memory_order_relaxed);
+    }
+    u32 jitHotThreshold() const { return jitHotThreshold_.load(std::memory_order_relaxed); }
+    u32 jitBurstCap() const { return jitBurstCap_.load(std::memory_order_relaxed); }
     jit::JitStats jitStats() const { return jitBackend_ ? jitBackend_->stats() : jit::JitStats{}; }
     u64 jitBlockHits() const { return jitBlockHits_; }
 
@@ -240,7 +246,8 @@ private:
     u64 cacheMisses_ = 0;
     u64 fusedHits_ = 0;
     bool jitEnabled_ = true;
-    u32 jitHotThreshold_ = 16;
+    std::atomic<u32> jitHotThreshold_{16};
+    std::atomic<u32> jitBurstCap_{4};
     u64 jitBlockHits_ = 0;
     std::unique_ptr<jit::AArch64JitBackend> jitBackend_;
     std::unordered_map<VAddr, u32> blockHeat_;

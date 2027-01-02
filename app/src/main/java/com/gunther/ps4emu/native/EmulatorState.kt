@@ -434,21 +434,34 @@ object LibraryStore {
 data class PreloadStatus(
     val running: Boolean = false,
     val done: Boolean = false,
-    val phase: String = "CACHE",
-    val detail: String = "Initializing shader bank...",
+    val phase: String = "CPU",
+    val detail: String = "Probing hardware & shader bank...",
     val progress: Float = 0f,
     val shadersCached: Int = 0,
     val shadersCompiled: Int = 0,
     val pipelinesWarmed: Int = 0,
-    val elapsedMs: Long = 0L
+    val texturesWarmed: Int = 0,
+    val elapsedMs: Long = 0L,
+    val socLabel: String = "",
+    val gpuLabel: String = "",
+    val tuneSummary: String = "",
+    val cpuBwMBs: Float = 0f,
+    val crcMBs: Float = 0f,
+    val aniso: Float = 0f,
+    val fp16Mode: Boolean = true,
+    val bcnMode: String = "",
+    val sweetScale: Float = 1.0f,
+    val jitCap: Int = 0
 ) {
     val phaseIndex: Int
         get() = when (phase.uppercase()) {
-            "CACHE" -> 0
-            "SPIRV" -> 1
-            "VULKAN" -> 2
-            "READY" -> 3
-            else -> if (done) 3 else 0
+            "CPU" -> 0
+            "BENCH" -> 1
+            "GPU" -> 2
+            "TUNE" -> 3
+            "CACHE", "SPIRV", "VULKAN" -> 4
+            "READY" -> 5
+            else -> if (done) 5 else 0
         }
 
     companion object {
@@ -459,13 +472,24 @@ data class PreloadStatus(
                 PreloadStatus(
                     running = o.optBoolean("running", false),
                     done = o.optBoolean("done", false),
-                    phase = o.optString("phase", "CACHE").ifBlank { "CACHE" },
+                    phase = o.optString("phase", "CPU").ifBlank { "CPU" },
                     detail = o.optString("detail", ""),
                     progress = o.optDouble("progress", 0.0).toFloat().coerceIn(0f, 1f),
                     shadersCached = o.optInt("shadersCached", 0),
                     shadersCompiled = o.optInt("shadersCompiled", 0),
                     pipelinesWarmed = o.optInt("pipelinesWarmed", 0),
-                    elapsedMs = o.optLong("elapsedMs", 0L)
+                    texturesWarmed = o.optInt("texturesWarmed", 0),
+                    elapsedMs = o.optLong("elapsedMs", 0L),
+                    socLabel = o.optString("socLabel", ""),
+                    gpuLabel = o.optString("gpuLabel", ""),
+                    tuneSummary = o.optString("tuneSummary", ""),
+                    cpuBwMBs = o.optDouble("cpuBwMBs", 0.0).toFloat(),
+                    crcMBs = o.optDouble("crcMBs", 0.0).toFloat(),
+                    aniso = o.optDouble("aniso", 0.0).toFloat(),
+                    fp16Mode = o.optBoolean("fp16Mode", true),
+                    bcnMode = o.optString("bcnMode", ""),
+                    sweetScale = o.optDouble("sweetScale", 1.0).toFloat(),
+                    jitCap = o.optInt("jitCap", 0)
                 )
             } catch (_: Exception) {
                 PreloadStatus()

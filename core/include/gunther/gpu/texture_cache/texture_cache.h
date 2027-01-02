@@ -53,6 +53,10 @@ public:
     static bool convertLinearToRgba8(GcnPixelFormat fmt, const u8* src, std::size_t srcBytes,
                                      u32 width, u32 height, std::vector<u8>& outRgba);
 
+    // Pre-warms staple procedural textures common to almost all PS4 games & loading screens
+    // (1x1 white/black/transparent/flat-normal, 4x4 Bayer dither, 8x8 checker, 64x64 radial glow, 256x1 LUT).
+    u32 preloadCommonTextures();
+
     // Maps Liverpool tileMode enum values (from T# word3 bits [24:20]) into TileMode.
     static TileMode classifyTileMode(u32 gcnTileMode);
 

@@ -4107,7 +4107,7 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
     u64 hleCallsSnap = mix_.hleCalls;
     DecodedInst* prevSlot = nullptr;
 #if defined(__aarch64__)
-    static constexpr u32 kMaxJitCompilesPerSlice = 4u;
+    const u32 maxJitCompilesThisSlice = jitBurstCap_.load(std::memory_order_relaxed);
     u32 jitCompilesThisSlice = 0;
     bool isBlockEntry = true;
     auto isBranchOp = [](FastOp k) -> bool {
@@ -4177,10 +4177,11 @@ u64 X86_64Cpu::runBatch(u64 maxInstructions, StepOutcome* outStopReason,
                     } else {
                         if (blockHeat_.size() > 65536u) [[unlikely]] blockHeat_.clear();
                         u32& heat = blockHeat_[curRip];
-                        if (heat < jitHotThreshold_) {
+                        const u32 hotThreshold = jitHotThreshold_.load(std::memory_order_relaxed);
+                        if (heat < hotThreshold) {
                             ++heat;
                         }
-                        if (heat == jitHotThreshold_ && jitCompilesThisSlice < kMaxJitCompilesPerSlice) [[unlikely]] {
+                        if (heat == hotThreshold && jitCompilesThisSlice < maxJitCompilesThisSlice) [[unlikely]] {
                             ++jitCompilesThisSlice;
                             auto irBlk = jit::liftX86BlockToIr(mem_, curRip, 64);
                             bool compiledOk = false;

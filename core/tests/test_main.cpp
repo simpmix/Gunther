@@ -2947,9 +2947,12 @@ void testProjectValkyrie(const std::string& assetsDir) {
                 lastProg = p.progress;
             });
             const std::size_t expectedTotal = shader::starterShaderBank().size() + 1u; // +BCn CS
-            bool coldOk = allBankValid && rCold.shadersFailed == 0 &&
+            bool coldOk = allBankValid &&
+                          shader::starterShaderBank().size() == 28u &&
+                          rCold.shadersFailed == 0 &&
                           rCold.shadersCompiled == expectedTotal &&
                           rCold.shadersSkipped == 0 &&
+                          rCold.texturesWarmed == 8u &&
                           rCold.savedCache && monoProg && !phases.empty() &&
                           phases.front() == "CACHE" &&
                           std::filesystem::exists(preloadPath, ec) &&
@@ -2962,10 +2965,30 @@ void testProjectValkyrie(const std::string& assetsDir) {
                           rWarm.shadersCompiled == 0 &&
                           rWarm.shadersSkipped == expectedTotal &&
                           rWarm.shadersCached == expectedTotal &&
+                          rWarm.texturesWarmed == 8u &&
                           rWarm.starterShaders.size() == shader::starterShaderBank().size();
             std::filesystem::remove(preloadPath, ec);
             CHECK(coldOk && warmOk,
-                  "LiverpoolVkBackend::preloadShaders compiles starter bank + BCn CS atomically and skips cached hashes on warm start");
+                  "LiverpoolVkBackend::preloadShaders compiles 28 starter shaders + BCn CS + 8 staple textures atomically and skips cached hashes on warm start");
+
+            // Runtime CPU bench & per-SoC/per-GPU tuning profiles (Snapdragon/Dimensity/Exynos/Android 9.0)
+            auto bench = gunther::runCpuProbeBench();
+            bool benchOk = bench.memBandwidthMBs > 10.0f && bench.crcBandwidthMBs > 10.0f && bench.elapsedMs >= 0.0f;
+            gunther::setAndroidDeviceHints("SM8650", "qcom", "pineapple", 34);
+            auto pAdreno = gunther::computeHardwareTuningProfile("Adreno (TM) 750", 0x5143u, false, true, 16.0f, 16384u, &bench);
+            gunther::setAndroidDeviceHints("MT6989", "mt6989", "k6989v1", 34);
+            auto pMali = gunther::computeHardwareTuningProfile("Immortalis-G720 MC12", 0x13B5u, false, true, 8.0f, 16384u, &bench);
+            gunther::setAndroidDeviceHints("s5e9945", "exynos2400", "universal", 34);
+            auto pXclipse = gunther::computeHardwareTuningProfile("Samsung Xclipse 940", 0x144Du, true, false, 16.0f, 16384u, &bench);
+            gunther::setAndroidDeviceHints("SDM660", "qcom", "sdm660", 28);
+            auto pLegacy = gunther::computeHardwareTuningProfile("Adreno (TM) 512", 0x5143u, false, false, 4.0f, 4096u, &bench);
+            gunther::setAndroidDeviceHints("", "", "", 0);
+            bool tuneOk = (pAdreno.gpuVendor == gunther::GpuVendor::Adreno && pAdreno.preferRelaxedFp16 && pAdreno.vbArenaBytes >= 4ULL * 1024ULL * 1024ULL) &&
+                          (pMali.gpuVendor == gunther::GpuVendor::Immortalis && pMali.predecodeBcnAggressive) &&
+                          (pXclipse.gpuVendor == gunther::GpuVendor::XclipseRdna && !pXclipse.preferRelaxedFp16 && !pXclipse.predecodeBcnAggressive) &&
+                          (pLegacy.androidApi == 28u && pLegacy.recommendedResScale <= 0.85f && pLegacy.jitBurstCap == 2u);
+            CHECK(benchOk && tuneOk,
+                  "CPU micro-bench & per-SoC/GPU tuning profiles differentiate Adreno 750, Immortalis-G720, Xclipse 940, and Android 9.0 legacy");
         }
 
         // 9) v7.5 scalar bit-manipulation SOP1 ops (s_not_b32, s_brev_b32, s_bcnt1_i32_b32, s_ff1_i32_b32)

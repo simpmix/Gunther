@@ -100,6 +100,113 @@ void VulkanRenderer::setFilterLinear(bool linear) {
     filterLinear_ = linear;
 }
 
+void VulkanRenderer::applyTuningProfile(f32 maxAniso, u32 descPoolChunk, u64 vbArenaBytes, u64 ibArenaBytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    tunedMaxAnisotropy_ = std::clamp(maxAniso, 1.0f, 16.0f);
+    tunedDescPoolChunk_ = std::clamp(descPoolChunk, 16u, 128u);
+    tunedVbArenaBytes_ = std::clamp<VkDeviceSize>(vbArenaBytes, 2ULL * 1024ULL * 1024ULL, kMaxDrawVbArenaBytes);
+    tunedIbArenaBytes_ = std::clamp<VkDeviceSize>(ibArenaBytes, 512ULL * 1024ULL, kMaxDrawIbArenaBytes);
+    if (anisotropyEnabled_) {
+        maxAnisotropy_ = std::min(maxAnisotropy_, tunedMaxAnisotropy_);
+        info_.maxAnisotropy = maxAnisotropy_;
+    }
+}
+
+GpuProbeInfo VulkanRenderer::probeHardwareCapabilities() const {
+    GpuProbeInfo out{};
+    VkApplicationInfo appInfo{};
+    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    appInfo.pApplicationName = "Gunther GPU Probe";
+    appInfo.applicationVersion = VK_MAKE_VERSION(8, 0, 0);
+    appInfo.pEngineName = "GuntherLiverpoolVK";
+    appInfo.engineVersion = VK_MAKE_VERSION(8, 0, 0);
+    appInfo.apiVersion = VK_API_VERSION_1_1;
+
+    VkInstanceCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &appInfo;
+
+    VkInstance tmpInst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ci, nullptr, &tmpInst) != VK_SUCCESS || tmpInst == VK_NULL_HANDLE) {
+        return out;
+    }
+
+    u32 gpuCount = 0;
+    if (vkEnumeratePhysicalDevices(tmpInst, &gpuCount, nullptr) == VK_SUCCESS && gpuCount > 0) {
+        std::vector<VkPhysicalDevice> gpus(gpuCount);
+        if (vkEnumeratePhysicalDevices(tmpInst, &gpuCount, gpus.data()) == VK_SUCCESS && !gpus.empty()) {
+            VkPhysicalDevice chosen = gpus[0];
+            for (auto dev : gpus) {
+                VkPhysicalDeviceProperties p{};
+                vkGetPhysicalDeviceProperties(dev, &p);
+                if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+                    p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+                    chosen = dev;
+                    break;
+                }
+            }
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(chosen, &props);
+            VkPhysicalDeviceFeatures feats{};
+            vkGetPhysicalDeviceFeatures(chosen, &feats);
+
+            bool hasFp16Ext = false;
+            u32 extCount = 0;
+            if (vkEnumerateDeviceExtensionProperties(chosen, nullptr, &extCount, nullptr) == VK_SUCCESS && extCount > 0) {
+                std::vector<VkExtensionProperties> exts(extCount);
+                if (vkEnumerateDeviceExtensionProperties(chosen, nullptr, &extCount, exts.data()) == VK_SUCCESS) {
+                    for (const auto& e : exts) {
+                        if (std::strcmp(e.extensionName, "VK_KHR_shader_float16_int8") == 0) {
+                            hasFp16Ext = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            bool fp16Supported = false;
+            if ((hasFp16Ext || props.apiVersion >= VK_API_VERSION_1_2) &&
+                props.apiVersion >= VK_API_VERSION_1_1) {
+#if defined(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT16_INT8_FEATURES_KHR)
+                auto fnGetFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                    vkGetInstanceProcAddr(tmpInst, "vkGetPhysicalDeviceFeatures2"));
+                if (fnGetFeatures2) {
+                    VkPhysicalDeviceFloat16Int8FeaturesKHR f16{};
+                    f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT16_INT8_FEATURES_KHR;
+                    VkPhysicalDeviceFeatures2 f2{};
+                    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                    f2.pNext = &f16;
+                    fnGetFeatures2(chosen, &f2);
+                    fp16Supported = (f16.shaderFloat16 == VK_TRUE);
+                }
+#else
+                fp16Supported = hasFp16Ext;
+#endif
+            }
+
+            char verBuf[64];
+            std::snprintf(verBuf, sizeof(verBuf), "%u.%u.%u",
+                          VK_VERSION_MAJOR(props.apiVersion),
+                          VK_VERSION_MINOR(props.apiVersion),
+                          VK_VERSION_PATCH(props.apiVersion));
+            out.available = true;
+            out.deviceName = props.deviceName;
+            out.apiVersion = verBuf;
+            out.vendorId = props.vendorID;
+            out.deviceId = props.deviceID;
+            out.driverVersion = props.driverVersion;
+            out.maxImageDimension2D = props.limits.maxImageDimension2D;
+            out.maxSamplerAnisotropy = (feats.samplerAnisotropy == VK_TRUE) ? props.limits.maxSamplerAnisotropy : 1.0f;
+            out.supportsBcCompression = (feats.textureCompressionBC == VK_TRUE);
+            out.supportsFloat16 = fp16Supported;
+            out.uniformBufferAlignment = props.limits.minUniformBufferOffsetAlignment;
+        }
+    }
+
+    vkDestroyInstance(tmpInst, nullptr);
+    return out;
+}
+
 u32 VulkanRenderer::findMemoryType(u32 typeFilter, VkMemoryPropertyFlags props) const {
     VkPhysicalDeviceMemoryProperties memProps{};
     vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
@@ -217,7 +324,7 @@ bool VulkanRenderer::initVulkan(ANativeWindow* window) {
     vkGetPhysicalDeviceFeatures(physicalDevice_, &feats);
     info_.supportsBcCompression = (feats.textureCompressionBC == VK_TRUE);
     anisotropyEnabled_ = (feats.samplerAnisotropy == VK_TRUE) && (props.limits.maxSamplerAnisotropy > 1.0f);
-    maxAnisotropy_ = anisotropyEnabled_ ? std::min(4.0f, props.limits.maxSamplerAnisotropy) : 1.0f;
+    maxAnisotropy_ = anisotropyEnabled_ ? std::min(tunedMaxAnisotropy_, props.limits.maxSamplerAnisotropy) : 1.0f;
     info_.samplerAnisotropy = anisotropyEnabled_;
     info_.maxAnisotropy = maxAnisotropy_;
     minUboAlign_ = std::max<VkDeviceSize>(16, props.limits.minUniformBufferOffsetAlignment);
@@ -715,14 +822,15 @@ bool VulkanRenderer::createDescriptorPoolLocked(bool includeCompute) {
     if (device_ == VK_NULL_HANDLE) return false;
     VkDescriptorPoolSize poolSizes[2]{};
     u32 sizeCount = 1;
-    poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kGuestSetsPerPool + (includeCompute ? 8u : 0u)};
+    const u32 chunk = std::clamp(tunedDescPoolChunk_, 16u, 128u);
+    poolSizes[0] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, chunk + (includeCompute ? 8u : 0u)};
     if (includeCompute) {
         poolSizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24u};
         sizeCount = 2;
     }
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = kGuestSetsPerPool + (includeCompute ? 32u : 0u);
+    dpci.maxSets = chunk + (includeCompute ? 32u : 0u);
     dpci.poolSizeCount = sizeCount;
     dpci.pPoolSizes = poolSizes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -2206,7 +2314,7 @@ bool VulkanRenderer::submitOffscreenDraw(u64 keyHash, const f32* vertices8, u32 
     bool deviceLost = false;
     const VkBuffer prevVb = drawVbArena_.buffer;
     if (!ensureHostArena(drawVbArena_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                         vbBytes, kDefaultDrawVbArenaBytes, kMaxDrawVbArenaBytes, vertexAlign_)) {
+                         vbBytes, tunedVbArenaBytes_, kMaxDrawVbArenaBytes, vertexAlign_)) {
         return false;
     }
     if (drawVbArena_.buffer != prevVb) boundVb_ = VK_NULL_HANDLE;
@@ -2314,14 +2422,14 @@ bool VulkanRenderer::submitOffscreenDrawIndexed(u64 keyHash, const f32* vertices
     bool deviceLost = false;
     const VkBuffer prevVb = drawVbArena_.buffer;
     if (!ensureHostArena(drawVbArena_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                         vbBytes, kDefaultDrawVbArenaBytes, kMaxDrawVbArenaBytes, vertexAlign_)) {
+                         vbBytes, tunedVbArenaBytes_, kMaxDrawVbArenaBytes, vertexAlign_)) {
         return false;
     }
     if (drawVbArena_.buffer != prevVb) boundVb_ = VK_NULL_HANDLE;
 
     const VkBuffer prevIb = drawIbArena_.buffer;
     if (!ensureHostArena(drawIbArena_, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                         ibBytes, kDefaultDrawIbArenaBytes, kMaxDrawIbArenaBytes, indexAlign_)) {
+                         ibBytes, tunedIbArenaBytes_, kMaxDrawIbArenaBytes, indexAlign_)) {
         return false;
     }
     if (drawIbArena_.buffer != prevIb) boundIb_ = VK_NULL_HANDLE;

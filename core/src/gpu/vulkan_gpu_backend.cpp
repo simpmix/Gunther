@@ -102,6 +102,23 @@ void LiverpoolVkBackend::setResolutionScale(f32 scale) {
     stats_.resolutionScale = std::clamp(scale, 0.5f, 1.5f);
 }
 
+void LiverpoolVkBackend::setPreferRelaxedFp16(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    preferRelaxedFp16_ = enabled;
+}
+
+bool LiverpoolVkBackend::preferRelaxedFp16() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return preferRelaxedFp16_;
+}
+
+u32 LiverpoolVkBackend::preloadCommonTextures() {
+    const u32 warmed = texCache_.preloadCommonTextures();
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_.vramUsedBytes = texCache_.stats().usedBytes;
+    return warmed;
+}
+
 void LiverpoolVkBackend::setPipelineHook(CompilePipelineHook hook, void* userData) {
     std::lock_guard<std::mutex> lock(mutex_);
     pipelineHook_ = hook;
@@ -156,10 +173,8 @@ const shader::CompiledSpirvShader* LiverpoolVkBackend::getOrCompileStage(VAddr p
     }
     shader::ShaderCompileOptions opts;
     opts.foldConstants = true;
-#if defined(__ANDROID__)
-    // Mobile Adreno/Mali GPUs run RelaxedPrecision FP16 fragment ALU at up to 2x throughput.
-    opts.relaxedPrecision = (stage == shader::SpvStage::Fragment);
-#endif
+    // Runtime hardware-tuned FP16 RelaxedPrecision (Adreno/Mali/Immortalis vs strict FP32 fallback).
+    opts.relaxedPrecision = (stage == shader::SpvStage::Fragment) && preferRelaxedFp16_;
     auto compiled = shader::compileGcnToSpirv(code, effLen, stage, 512, opts);
     if (!compiled.valid) {
         stats_.failedShaders++;
@@ -272,7 +287,7 @@ LiverpoolVkBackend::PreloadResult LiverpoolVkBackend::preloadShaders(
             std::chrono::steady_clock::now() - t0).count());
     };
     auto report = [&](const char* phase, const std::string& detail, f32 progress,
-                      u32 cached, u32 compiled) {
+                      u32 cached, u32 compiled, u32 texWarmed) {
         if (!progressCb) return;
         PreloadProgress p;
         p.phase = phase;
@@ -280,6 +295,7 @@ LiverpoolVkBackend::PreloadResult LiverpoolVkBackend::preloadShaders(
         p.progress = std::clamp(progress, 0.0f, 1.0f);
         p.shadersCached = cached;
         p.shadersCompiled = compiled;
+        p.texturesWarmed = texWarmed;
         p.elapsedMs = elapsedMs();
         progressCb(p);
     };
@@ -301,7 +317,7 @@ LiverpoolVkBackend::PreloadResult LiverpoolVkBackend::preloadShaders(
     report("CACHE",
            currentCached > 0 ? ("Loaded " + std::to_string(currentCached) + " cached shaders")
                              : "Initialized empty shader cache",
-           0.12f, currentCached, 0u);
+           0.10f, currentCached, 0u, 0u);
 
     const auto& bank = shader::starterShaderBank();
     result.starterShaders.reserve(bank.size());
@@ -335,15 +351,15 @@ LiverpoolVkBackend::PreloadResult LiverpoolVkBackend::preloadShaders(
                 currentCached = static_cast<u32>(shaderCache_.size());
             }
             report("SPIRV", std::string("Cache hit: ") + desc.name,
-                   0.14f + 0.56f * (static_cast<f32>(i + 1u) / static_cast<f32>(totalItems)),
-                   currentCached, result.shadersCompiled);
+                   0.12f + 0.56f * (static_cast<f32>(i + 1u) / static_cast<f32>(totalItems)),
+                   currentCached, result.shadersCompiled, result.texturesWarmed);
             continue;
         }
 
         shader::ShaderCompileOptions opts;
         opts.foldConstants = true;
         opts.relaxedPrecision = (desc.stage == shader::SpvStage::Fragment) &&
-                                (relaxedFrag || desc.preferRelaxed);
+                                relaxedFrag && desc.preferRelaxed;
         shader::CompiledSpirvShader compiled =
             shader::compileGcnToSpirv(bytes, sizeBytes, desc.stage, 512, opts);
         if (compiled.valid) {
@@ -358,8 +374,8 @@ LiverpoolVkBackend::PreloadResult LiverpoolVkBackend::preloadShaders(
             result.shadersCompiled++;
             result.starterShaders.push_back(std::move(compiled));
             report("SPIRV", std::string("Compiled: ") + desc.name,
-                   0.14f + 0.56f * (static_cast<f32>(i + 1u) / static_cast<f32>(totalItems)),
-                   currentCached, result.shadersCompiled);
+                   0.12f + 0.56f * (static_cast<f32>(i + 1u) / static_cast<f32>(totalItems)),
+                   currentCached, result.shadersCompiled, result.texturesWarmed);
         } else {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -403,8 +419,17 @@ LiverpoolVkBackend::PreloadResult LiverpoolVkBackend::preloadShaders(
             result.bcnComputeSpirv = std::move(bcnSpv);
             result.bcnComputeHash = bcnHash;
             report("SPIRV", insertedBcn ? "Compiled: cs_bcn_decompress" : "Cache hit: cs_bcn_decompress",
-                   0.72f, currentCached, result.shadersCompiled);
+                   0.70f, currentCached, result.shadersCompiled, result.texturesWarmed);
         }
+    }
+
+    if (!(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+        const u32 newlyWarmed = preloadCommonTextures();
+        result.texturesWarmed = static_cast<u32>(texCache_.stats().entryCount);
+        report("CACHE",
+               "Warmed " + std::to_string(result.texturesWarmed) + " staple textures" +
+                   (newlyWarmed > 0 ? (" (+" + std::to_string(newlyWarmed) + " new)") : " (ready)"),
+               0.75f, currentCached, result.shadersCompiled, result.texturesWarmed);
     }
 
     if (!cachePath.empty()) {

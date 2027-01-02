@@ -78,6 +78,7 @@ public:
         f32 progress = 0.0f;
         u32 shadersCached = 0;
         u32 shadersCompiled = 0;
+        u32 texturesWarmed = 0;
         u32 pipelinesWarmed = 0;
         u64 elapsedMs = 0;
     };
@@ -87,11 +88,16 @@ public:
         u32 shadersCompiled = 0;
         u32 shadersSkipped = 0;
         u32 shadersFailed = 0;
+        u32 texturesWarmed = 0;
         std::vector<shader::CompiledSpirvShader> starterShaders;
         std::vector<u32> bcnComputeSpirv;
         u64 bcnComputeHash = 0;
         bool savedCache = false;
     };
+
+    void setPreferRelaxedFp16(bool enabled);
+    bool preferRelaxedFp16() const;
+    u32 preloadCommonTextures();
 
     // Safely loads cachePath (if not already loaded), compiles missing starter GCN 1.1
     // shaders into PersistentShaderCache (skipping already-cached hashes), and saves
@@ -163,6 +169,11 @@ private:
     void* drawHookUser_ = nullptr;
     CompileComputeHook computeHook_ = nullptr;
     void* computeHookUser_ = nullptr;
+#if defined(__ANDROID__)
+    bool preferRelaxedFp16_ = true;
+#else
+    bool preferRelaxedFp16_ = false;
+#endif
     GpuBackendStats stats_{};
 };
 

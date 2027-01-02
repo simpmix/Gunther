@@ -32,6 +32,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
@@ -589,8 +590,16 @@ fun SettingsScreen(
                             color = palette.textDim,
                             fontSize = 7.8.sp
                         )
+                        Text(
+                            text = "PRE-WARMED: ${preloadStatus.texturesWarmed} TEX | ${preloadStatus.pipelinesWarmed} PIPE",
+                            style = MonoTabularStyle,
+                            color = palette.yellow,
+                            fontSize = 7.6.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
+                HardwareTuningProfileCard(preload = preloadStatus)
                 ShaderPreloadCard(
                     preload = preloadStatus,
                     onRewarm = {
@@ -853,6 +862,181 @@ private fun ThermalMetricCell(
             fontSize = 8.4.sp,
             fontWeight = FontWeight.Black,
             maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun HardwareTuningProfileCard(
+    preload: PreloadStatus
+) {
+    val palette = P
+    val hasProfile = preload.socLabel.isNotBlank() || preload.gpuLabel.isNotBlank()
+    val accent = when {
+        preload.done && hasProfile -> palette.cyan
+        preload.running -> palette.yellow
+        else -> palette.magenta
+    }
+    val badgeText = when {
+        preload.done && preload.sweetScale > 0f -> "CAP %.2fx".format(preload.sweetScale)
+        preload.running -> preload.phase.uppercase()
+        else -> "PENDING"
+    }
+    val cpuBwText = if (preload.cpuBwMBs > 1f) "%.0f".format(preload.cpuBwMBs) else "—"
+    val crcText = if (preload.crcMBs > 1f) "%.0f".format(preload.crcMBs) else "—"
+    val fpLabel = if (preload.fp16Mode) "FP16 2x" else "FP32"
+    val bcnLabel = preload.bcnMode.ifBlank { "BCn" }
+    val anisoLabel = if (preload.aniso > 0f) "%.0fx ANISO".format(preload.aniso) else "ANISO —"
+    val jitLabel = if (preload.jitCap > 0) "JIT ${preload.jitCap}/SL" else "JIT —"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.inkDark)
+            .border(1.dp, if (hasProfile) accent.copy(alpha = 0.55f) else palette.border)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "HARDWARE TUNING PROFILE",
+                style = MonoTabularStyle,
+                color = palette.ink,
+                fontSize = 8.4.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 0.8.sp
+            )
+            Box(
+                modifier = Modifier
+                    .clip(SlantRectShape(2.5.dp))
+                    .background(accent)
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MonoTabularStyle,
+                    color = palette.onAccent(accent),
+                    fontSize = 7.2.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.5.sp
+                )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "SoC",
+                    style = MonoTabularStyle,
+                    color = palette.textDim,
+                    fontSize = 7.2.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.width(26.dp)
+                )
+                Text(
+                    text = preload.socLabel.ifBlank { if (preload.done) "GENERIC ARM64" else "PROBING..." },
+                    style = MonoTabularStyle,
+                    color = palette.ink,
+                    fontSize = 8.4.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "GPU",
+                    style = MonoTabularStyle,
+                    color = palette.textDim,
+                    fontSize = 7.2.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.width(26.dp)
+                )
+                Text(
+                    text = preload.gpuLabel.ifBlank { if (preload.done) "VULKAN GPU" else "PROBING..." },
+                    style = MonoTabularStyle,
+                    color = palette.cyan,
+                    fontSize = 8.4.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        if (preload.tuneSummary.isNotBlank()) {
+            Text(
+                text = preload.tuneSummary,
+                style = MonoTabularStyle,
+                color = palette.yellow,
+                fontSize = 7.6.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 11.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ThermalMetricCell("CPU MB/s", cpuBwText, palette.yellow, Modifier.weight(1f))
+            ThermalMetricCell("CRC MB/s", crcText, palette.cyan, Modifier.weight(1f))
+            ThermalMetricCell("TEX WARM", preload.texturesWarmed.toString(), palette.magenta, Modifier.weight(0.95f))
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            TuningBadge(fpLabel, palette.cyan, Modifier.weight(0.9f))
+            TuningBadge(bcnLabel, palette.magenta, Modifier.weight(1.1f))
+            TuningBadge(anisoLabel, palette.yellow, Modifier.weight(1.1f))
+            TuningBadge(jitLabel, palette.primary, Modifier.weight(0.95f))
+        }
+    }
+}
+
+@Composable
+private fun TuningBadge(
+    label: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    val palette = P
+    val shape = SlantRectShape(2.5.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(palette.surface)
+            .border(1.dp, accent.copy(alpha = 0.55f), shape)
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MonoTabularStyle,
+            color = accent,
+            fontSize = 6.8.sp,
+            fontWeight = FontWeight.Black,
+            letterSpacing = 0.35.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

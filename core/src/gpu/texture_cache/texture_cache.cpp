@@ -289,4 +289,118 @@ TextureCacheStats TextureCache::stats() const {
     return stats_;
 }
 
+u32 TextureCache::preloadCommonTextures() {
+    auto linearToSrgb8 = [](f32 c) -> u8 {
+        c = std::clamp(c, 0.0f, 1.0f);
+        const f32 s = (c <= 0.0031308f) ? (c * 12.92f)
+                                        : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+        return static_cast<u8>(std::clamp(s * 255.0f + 0.5f, 0.0f, 255.0f));
+    };
+
+    auto insertProcedural = [&](u64 key, u32 w, u32 h, std::vector<u8>&& rgba) -> bool {
+        if (map_.find(key) != map_.end()) return false;
+        CachedTexture entry{};
+        entry.key = key;
+        entry.contentHash = fastTextureHash64(rgba.data(), rgba.size());
+        entry.guestAddr = 0;
+        entry.width = w;
+        entry.height = h;
+        entry.format = GcnPixelFormat::R8G8B8A8Unorm;
+        entry.tileMode = TileMode::Linear;
+        entry.wasBcnDecoded = false;
+        entry.rgba8 = std::move(rgba);
+        usedBytes_ += entry.rgba8.size();
+        lru_.push_front(std::move(entry));
+        map_[key] = lru_.begin();
+        return true;
+    };
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    u32 warmed = 0;
+    constexpr u64 kBaseKey = 0xF100000000000000ULL;
+
+    // 1. 1x1 Opaque White (default fallback multiplier / UI quad tint)
+    if (insertProcedural(kBaseKey + 1u, 1u, 1u, {255u, 255u, 255u, 255u})) warmed++;
+    // 2. 1x1 Opaque Black (fade overlays / letterbox masks)
+    if (insertProcedural(kBaseKey + 2u, 1u, 1u, {0u, 0u, 0u, 255u})) warmed++;
+    // 3. 1x1 Transparent (empty sprite / disabled mask)
+    if (insertProcedural(kBaseKey + 3u, 1u, 1u, {0u, 0u, 0u, 0u})) warmed++;
+    // 4. 1x1 Flat Tangent-Space Normal (0.5, 0.5, 1.0, 1.0)
+    if (insertProcedural(kBaseKey + 4u, 1u, 1u, {128u, 128u, 255u, 255u})) warmed++;
+
+    // 5. 4x4 Ordered Bayer Dither Matrix (anti-banding on dark splash/loading gradients)
+    {
+        static constexpr u8 kBayer4[16] = {
+             0u,  8u,  2u, 10u,
+            12u,  4u, 14u,  6u,
+             3u, 11u,  1u,  9u,
+            15u,  7u, 13u,  5u
+        };
+        std::vector<u8> rgba(4u * 4u * 4u);
+        for (std::size_t i = 0; i < 16u; ++i) {
+            const u8 v = static_cast<u8>((kBayer4[i] * 255u + 7u) / 15u);
+            rgba[i * 4u + 0u] = v;
+            rgba[i * 4u + 1u] = v;
+            rgba[i * 4u + 2u] = v;
+            rgba[i * 4u + 3u] = 255u;
+        }
+        if (insertProcedural(kBaseKey + 5u, 4u, 4u, std::move(rgba))) warmed++;
+    }
+
+    // 6. 8x8 Neutral Checkerboard (loading tile / placeholder albedo)
+    {
+        std::vector<u8> rgba(8u * 8u * 4u);
+        for (u32 y = 0; y < 8u; ++y) {
+            for (u32 x = 0; x < 8u; ++x) {
+                const u8 v = ((x + y) & 1u) ? 148u : 76u;
+                const std::size_t off = (static_cast<std::size_t>(y) * 8u + x) * 4u;
+                rgba[off + 0u] = v;
+                rgba[off + 1u] = v;
+                rgba[off + 2u] = v;
+                rgba[off + 3u] = 255u;
+            }
+        }
+        if (insertProcedural(kBaseKey + 6u, 8u, 8u, std::move(rgba))) warmed++;
+    }
+
+    // 7. 64x64 Soft Radial Glow / Vignette Sprite (particles, bloom halos, spinners)
+    {
+        std::vector<u8> rgba(64u * 64u * 4u);
+        for (u32 y = 0; y < 64u; ++y) {
+            for (u32 x = 0; x < 64u; ++x) {
+                const f32 dx = (static_cast<f32>(x) + 0.5f) / 32.0f - 1.0f;
+                const f32 dy = (static_cast<f32>(y) + 0.5f) / 32.0f - 1.0f;
+                const f32 r = std::sqrt(dx * dx + dy * dy);
+                const f32 falloff = std::clamp(1.0f - r, 0.0f, 1.0f);
+                const f32 smooth = falloff * falloff * (3.0f - 2.0f * falloff);
+                const u8 a = static_cast<u8>(std::clamp(smooth * 255.0f + 0.5f, 0.0f, 255.0f));
+                const std::size_t off = (static_cast<std::size_t>(y) * 64u + x) * 4u;
+                rgba[off + 0u] = 255u;
+                rgba[off + 1u] = 255u;
+                rgba[off + 2u] = 255u;
+                rgba[off + 3u] = a;
+            }
+        }
+        if (insertProcedural(kBaseKey + 7u, 64u, 64u, std::move(rgba))) warmed++;
+    }
+
+    // 8. 256x1 Linear -> sRGB Ramp LUT (post-FX gamma / loading fade ramps)
+    {
+        std::vector<u8> rgba(256u * 4u);
+        for (u32 x = 0; x < 256u; ++x) {
+            const u8 s = linearToSrgb8(static_cast<f32>(x) / 255.0f);
+            rgba[x * 4u + 0u] = s;
+            rgba[x * 4u + 1u] = s;
+            rgba[x * 4u + 2u] = s;
+            rgba[x * 4u + 3u] = 255u;
+        }
+        if (insertProcedural(kBaseKey + 8u, 256u, 1u, std::move(rgba))) warmed++;
+    }
+
+    evictIfNeededLocked(true);
+    stats_.usedBytes = usedBytes_;
+    stats_.entryCount = lru_.size();
+    return warmed;
+}
+
 } // namespace gunther::gcn

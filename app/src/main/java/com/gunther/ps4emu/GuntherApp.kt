@@ -2,6 +2,7 @@ package com.gunther.ps4emu
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -203,7 +204,8 @@ fun GuntherApp(
             )
             val (effectiveCore, effectivePacing) = resolveCoreAndPacing(settings, rawDecision)
             val targetScale = if (tab == AppTab.PLAYING && settings.thermalGovernorEnabled) {
-                minOf(settings.resolutionScale, rawDecision.resScale)
+                val tunedCap = if (preloadStatus.done && preloadStatus.sweetScale > 0.4f) preloadStatus.sweetScale else 1.0f
+                minOf(settings.resolutionScale, rawDecision.resScale, tunedCap)
             } else {
                 settings.resolutionScale
             }
@@ -330,6 +332,17 @@ fun GuntherApp(
     }
 
     LaunchedEffect(Unit) {
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { Build.SOC_MODEL }.getOrDefault("")
+        } else ""
+        runCatching {
+            EmulatorBridge.nativeSetDeviceInfo(
+                socModel = socModel,
+                hardware = Build.HARDWARE ?: "",
+                board = Build.BOARD ?: "",
+                apiLevel = Build.VERSION.SDK_INT
+            )
+        }
         applySettings(settings)
         configReady = true
     }

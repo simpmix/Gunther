@@ -1584,20 +1584,166 @@ const std::vector<StarterShaderDesc>& starterShaderBank() {
         0xBF8A0000u,              // s_barrier
         0xBF810000u,              // s_endpgm
     };
+    // --- Expanded loading-screen, UI, sprite, lighting, post-FX & compute bank (16 additional shaders -> 28 total) ---
+    static constexpr u32 kVsFullscreenQuad[] = {
+        (8u << 25) | (0u << 17) | (0u << 9) | 244u,  // v_mul_f32 v0, 2.0, v0
+        (4u << 25) | (0u << 17) | (0u << 9) | 242u,  // v_sub_f32 v0, 1.0, v0
+        0xF80008CFu, 0x00000000u,                    // exp pos0 v0 done
+        0xBF810000u,
+    };
+    static constexpr u32 kVsUiSprite[] = {
+        (3u << 25) | (0u << 17) | (0u << 9) | 257u,  // v_add_f32 v0, v1, v0
+        (3u << 25) | (1u << 17) | (1u << 9) | 258u,  // v_add_f32 v1, v2, v1
+        0xF80008CFu, 0x00000000u,
+        0xBF810000u,
+    };
+    static constexpr u32 kVsShadowDepth[] = {
+        (8u << 25) | (2u << 17) | (2u << 9) | 240u,  // v_mul_f32 v2, 0.5, v2
+        0xF80008CFu, 0x00000000u,
+        0xBF810000u,
+    };
+    static constexpr u32 kVsGouraud[] = {
+        (8u << 25) | (4u << 17) | (0u << 9) | 260u,  // v_mul_f32 v4, v4, v0
+        (8u << 25) | (5u << 17) | (1u << 9) | 261u,
+        (8u << 25) | (6u << 17) | (2u << 9) | 262u,
+        0xF80008CFu, 0x00000000u,
+        0xF8000A0Fu, 0x00000004u,                    // exp param0 v4
+        0xBF810000u,
+    };
+    static constexpr u32 kPsUiAlphaTint[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,                    // image_sample v4
+        (8u << 25) | (4u << 17) | (0u << 9) | 260u,
+        (8u << 25) | (5u << 17) | (1u << 9) | 261u,
+        (8u << 25) | (6u << 17) | (2u << 9) | 262u,
+        (8u << 25) | (7u << 17) | (3u << 9) | 263u,
+        0xF800080Fu, 0x00000004u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsUiSolidFade[] = {
+        (8u << 25) | (3u << 17) | (3u << 9) | 240u,  // alpha * 0.5
+        0xF800080Fu, 0x00000000u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsSplashVignette[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,
+        (8u << 25) | (0u << 17) | (4u << 9) | 260u,
+        (8u << 25) | (1u << 17) | (5u << 9) | 261u,
+        (3u << 25) | (0u << 17) | (0u << 9) | 257u,
+        0x7E000000u | (0u << 17) | (40u << 9) | 256u, // v_sqrt_f32
+        (5u << 25) | (0u << 17) | (0u << 9) | 242u,   // 1.0 - r
+        0xF800080Fu, 0x00000000u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsAdditiveGlow[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,
+        (3u << 25) | (4u << 17) | (0u << 9) | 260u,
+        (3u << 25) | (5u << 17) | (1u << 9) | 261u,
+        (3u << 25) | (6u << 17) | (2u << 9) | 262u,
+        0xF800080Fu, 0x00000004u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsGammaRamp[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,
+        0x7E000000u | (4u << 17) | (40u << 9) | 260u, // sqrt(r)
+        0x7E000000u | (5u << 17) | (40u << 9) | 261u, // sqrt(g)
+        0x7E000000u | (6u << 17) | (40u << 9) | 262u, // sqrt(b)
+        0xF800080Fu, 0x00000004u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsAlphaCutout[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,
+        0x7C000000u | (0x04u << 17) | (7u << 9) | 240u, // v_cmp_gt_f32 vcc, 0.5, alpha
+        0x00000E04u,                                     // v_cndmask_b32
+        0xF800080Fu, 0x00000004u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsLambertDiffuse[] = {
+        (8u << 25) | (0u << 17) | (0u << 9) | 256u,
+        (16u << 25) | (0u << 17) | (0u << 9) | 128u, // v_max_f32(..., 0)
+        (31u << 25) | (1u << 17) | (0u << 9) | 257u,
+        (31u << 25) | (2u << 17) | (0u << 9) | 258u,
+        0xF800080Fu, 0x00000000u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsBlinnPhong[] = {
+        (3u << 25) | (0u << 17) | (0u << 9) | 257u,
+        0x7E000000u | (0u << 17) | (39u << 9) | 256u, // v_rsq_f32
+        (8u << 25) | (1u << 17) | (0u << 9) | 257u,
+        (8u << 25) | (1u << 17) | (1u << 9) | 257u,
+        (8u << 25) | (1u << 17) | (1u << 9) | 257u,
+        (3u << 25) | (2u << 17) | (1u << 9) | 258u,
+        0xF800080Fu, 0x00000000u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsFogBlend[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,
+        (15u << 25) | (0u << 17) | (0u << 9) | 242u, // v_min_f32
+        (16u << 25) | (0u << 17) | (0u << 9) | 128u, // v_max_f32
+        (31u << 25) | (4u << 17) | (0u << 9) | 240u,
+        0xF800080Fu, 0x00000004u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsToneMap[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,
+        (3u << 25) | (0u << 17) | (4u << 9) | 242u,   // r + 1.0
+        0x7E000000u | (0u << 17) | (34u << 9) | 256u, // 1 / (r + 1)
+        (8u << 25) | (4u << 17) | (0u << 9) | 260u,   // r / (r + 1) Reinhard
+        0xF800080Fu, 0x00000004u,
+        0xBF810000u,
+    };
+    static constexpr u32 kPsNormalUnpack[] = {
+        0xC8000000u,
+        0xF0800000u, 0x00000404u,
+        (8u << 25) | (4u << 17) | (4u << 9) | 244u,   // * 2.0
+        (4u << 25) | (4u << 17) | (4u << 9) | 242u,   // - 1.0
+        (8u << 25) | (5u << 17) | (5u << 9) | 244u,
+        (4u << 25) | (5u << 17) | (5u << 9) | 242u,
+        0xF800080Fu, 0x00000004u,
+        0xBF810000u,
+    };
+    static constexpr u32 kCsBlurDownsample[] = {
+        0xE0000000u, 0x00000100u,
+        (3u << 25) | (0u << 17) | (0u << 9) | 257u,
+        (8u << 25) | (0u << 17) | (0u << 9) | 240u,
+        0xBF810000u,
+    };
 
     static const std::vector<StarterShaderDesc> kBank = {
-        {"vs_passthrough",   SpvStage::Vertex,    false, kVsPassthrough,  sizeof(kVsPassthrough) / 4},
-        {"vs_math_xform",    SpvStage::Vertex,    false, kVsMath,         sizeof(kVsMath) / 4},
-        {"vs_clip_uv",       SpvStage::Vertex,    false, kVsClipUv,       sizeof(kVsClipUv) / 4},
-        {"ps_solid",         SpvStage::Fragment,  false, kPsSolid,        sizeof(kPsSolid) / 4},
-        {"ps_math_lit",      SpvStage::Fragment,  false, kPsMathLit,      sizeof(kPsMathLit) / 4},
-        {"ps_textured",      SpvStage::Fragment,  false, kPsTextured,     sizeof(kPsTextured) / 4},
-        {"ps_textured_fp16", SpvStage::Fragment,  true,  kPsTexturedFp16, sizeof(kPsTexturedFp16) / 4},
-        {"ps_post_fp16",     SpvStage::Fragment,  true,  kPsPostFp16,     sizeof(kPsPostFp16) / 4},
-        {"ps_cull_extops",   SpvStage::Fragment,  false, kPsCullExtOps,   sizeof(kPsCullExtOps) / 4},
-        {"cs_barrier",       SpvStage::GLCompute, false, kCsBarrier,      sizeof(kCsBarrier) / 4},
-        {"cs_lds_mubuf",     SpvStage::GLCompute, false, kCsLdsMubuf,     sizeof(kCsLdsMubuf) / 4},
-        {"cs_cull_bits",     SpvStage::GLCompute, false, kCsCullBits,     sizeof(kCsCullBits) / 4},
+        {"vs_passthrough",     SpvStage::Vertex,    false, kVsPassthrough,     sizeof(kVsPassthrough) / 4},
+        {"vs_math_xform",      SpvStage::Vertex,    false, kVsMath,            sizeof(kVsMath) / 4},
+        {"vs_clip_uv",         SpvStage::Vertex,    false, kVsClipUv,          sizeof(kVsClipUv) / 4},
+        {"vs_fullscreen_quad", SpvStage::Vertex,    false, kVsFullscreenQuad,  sizeof(kVsFullscreenQuad) / 4},
+        {"vs_ui_sprite",       SpvStage::Vertex,    false, kVsUiSprite,        sizeof(kVsUiSprite) / 4},
+        {"vs_shadow_depth",    SpvStage::Vertex,    false, kVsShadowDepth,     sizeof(kVsShadowDepth) / 4},
+        {"vs_gouraud",         SpvStage::Vertex,    false, kVsGouraud,         sizeof(kVsGouraud) / 4},
+        {"ps_solid",           SpvStage::Fragment,  false, kPsSolid,           sizeof(kPsSolid) / 4},
+        {"ps_math_lit",        SpvStage::Fragment,  false, kPsMathLit,         sizeof(kPsMathLit) / 4},
+        {"ps_textured",        SpvStage::Fragment,  false, kPsTextured,        sizeof(kPsTextured) / 4},
+        {"ps_textured_fp16",   SpvStage::Fragment,  true,  kPsTexturedFp16,    sizeof(kPsTexturedFp16) / 4},
+        {"ps_post_fp16",       SpvStage::Fragment,  true,  kPsPostFp16,        sizeof(kPsPostFp16) / 4},
+        {"ps_cull_extops",     SpvStage::Fragment,  false, kPsCullExtOps,      sizeof(kPsCullExtOps) / 4},
+        {"ps_ui_alpha_tint",   SpvStage::Fragment,  true,  kPsUiAlphaTint,     sizeof(kPsUiAlphaTint) / 4},
+        {"ps_ui_solid_fade",   SpvStage::Fragment,  true,  kPsUiSolidFade,     sizeof(kPsUiSolidFade) / 4},
+        {"ps_splash_vignette", SpvStage::Fragment,  true,  kPsSplashVignette,  sizeof(kPsSplashVignette) / 4},
+        {"ps_additive_glow",   SpvStage::Fragment,  true,  kPsAdditiveGlow,    sizeof(kPsAdditiveGlow) / 4},
+        {"ps_gamma_ramp",      SpvStage::Fragment,  true,  kPsGammaRamp,       sizeof(kPsGammaRamp) / 4},
+        {"ps_alpha_cutout",    SpvStage::Fragment,  true,  kPsAlphaCutout,     sizeof(kPsAlphaCutout) / 4},
+        {"ps_lambert_diffuse", SpvStage::Fragment,  true,  kPsLambertDiffuse,  sizeof(kPsLambertDiffuse) / 4},
+        {"ps_blinn_phong",     SpvStage::Fragment,  true,  kPsBlinnPhong,      sizeof(kPsBlinnPhong) / 4},
+        {"ps_fog_blend",       SpvStage::Fragment,  true,  kPsFogBlend,        sizeof(kPsFogBlend) / 4},
+        {"ps_tone_map",        SpvStage::Fragment,  true,  kPsToneMap,         sizeof(kPsToneMap) / 4},
+        {"ps_normal_unpack",   SpvStage::Fragment,  false, kPsNormalUnpack,    sizeof(kPsNormalUnpack) / 4},
+        {"cs_barrier",         SpvStage::GLCompute, false, kCsBarrier,         sizeof(kCsBarrier) / 4},
+        {"cs_lds_mubuf",       SpvStage::GLCompute, false, kCsLdsMubuf,        sizeof(kCsLdsMubuf) / 4},
+        {"cs_cull_bits",       SpvStage::GLCompute, false, kCsCullBits,        sizeof(kCsCullBits) / 4},
+        {"cs_blur_downsample", SpvStage::GLCompute, false, kCsBlurDownsample,  sizeof(kCsBlurDownsample) / 4},
     };
     return kBank;
 }
@@ -1609,7 +1755,7 @@ std::vector<CompiledSpirvShader> compileStarterShaderBank(bool relaxedFrag) {
     for (const auto& desc : bank) {
         ShaderCompileOptions opts;
         opts.foldConstants = true;
-        opts.relaxedPrecision = (desc.stage == SpvStage::Fragment) && (relaxedFrag || desc.preferRelaxed);
+        opts.relaxedPrecision = (desc.stage == SpvStage::Fragment) && (relaxedFrag && desc.preferRelaxed);
         out.push_back(compileGcnToSpirv(
             reinterpret_cast<const u8*>(desc.words),
             desc.wordCount * sizeof(u32),

@@ -48,16 +48,29 @@ struct EngineHolder {
     struct PreloadSnapshot {
         bool running = false;
         bool done = false;
-        std::string phase = "CACHE";
+        std::string phase = "CPU";
         std::string detail = "Idle";
         gunther::f32 progress = 0.0f;
         gunther::u32 shadersCached = 0;
         gunther::u32 shadersCompiled = 0;
         gunther::u32 pipelinesWarmed = 0;
+        gunther::u32 texturesWarmed = 0;
         gunther::u64 elapsedMs = 0;
+        std::string socLabel;
+        std::string gpuLabel;
+        std::string tuneSummary;
+        gunther::f32 cpuBwMBs = 0.0f;
+        gunther::f32 crcMBs = 0.0f;
+        gunther::f32 aniso = 1.0f;
+        bool fp16Mode = true;
+        std::string bcnMode;
+        gunther::f32 sweetScale = 1.0f;
+        gunther::u32 jitCap = 4;
     };
     mutable std::mutex preloadStateMutex_;
     PreloadSnapshot preloadStatus_{};
+    PreloadSnapshot hwProbeCache_{};
+    std::atomic<bool> hwProbeDone_{false};
     std::mutex preloadThreadMutex_;
     std::thread preloadThread_;
     std::atomic<bool> preloadRunning_{false};
@@ -214,18 +227,25 @@ struct EngineHolder {
         preloadStop_.store(false, std::memory_order_release);
         preloadRunning_.store(true, std::memory_order_release);
 
+        const bool needHwProbe = !hwProbeDone_.load(std::memory_order_acquire);
         {
             PreloadSnapshot init;
+            if (!needHwProbe) {
+                std::lock_guard<std::mutex> lk(preloadStateMutex_);
+                init = hwProbeCache_;
+            }
             init.running = true;
             init.done = false;
-            init.phase = "CACHE";
-            init.detail = reasonLabel.empty() ? "Scanning shader cache" : reasonLabel;
-            init.progress = 0.04f;
+            init.phase = needHwProbe ? "CPU" : "CACHE";
+            init.detail = reasonLabel.empty()
+                ? (needHwProbe ? "Probing CPU topology & ISA" : "Warming shader & pipeline cache")
+                : reasonLabel;
+            init.progress = needHwProbe ? 0.04f : 0.46f;
             init.shadersCached = static_cast<gunther::u32>(vkBackend.cachedShaderCount());
             updatePreloadStatus(init);
         }
 
-        preloadThread_ = std::thread([this, reasonLabel]() {
+        preloadThread_ = std::thread([this, reasonLabel, needHwProbe]() {
             const auto t0 = std::chrono::steady_clock::now();
             auto elapsedMs = [&]() -> gunther::u64 {
                 return static_cast<gunther::u64>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -234,39 +254,130 @@ struct EngineHolder {
             const std::string dir = getCacheDir();
             const std::string gshcPath = dir.empty() ? "" : (dir + "/gunther_shaders.gshc");
             const std::string pcachePath = dir.empty() ? "" : (dir + "/gunther_vk.pcache");
-#if defined(__ANDROID__)
-            constexpr bool kRelaxedFrag = true;
-#else
-            constexpr bool kRelaxedFrag = false;
-#endif
+
+            PreloadSnapshot cur;
+            if (!needHwProbe) {
+                std::lock_guard<std::mutex> lk(preloadStateMutex_);
+                cur = hwProbeCache_;
+            }
+            cur.running = true;
+            cur.done = false;
+            cur.shadersCached = static_cast<gunther::u32>(vkBackend.cachedShaderCount());
+            auto emit = [&](const char* phase, const std::string& detail, gunther::f32 progress) {
+                cur.phase = phase;
+                cur.detail = reasonLabel.empty() ? detail : (reasonLabel + " · " + detail);
+                cur.progress = std::clamp(progress, 0.0f, 1.0f);
+                cur.elapsedMs = elapsedMs();
+                updatePreloadStatus(cur);
+            };
+
+            if (needHwProbe) {
+                // Phase 1: Real CPU ISA / big.LITTLE topology / RAM probe
+                const auto& arch = gunther::hostArchProfile();
+                const gunther::u64 ramGiB = gunther::vm::queryHostRamBytes() / (1024ULL * 1024ULL * 1024ULL);
+                cur.socLabel = arch.archLabel;
+                emit("CPU",
+                     arch.archLabel + " · " + std::to_string(arch.cpuCores) + " cores" +
+                         (ramGiB > 0 ? (" · " + std::to_string(ramGiB) + " GiB RAM") : ""),
+                     0.08f);
+                if (!preloadStop_.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+                }
+
+                // Phase 2: Real NEON/SIMD memory fill + hardware CRC32C bandwidth micro-benchmark
+                emit("BENCH", "Measuring NEON fill & CRC32C bandwidth...", 0.14f);
+                const auto bench = gunther::runCpuProbeBench();
+                cur.cpuBwMBs = bench.memBandwidthMBs;
+                cur.crcMBs = bench.crcBandwidthMBs;
+                {
+                    char buf[128];
+                    std::snprintf(buf, sizeof(buf), "BW %.0f MB/s · CRC32C %.0f MB/s",
+                                  bench.memBandwidthMBs, bench.crcBandwidthMBs);
+                    emit("BENCH", buf, 0.22f);
+                }
+                if (!preloadStop_.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+                }
+
+                // Phase 3: Headless Vulkan GPU capability probe (works before surface attach!)
+                emit("GPU", "Probing Vulkan physical device capabilities...", 0.28f);
+                const auto gpuProbe = renderer.probeHardwareCapabilities();
+                cur.gpuLabel = gpuProbe.available ? gpuProbe.deviceName : "Vulkan Fallback";
+                cur.bcnMode = gpuProbe.supportsBcCompression ? "HW BCn" : "SW/CS BCn";
+                emit("GPU",
+                     gpuProbe.available
+                         ? (gpuProbe.deviceName + " · VK " + gpuProbe.apiVersion +
+                            (gpuProbe.supportsFloat16 ? " · FP16" : " · FP32"))
+                         : "No Vulkan GPU detected — safe software mode",
+                     0.36f);
+                if (!preloadStop_.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+                }
+
+                // Phase 4: Compute & apply custom per-SoC / per-GPU tuning profile
+                const auto tuning = gunther::computeHardwareTuningProfile(
+                    gpuProbe.deviceName, gpuProbe.vendorId,
+                    gpuProbe.supportsBcCompression, gpuProbe.supportsFloat16,
+                    gpuProbe.maxSamplerAnisotropy, gpuProbe.maxImageDimension2D, &bench);
+                cur.socLabel = tuning.socLabel;
+                cur.gpuLabel = tuning.gpuLabel;
+                cur.tuneSummary = tuning.tuneSummary;
+                cur.aniso = tuning.anisotropyLevel;
+                cur.fp16Mode = tuning.preferRelaxedFp16;
+                cur.sweetScale = tuning.recommendedResScale;
+                cur.jitCap = tuning.jitBurstCap;
+
+                vkBackend.setPreferRelaxedFp16(tuning.preferRelaxedFp16);
+                renderer.applyTuningProfile(
+                    tuning.anisotropyLevel,
+                    tuning.descriptorPoolChunk,
+                    tuning.vbArenaBytes,
+                    tuning.ibArenaBytes);
+                emulator.cpu().setJitTuning(tuning.jitHotThreshold, tuning.jitBurstCap);
+                emulator.setCoreAffinityMode(tuning.recommendedCoreMode);
+                emulator.setLowHeatPacing(tuning.lowHeatPacingDefault);
+
+                {
+                    std::lock_guard<std::mutex> lk(preloadStateMutex_);
+                    hwProbeCache_ = cur;
+                }
+                hwProbeDone_.store(true, std::memory_order_release);
+
+                emit("TUNE", tuning.tuneSummary, 0.44f);
+                if (!preloadStop_.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+                }
+            }
+
+            // Phase 5: Compile / warm 28 starter GCN->SPIR-V shaders + BCn CS + 8 staple textures + pipelines
             gunther::u32 shadersCached = static_cast<gunther::u32>(vkBackend.cachedShaderCount());
             gunther::u32 shadersCompiled = 0;
             gunther::u32 pipelinesWarmed = 0;
+            gunther::u32 texturesWarmed = 0;
 
             auto res = vkBackend.preloadShaders(
-                gshcPath, kRelaxedFrag,
+                gshcPath, cur.fp16Mode,
                 [&](const gunther::gpu::LiverpoolVkBackend::PreloadProgress& p) {
                     shadersCached = p.shadersCached;
                     shadersCompiled = p.shadersCompiled;
-                    PreloadSnapshot s;
-                    s.running = true;
-                    s.done = false;
-                    s.phase = p.phase;
-                    s.detail = reasonLabel.empty() ? p.detail : (reasonLabel + " · " + p.detail);
-                    s.progress = p.progress;
-                    s.shadersCached = p.shadersCached;
-                    s.shadersCompiled = p.shadersCompiled;
-                    s.pipelinesWarmed = pipelinesWarmed;
-                    s.elapsedMs = elapsedMs();
-                    updatePreloadStatus(s);
+                    texturesWarmed = p.texturesWarmed;
+                    cur.shadersCached = shadersCached;
+                    cur.shadersCompiled = shadersCompiled;
+                    cur.texturesWarmed = texturesWarmed;
+                    cur.pipelinesWarmed = pipelinesWarmed;
+                    emit("CACHE", p.detail, 0.46f + 0.36f * p.progress);
                 },
                 &preloadStop_);
 
             shadersCached = res.shadersCached;
             shadersCompiled = res.shadersCompiled;
+            texturesWarmed = res.texturesWarmed;
+            cur.shadersCached = shadersCached;
+            cur.shadersCompiled = shadersCompiled;
+            cur.texturesWarmed = texturesWarmed;
 
             if (!preloadStop_.load(std::memory_order_acquire)) {
-                // Build representative VS x PS & CS pipeline warmup specs from starter bank.
+                // Build representative VS x PS & CS pipeline warmup specs from the 28-shader starter bank.
                 std::vector<const gunther::shader::CompiledSpirvShader*> vsList;
                 std::vector<const gunther::shader::CompiledSpirvShader*> psList;
                 std::vector<gunther::android::WarmComputeSpec> csSpecs;
@@ -306,48 +417,22 @@ struct EngineHolder {
 
                 const auto vi = renderer.deviceInfo();
                 if (vi.active && !vi.usingFallback) {
-                    PreloadSnapshot vs;
-                    vs.running = true;
-                    vs.done = false;
-                    vs.phase = "VULKAN";
-                    vs.detail = "Warming VkPipelineCache";
-                    vs.progress = 0.78f;
-                    vs.shadersCached = shadersCached;
-                    vs.shadersCompiled = shadersCompiled;
-                    vs.pipelinesWarmed = pipelinesWarmed;
-                    vs.elapsedMs = elapsedMs();
-                    updatePreloadStatus(vs);
-
+                    emit("CACHE", "Warming VkPipelineCache", 0.84f);
                     pipelinesWarmed = renderer.warmStarterPipelines([&](gunther::u32 done, gunther::u32 total) {
-                        PreloadSnapshot wp;
-                        wp.running = true;
-                        wp.done = false;
-                        wp.phase = "VULKAN";
-                        wp.detail = "Warming pipeline " + std::to_string(done) + "/" + std::to_string(total);
+                        pipelinesWarmed = done;
+                        cur.pipelinesWarmed = done;
                         const gunther::f32 frac = total > 0 ? (static_cast<gunther::f32>(done) / static_cast<gunther::f32>(total)) : 1.0f;
-                        wp.progress = 0.78f + 0.18f * frac;
-                        wp.shadersCached = shadersCached;
-                        wp.shadersCompiled = shadersCompiled;
-                        wp.pipelinesWarmed = done;
-                        wp.elapsedMs = elapsedMs();
-                        updatePreloadStatus(wp);
+                        emit("CACHE", "Warming pipeline " + std::to_string(done) + "/" + std::to_string(total),
+                             0.84f + 0.14f * frac);
                     });
 
                     if (!pcachePath.empty()) {
                         renderer.savePipelineCacheIfDirty(pcachePath);
                     }
                 } else {
-                    PreloadSnapshot vs;
-                    vs.running = true;
-                    vs.done = false;
-                    vs.phase = "VULKAN";
-                    vs.detail = "Shaders queued for Vulkan attach";
-                    vs.progress = 0.90f;
-                    vs.shadersCached = shadersCached;
-                    vs.shadersCompiled = shadersCompiled;
-                    vs.pipelinesWarmed = 0u;
-                    vs.elapsedMs = elapsedMs();
-                    updatePreloadStatus(vs);
+                    emit("CACHE", "Queued " + std::to_string(shadersCached) + " shaders + " +
+                                      std::to_string(texturesWarmed) + " textures for Vulkan",
+                         0.94f);
                 }
 
                 if (!gshcPath.empty()) {
@@ -356,24 +441,24 @@ struct EngineHolder {
             }
 
             const bool cancelled = preloadStop_.load(std::memory_order_acquire);
-            PreloadSnapshot doneSnap;
-            doneSnap.running = false;
-            doneSnap.done = !cancelled;
-            doneSnap.phase = cancelled ? "CACHE" : "READY";
-            doneSnap.detail = cancelled
+            cur.running = false;
+            cur.done = !cancelled;
+            cur.phase = cancelled ? "CPU" : "READY";
+            cur.detail = cancelled
                 ? "Preload cancelled"
-                : ("Ready (" + std::to_string(shadersCached) + " cached, " +
-                   std::to_string(pipelinesWarmed) + " pipelines)");
-            doneSnap.progress = cancelled ? 0.0f : 1.0f;
-            doneSnap.shadersCached = shadersCached;
-            doneSnap.shadersCompiled = shadersCompiled;
-            doneSnap.pipelinesWarmed = pipelinesWarmed;
-            doneSnap.elapsedMs = elapsedMs();
+                : (cur.socLabel + " ready · " + std::to_string(shadersCached) + " shd · " +
+                   std::to_string(texturesWarmed) + " tex · " + std::to_string(pipelinesWarmed) + " pipes");
+            cur.progress = cancelled ? 0.0f : 1.0f;
+            cur.shadersCached = shadersCached;
+            cur.shadersCompiled = shadersCompiled;
+            cur.pipelinesWarmed = pipelinesWarmed;
+            cur.texturesWarmed = texturesWarmed;
+            cur.elapsedMs = elapsedMs();
             if (!cancelled) {
                 preloadDone_.store(true, std::memory_order_release);
             }
             preloadRunning_.store(false, std::memory_order_release);
-            updatePreloadStatus(doneSnap);
+            updatePreloadStatus(cur);
         });
     }
 
@@ -1138,6 +1223,16 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeClearShaderCache(JNIEnv*, jo
 }
 
 JNIEXPORT void JNICALL
+Java_com_gunther_ps4emu_native_EmulatorBridge_nativeSetDeviceInfo(
+    JNIEnv* env, jobject, jstring socModel, jstring hardware, jstring board, jint apiLevel) {
+    gunther::setAndroidDeviceHints(
+        jstrToStd(env, socModel),
+        jstrToStd(env, hardware),
+        jstrToStd(env, board),
+        apiLevel > 0 ? static_cast<gunther::u32>(apiLevel) : 0u);
+}
+
+JNIEXPORT void JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeStartPreload(JNIEnv*, jobject) {
     engine().startPreload("", false);
 }
@@ -1146,6 +1241,10 @@ JNIEXPORT jstring JNICALL
 Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetPreloadStatusJson(JNIEnv* env, jobject) {
     auto s = engine().getPreloadStatus();
     const float safeProg = std::isfinite(s.progress) ? std::clamp(s.progress, 0.0f, 1.0f) : 0.0f;
+    const float safeBw = std::isfinite(s.cpuBwMBs) ? s.cpuBwMBs : 0.0f;
+    const float safeCrc = std::isfinite(s.crcMBs) ? s.crcMBs : 0.0f;
+    const float safeAniso = std::isfinite(s.aniso) ? s.aniso : 1.0f;
+    const float safeScale = std::isfinite(s.sweetScale) ? s.sweetScale : 1.0f;
     std::ostringstream ss;
     ss << "{"
        << "\"running\":" << (s.running ? "true" : "false") << ","
@@ -1156,7 +1255,18 @@ Java_com_gunther_ps4emu_native_EmulatorBridge_nativeGetPreloadStatusJson(JNIEnv*
        << "\"shadersCached\":" << s.shadersCached << ","
        << "\"shadersCompiled\":" << s.shadersCompiled << ","
        << "\"pipelinesWarmed\":" << s.pipelinesWarmed << ","
-       << "\"elapsedMs\":" << s.elapsedMs
+       << "\"texturesWarmed\":" << s.texturesWarmed << ","
+       << "\"elapsedMs\":" << s.elapsedMs << ","
+       << "\"socLabel\":\"" << escapeJson(s.socLabel) << "\","
+       << "\"gpuLabel\":\"" << escapeJson(s.gpuLabel) << "\","
+       << "\"tuneSummary\":\"" << escapeJson(s.tuneSummary) << "\","
+       << "\"cpuBwMBs\":" << safeBw << ","
+       << "\"crcMBs\":" << safeCrc << ","
+       << "\"aniso\":" << safeAniso << ","
+       << "\"fp16Mode\":" << (s.fp16Mode ? "true" : "false") << ","
+       << "\"bcnMode\":\"" << escapeJson(s.bcnMode) << "\","
+       << "\"sweetScale\":" << safeScale << ","
+       << "\"jitCap\":" << s.jitCap
        << "}";
     return env->NewStringUTF(ss.str().c_str());
 }
