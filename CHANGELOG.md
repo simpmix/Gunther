@@ -1,5 +1,21 @@
 # Changelog
 
+## [7.5.0] - 2027-01-02 — Harmonic Orchestra Boot, Thermal Sweet Spot & Engine Overdrive
+
+### Added & Upgraded
+- **PS3-Inspired Harmonic Startup Orchestra (`ui/audio/StartupOrchestra.kt`, `StartupLoadingScreen.kt`, `SettingsScreen.kt`):**
+  - Pure-Kotlin zero-asset **44.1 kHz stereo 16-bit PCM** synthesizer (~4.8s) streamed via `AudioTrack`: whispered 5-voice detuned string fifth (`D3 + A3 + E4`, delayed vibrato, sweeping 2-pole LPF) blooming into an open **D Lydian / Maj9** orchestral chord with celesta/harp overtone arpeggio and 3-comb damped stereo hall reverb + flat Schroeder allpass diffuser.
+  - Soft-limited (`< 0.34` peak), exact cosine ramps (zero clicks), `RINGER_MODE_NORMAL` + `bootChimeEnabled` aware, smooth `250 ms` fade-out on `SKIP ▸` or game launch, subtle expanding harmonic aura rings synced to the live envelope, and **`Boot Orchestra Theme` + `PREVIEW` / `STOP ◼`** controls in `04 SYS`.
+- **Thermal Sweet Spot — Sustained Peak CPU Without Throttling (`ThermalGovernor.kt`, `host_vm.*`, `emulator.*`, `x86_64_cpu.cpp`, `jni_bridge.cpp`):**
+  - Predictive `ThermalGovernor.sampleDecision()` using `getThermalHeadroom(5)` (API 30+) → `currentThermalStatus` (API 29+) → battery temp fallback (API 28) with **thermal velocity (`dHeadroom/dt`)** and 4-stage hysteresis (`PRIME PEAK`, `SWEET SPOT`, `COOL GUARD`, `THERMAL SAVE`).
+  - Added `CoreClass::BigOnly` (excludes hot Prime core on asymmetric flagship SoCs with symmetric/4+4 fallback) + `CoreClass::PrimeOnly`, live re-pinning in `Emulator::workerLoop()`, `setLowHeatPacing(true)` (`0.20 ms` OS-sleep tail vs `1.2 ms` busy-spin tail), `kMaxJitCompilesPerSlice = 4u` burst cap, `nativeSetCoreAffinityMode` / `nativeSetLowHeatPacing` JNI hooks, and live **`THERMAL SWEET SPOT`** card in `04 SYS`.
+- **Vulkan Indexed Draw Ring, Thermal-Safe FIFO & Shader Upgrades (`vulkan_renderer.*`, `gcn_decoder.cpp`, `gcn_spirv_compiler.cpp`, `liverpool_gpu.cpp`):**
+  - Added `VK_BUFFER_USAGE_INDEX_BUFFER_BIT` ring (`drawIbArena_`, `1 → 8 MiB`) + overflow-/bounds-checked `submitOffscreenDrawIndexed()`, strictly preferred tear-free thermal-safe `VK_PRESENT_MODE_FIFO_KHR` in `createSwapchain()`, and optimized `LiverpoolGpu` index loops / degenerate-triangle & rect early-outs.
+  - Added `s_not_b32` (`OpNot=200`), `s_brev_b32` (`OpBitReverse=204`), `s_bcnt1_i32_b32` (`OpBitCount=205`), `s_ff1_i32_b32` (`FindILsb=73`), 32-bit `constBits` wrapping/shift folding, `v_min3`/`v_max3` partial/full folding, and VOP3 `v_add_i32`/`v_sub_i32`/`v_subrev_i32`.
+- **CPU Lifter & +20 Orbis HLEs (`x86_lifter.cpp`, `ir_interpreter.cpp`, `aarch64_jit.cpp`, `libkernel.cpp`, `libSceGameModules.cpp`):**
+  - Added `IMUL r, r, imm8/imm32`, `TEST r, imm32`, and `BSF`/`BSR` (`IrOp::Ctz`/`Clz`, exact `X86_64Cpu` zero-input `ZF=1` / 64-bit preserve semantics), plus 20 bounded non-duplicate HLEs (**`478`** total unique symbols, `0` duplicates).
+- **Verification:** `202/202` host C++20 tests (`0` warnings, `0` failures), `31/31` `spirv-val --target-env vulkan1.1` OK, `250/250` `sweetspot_parity` checks OK; bumped `versionCode = 15`, `versionName = "7.5.0"`.
+
 ## [7.4.0] - 2027-01-01 — Gunther × JoJo Editorial UI, Dynamic Shader Preloading, Multi-Pool Vulkan & Physics SIMD JIT
 
 ### Added & Upgraded

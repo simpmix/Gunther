@@ -13,8 +13,8 @@ android {
         applicationId = "com.gunther.ps4emu"
         minSdk = 28
         targetSdk = 35
-        versionCode = 14
-        versionName = "7.4.0"
+        versionCode = 15
+        versionName = "7.5.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
