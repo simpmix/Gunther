@@ -95,6 +95,11 @@ public:
     bool submitOffscreenDraw(u64 keyHash, const f32* vertices8, u32 vertexCount,
                              u32 width, u32 height,
                              const u8* texRgba = nullptr, u32 texW = 0, u32 texH = 0, u64 texHash = 0);
+    // Indexed draw with 32-bit indices (VK_INDEX_TYPE_UINT32). Strictly bounds-checks every index < vertexCount.
+    bool submitOffscreenDrawIndexed(u64 keyHash, const f32* vertices8, u32 vertexCount,
+                                    const u32* indices, u32 indexCount,
+                                    u32 width, u32 height,
+                                    const u8* texRgba = nullptr, u32 texW = 0, u32 texH = 0, u64 texHash = 0);
 
 private:
     static constexpr u32 kOffscreenSlots = 2;
@@ -172,7 +177,7 @@ private:
 
     bool ensureHostArena(HostArena& arena, VkBufferUsageFlags usage,
                          VkDeviceSize minSlotBytes, VkDeviceSize defaultTotalBytes,
-                         VkDeviceSize maxTotalBytes);
+                         VkDeviceSize maxTotalBytes, VkDeviceSize slotAlign = 0);
     void destroyHostArena(HostArena& arena);
     void flushArenaRange(const HostArena& arena, VkDeviceSize offset, VkDeviceSize size) const;
     void reapRetiredResourcesLocked();
@@ -209,6 +214,7 @@ private:
     VkDeviceSize minUboAlign_ = 256;
     VkDeviceSize nonCoherentAtomSize_ = 64;
     VkDeviceSize vertexAlign_ = 256;
+    VkDeviceSize indexAlign_ = 64;
     bool anisotropyEnabled_ = false;
     f32 maxAnisotropy_ = 1.0f;
 
@@ -233,6 +239,7 @@ private:
     VkPipeline boundPipeline_ = VK_NULL_HANDLE;
     VkDescriptorSet boundDescSet_ = VK_NULL_HANDLE;
     VkBuffer boundVb_ = VK_NULL_HANDLE;
+    VkBuffer boundIb_ = VK_NULL_HANDLE;
     u32 boundViewportW_ = 0;
     u32 boundViewportH_ = 0;
     bool defaultTexReady_ = false;
@@ -283,6 +290,7 @@ private:
     bool offscreenHasContent_ = false;
 
     HostArena drawVbArena_{};
+    HostArena drawIbArena_{};
     HostArena uploadStagingArena_{};
     std::vector<RetiredBuffer> retiredBuffers_;
 

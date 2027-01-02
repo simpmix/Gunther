@@ -40,6 +40,10 @@ const char* sop1Name(u32 op) {
     switch (op) {
         case 3: return "s_mov_b32";
         case 4: return "s_mov_b64";
+        case 7: return "s_not_b32";
+        case 11: return "s_brev_b32";
+        case 15: return "s_bcnt1_i32_b32";
+        case 19: return "s_ff1_i32_b32";
         case 28: return "s_wqm_b64";
         case 32: return "s_swappc_b64";
         case 33: return "s_setpc_b64";

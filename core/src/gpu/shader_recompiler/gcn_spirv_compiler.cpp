@@ -96,6 +96,7 @@ u64 stageKey(u64 hash, SpvStage stage) {
 
 struct LoweredContext {
     std::unordered_map<SpvId, f32> constF32;
+    std::unordered_map<SpvId, u32> constBits;
     std::unordered_map<SpvId, SpvId> bitcastToU32;
     std::unordered_map<SpvId, SpvId> bitcastToI32;
     std::unordered_map<SpvId, SpvId> bitcastToF32;
@@ -105,7 +106,12 @@ struct LoweredContext {
     SpvId makeConstF32(SpirvEmitter& spv, f32 v) {
         if (!std::isfinite(v)) v = 0.0f;
         SpvId id = spv.constF32(v);
-        if (fold) constF32[id] = v;
+        if (fold) {
+            u32 bits = 0;
+            std::memcpy(&bits, &v, 4);
+            constF32[id] = v;
+            constBits[id] = bits;
+        }
         return id;
     }
 
@@ -113,7 +119,10 @@ struct LoweredContext {
         f32 v = 0.0f;
         std::memcpy(&v, &bits, 4);
         SpvId id = spv.constF32(v);
-        if (fold && std::isfinite(v)) constF32[id] = v;
+        if (fold) {
+            constBits[id] = bits;
+            if (std::isfinite(v)) constF32[id] = v;
+        }
         return id;
     }
 
@@ -121,6 +130,14 @@ struct LoweredContext {
         if (!fold) return false;
         auto it = constF32.find(id);
         if (it == constF32.end()) return false;
+        out = it->second;
+        return true;
+    }
+
+    bool getConstBits(SpvId id, u32& out) const {
+        if (!fold) return false;
+        auto it = constBits.find(id);
+        if (it == constBits.end()) return false;
         out = it->second;
         return true;
     }
@@ -199,30 +216,27 @@ SpvId resolveSrcF32(u32 src, u32 literalWord,
 
 SpvId emitBitwiseF32(SpirvEmitter& spv, LoweredContext& lctx, u16 op, SpvId f32Ty, SpvId u32Ty, SpvId a, SpvId b) {
     if (lctx.fold) {
-        f32 fa = 0.0f, fb = 0.0f;
-        bool ca = lctx.getConst(a, fa), cb = lctx.getConst(b, fb);
         u32 ua = 0, ub = 0;
-        std::memcpy(&ua, &fa, 4);
-        std::memcpy(&ub, &fb, 4);
+        bool ca = lctx.getConstBits(a, ua), cb = lctx.getConstBits(b, ub);
         if (op == OpBitwiseAnd) {
-            if ((ca && ua == 0u) || (cb && ub == 0u)) return lctx.makeConstF32(spv, 0.0f);
+            if ((ca && ua == 0u) || (cb && ub == 0u)) return lctx.makeConstBitsF32(spv, 0u);
             if (a == b) return a;
         } else if (op == OpBitwiseOr) {
             if (ca && ua == 0u) return b;
             if (cb && ub == 0u) return a;
             if (a == b) return a;
         } else if (op == OpBitwiseXor) {
-            if (a == b) return lctx.makeConstF32(spv, 0.0f);
+            if (a == b) return lctx.makeConstBitsF32(spv, 0u);
             if (ca && ua == 0u) return b;
             if (cb && ub == 0u) return a;
         } else if (op == OpIAdd) {
             if (ca && ua == 0u) return b;
             if (cb && ub == 0u) return a;
         } else if (op == OpISub) {
-            if (a == b) return lctx.makeConstF32(spv, 0.0f);
+            if (a == b) return lctx.makeConstBitsF32(spv, 0u);
             if (cb && ub == 0u) return a;
         } else if (op == OpIMul) {
-            if ((ca && ua == 0u) || (cb && ub == 0u)) return lctx.makeConstF32(spv, 0.0f);
+            if ((ca && ua == 0u) || (cb && ub == 0u)) return lctx.makeConstBitsF32(spv, 0u);
             if (ca && ua == 1u) return b;
             if (cb && ub == 1u) return a;
         }
@@ -251,12 +265,13 @@ SpvId emitBitwiseF32(SpirvEmitter& spv, LoweredContext& lctx, u16 op, SpvId f32T
 SpvId emitShiftF32(SpirvEmitter& spv, LoweredContext& lctx, u16 op,
                    SpvId f32Ty, SpvId u32Ty, SpvId i32Ty, SpvId val, SpvId amt) {
     if (lctx.fold) {
-        f32 fv = 0.0f, fa = 0.0f;
-        bool cv = lctx.getConst(val, fv), ca = lctx.getConst(amt, fa);
         u32 uv = 0, ua = 0;
-        std::memcpy(&uv, &fv, 4);
-        std::memcpy(&ua, &fa, 4);
+        bool cv = lctx.getConstBits(val, uv), ca = lctx.getConstBits(amt, ua);
         if (ca && (ua & 31u) == 0u) return val;
+        if (cv && uv == 0u) return lctx.makeConstBitsF32(spv, 0u);
+        if (op == OpShiftRightArithmetic && cv && uv == 0xFFFFFFFFu) {
+            return lctx.makeConstBitsF32(spv, 0xFFFFFFFFu);
+        }
         if (cv && ca) {
             u32 sh = ua & 31u;
             u32 r = 0;
@@ -345,6 +360,51 @@ SpvId emitFmaF32(SpirvEmitter& spv, LoweredContext& lctx, SpvId f32Ty, SpvId a, 
     (void)cZero;
     SpvId res = spv.allocId();
     spv.emitGlslExt(GlslFma, f32Ty, res, {a, b, c});
+    lctx.markRelaxed(spv, res);
+    return res;
+}
+
+SpvId emitMinMax3F32(SpirvEmitter& spv, LoweredContext& lctx, SpvId f32Ty,
+                     bool isMax, SpvId a, SpvId b, SpvId c) {
+    const u32 extOp = isMax ? GlslFMax : GlslFMin;
+    auto fold2 = [&](f32 x, f32 y) -> f32 { return isMax ? std::fmax(x, y) : std::fmin(x, y); };
+    if (lctx.fold) {
+        f32 constVal = 0.0f;
+        bool hasConst = false;
+        std::array<SpvId, 3> dyn{};
+        u32 dynCount = 0;
+        for (SpvId x : {a, b, c}) {
+            f32 fx = 0.0f;
+            if (lctx.getConst(x, fx)) {
+                constVal = hasConst ? fold2(constVal, fx) : fx;
+                hasConst = true;
+            } else {
+                bool dup = false;
+                for (u32 i = 0; i < dynCount; ++i) {
+                    if (dyn[i] == x) { dup = true; break; }
+                }
+                if (!dup) dyn[dynCount++] = x;
+            }
+        }
+        if (dynCount == 0u) return lctx.makeConstF32(spv, constVal);
+        if (hasConst) dyn[dynCount++] = lctx.makeConstF32(spv, constVal);
+        if (dynCount == 1u) return dyn[0];
+        SpvId acc = spv.allocId();
+        spv.emitGlslExt(extOp, f32Ty, acc, {dyn[0], dyn[1]});
+        lctx.markRelaxed(spv, acc);
+        if (dynCount == 3u) {
+            SpvId res = spv.allocId();
+            spv.emitGlslExt(extOp, f32Ty, res, {acc, dyn[2]});
+            lctx.markRelaxed(spv, res);
+            return res;
+        }
+        return acc;
+    }
+    SpvId t = spv.allocId();
+    spv.emitGlslExt(extOp, f32Ty, t, {a, b});
+    lctx.markRelaxed(spv, t);
+    SpvId res = spv.allocId();
+    spv.emitGlslExt(extOp, f32Ty, res, {t, c});
     lctx.markRelaxed(spv, res);
     return res;
 }
@@ -463,6 +523,33 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
             u32 ssrc0 = ins.word0 & 0xFFu;
             if (op == 3u /*s_mov_b32*/) {
                 sgpr[sdst] = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
+            } else if (op == 7u /*s_not_b32*/) {
+                SpvId a = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
+                SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+                SpvId ru = spv.allocId();
+                spv.emitUnary(OpNot, u32Ty, ru, au);
+                SpvId nz = spv.allocId();
+                spv.emitBinary(OpINotEqual, boolTy, nz, ru, spv.constU32(0u));
+                scc = nz;
+                sgpr[sdst] = lctx.bitcastU2F(spv, f32Ty, ru);
+            } else if (op == 11u /*s_brev_b32*/) {
+                SpvId a = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
+                SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+                SpvId ru = spv.allocId();
+                spv.emitUnary(OpBitReverse, u32Ty, ru, au);
+                sgpr[sdst] = lctx.bitcastU2F(spv, f32Ty, ru);
+            } else if (op == 15u /*s_bcnt1_i32_b32*/) {
+                SpvId a = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
+                SpvId au = lctx.bitcastF2U(spv, u32Ty, a);
+                SpvId cnt = spv.allocId();
+                spv.emitUnary(OpBitCount, u32Ty, cnt, au);
+                SpvId nz = spv.allocId();
+                spv.emitBinary(OpINotEqual, boolTy, nz, cnt, spv.constU32(0u));
+                scc = nz;
+                sgpr[sdst] = lctx.bitcastU2F(spv, f32Ty, cnt);
+            } else if (op == 19u /*s_ff1_i32_b32*/) {
+                SpvId a = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
+                sgpr[sdst] = emitFfblB32(a);
             } else if (op == 52u /*s_abs_i32*/) {
                 SpvId a = resolveSrcF32(ssrc0, ins.word1, vgpr, sgpr, spv, lctx);
                 SpvId ai = lctx.bitcastF2I(spv, i32Ty, a);
@@ -912,8 +999,8 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                 b = applyMod(rawB, 1);
                 c = applyMod(rawC, 2);
             }
-            f32 fa = 0.0f, fb = 0.0f, fc = 0.0f;
-            bool ca = lctx.getConst(a, fa), cb = lctx.getConst(b, fb), cc = lctx.getConst(c, fc);
+            f32 fa = 0.0f, fb = 0.0f;
+            bool ca = lctx.getConst(a, fa), cb = lctx.getConst(b, fb);
             bool wroteFloat = false;
             SpvId floatRes = 0;
             if (ins.mnemonic == "v_mad_f32" || ins.mnemonic == "v_fma_f32" || ins.mnemonic == "v_mad_legacy_f32") {
@@ -923,26 +1010,10 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                 SpvId prod = emitBitwiseF32(spv, lctx, OpIMul, f32Ty, u32Ty, rawA, rawB);
                 vgpr[vdst] = emitBitwiseF32(spv, lctx, OpIAdd, f32Ty, u32Ty, prod, rawC);
             } else if (ins.mnemonic == "v_min3_f32") {
-                if (lctx.fold && ca && cb && cc) floatRes = lctx.makeConstF32(spv, std::fmin(std::fmin(fa, fb), fc));
-                else {
-                    SpvId t = spv.allocId();
-                    spv.emitGlslExt(GlslFMin, f32Ty, t, {a, b});
-                    lctx.markRelaxed(spv, t);
-                    floatRes = spv.allocId();
-                    spv.emitGlslExt(GlslFMin, f32Ty, floatRes, {t, c});
-                    lctx.markRelaxed(spv, floatRes);
-                }
+                floatRes = emitMinMax3F32(spv, lctx, f32Ty, false, a, b, c);
                 wroteFloat = true;
             } else if (ins.mnemonic == "v_max3_f32") {
-                if (lctx.fold && ca && cb && cc) floatRes = lctx.makeConstF32(spv, std::fmax(std::fmax(fa, fb), fc));
-                else {
-                    SpvId t = spv.allocId();
-                    spv.emitGlslExt(GlslFMax, f32Ty, t, {a, b});
-                    lctx.markRelaxed(spv, t);
-                    floatRes = spv.allocId();
-                    spv.emitGlslExt(GlslFMax, f32Ty, floatRes, {t, c});
-                    lctx.markRelaxed(spv, floatRes);
-                }
+                floatRes = emitMinMax3F32(spv, lctx, f32Ty, true, a, b, c);
                 wroteFloat = true;
             } else if (ins.mnemonic == "v_med3_f32") {
                 SpvId lo1 = spv.allocId();
@@ -982,34 +1053,63 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                     vgpr[vdst] = lctx.bitcastU2F(spv, f32Ty, ri);
                 }
             } else if (vop3Op == 259u /*v_add_f32*/) {
-                floatRes = spv.allocId();
-                spv.emitBinary(OpFAdd, f32Ty, floatRes, a, b);
-                lctx.markRelaxed(spv, floatRes);
+                if (lctx.fold && ca && fa == 0.0f) floatRes = b;
+                else if (lctx.fold && cb && fb == 0.0f) floatRes = a;
+                else if (lctx.fold && ca && cb && std::isfinite(fa + fb)) floatRes = lctx.makeConstF32(spv, fa + fb);
+                else {
+                    floatRes = spv.allocId();
+                    spv.emitBinary(OpFAdd, f32Ty, floatRes, a, b);
+                    lctx.markRelaxed(spv, floatRes);
+                }
                 wroteFloat = true;
             } else if (vop3Op == 260u /*v_sub_f32*/) {
-                floatRes = spv.allocId();
-                spv.emitBinary(OpFSub, f32Ty, floatRes, a, b);
-                lctx.markRelaxed(spv, floatRes);
+                if (lctx.fold && cb && fb == 0.0f) floatRes = a;
+                else if (lctx.fold && a == b) floatRes = cZero;
+                else if (lctx.fold && ca && cb && std::isfinite(fa - fb)) floatRes = lctx.makeConstF32(spv, fa - fb);
+                else {
+                    floatRes = spv.allocId();
+                    spv.emitBinary(OpFSub, f32Ty, floatRes, a, b);
+                    lctx.markRelaxed(spv, floatRes);
+                }
                 wroteFloat = true;
             } else if (vop3Op == 261u /*v_subrev_f32*/) {
-                floatRes = spv.allocId();
-                spv.emitBinary(OpFSub, f32Ty, floatRes, b, a);
-                lctx.markRelaxed(spv, floatRes);
+                if (lctx.fold && ca && fa == 0.0f) floatRes = b;
+                else if (lctx.fold && a == b) floatRes = cZero;
+                else if (lctx.fold && ca && cb && std::isfinite(fb - fa)) floatRes = lctx.makeConstF32(spv, fb - fa);
+                else {
+                    floatRes = spv.allocId();
+                    spv.emitBinary(OpFSub, f32Ty, floatRes, b, a);
+                    lctx.markRelaxed(spv, floatRes);
+                }
                 wroteFloat = true;
             } else if (vop3Op == 263u /*v_mul_legacy_f32*/ || vop3Op == 264u /*v_mul_f32*/) {
-                floatRes = spv.allocId();
-                spv.emitBinary(OpFMul, f32Ty, floatRes, a, b);
-                lctx.markRelaxed(spv, floatRes);
+                if (lctx.fold && ((ca && fa == 0.0f) || (cb && fb == 0.0f))) floatRes = cZero;
+                else if (lctx.fold && ca && fa == 1.0f) floatRes = b;
+                else if (lctx.fold && cb && fb == 1.0f) floatRes = a;
+                else if (lctx.fold && ca && cb && std::isfinite(fa * fb)) floatRes = lctx.makeConstF32(spv, fa * fb);
+                else {
+                    floatRes = spv.allocId();
+                    spv.emitBinary(OpFMul, f32Ty, floatRes, a, b);
+                    lctx.markRelaxed(spv, floatRes);
+                }
                 wroteFloat = true;
             } else if (vop3Op == 271u /*v_min_f32*/) {
-                floatRes = spv.allocId();
-                spv.emitGlslExt(GlslFMin, f32Ty, floatRes, {a, b});
-                lctx.markRelaxed(spv, floatRes);
+                if (lctx.fold && a == b) floatRes = a;
+                else if (lctx.fold && ca && cb) floatRes = lctx.makeConstF32(spv, std::fmin(fa, fb));
+                else {
+                    floatRes = spv.allocId();
+                    spv.emitGlslExt(GlslFMin, f32Ty, floatRes, {a, b});
+                    lctx.markRelaxed(spv, floatRes);
+                }
                 wroteFloat = true;
             } else if (vop3Op == 272u /*v_max_f32*/) {
-                floatRes = spv.allocId();
-                spv.emitGlslExt(GlslFMax, f32Ty, floatRes, {a, b});
-                lctx.markRelaxed(spv, floatRes);
+                if (lctx.fold && a == b) floatRes = a;
+                else if (lctx.fold && ca && cb) floatRes = lctx.makeConstF32(spv, std::fmax(fa, fb));
+                else {
+                    floatRes = spv.allocId();
+                    spv.emitGlslExt(GlslFMax, f32Ty, floatRes, {a, b});
+                    lctx.markRelaxed(spv, floatRes);
+                }
                 wroteFloat = true;
             } else if (vop3Op == 286u /*v_bfm_b32*/) {
                 vgpr[vdst] = emitBfmF32(spv, lctx, f32Ty, u32Ty, rawA, rawB);
@@ -1021,6 +1121,12 @@ LoweredExports lowerGcnInstructions(const GcnShaderSummary& summary,
                 vgpr[vdst] = emitShiftF32(spv, lctx, OpShiftLeftLogical, f32Ty, u32Ty, i32Ty, rawB, rawA);
             } else if (vop3Op == 290u /*v_bcnt_u32_b32 VOP2 promoted*/ || vop3Op == 360u /*v_bcnt_u32_b32*/) {
                 vgpr[vdst] = emitBitCountAdd(rawA, rawB);
+            } else if (vop3Op == 293u /*v_add_i32 VOP2 promoted*/) {
+                vgpr[vdst] = emitBitwiseF32(spv, lctx, OpIAdd, f32Ty, u32Ty, rawA, rawB);
+            } else if (vop3Op == 294u /*v_sub_i32 VOP2 promoted*/) {
+                vgpr[vdst] = emitBitwiseF32(spv, lctx, OpISub, f32Ty, u32Ty, rawA, rawB);
+            } else if (vop3Op == 295u /*v_subrev_i32 VOP2 promoted*/) {
+                vgpr[vdst] = emitBitwiseF32(spv, lctx, OpISub, f32Ty, u32Ty, rawB, rawA);
             } else if (vop3Op == 299u /*v_ldexp_f32 VOP2 promoted*/ || vop3Op == 367u /*v_ldexp_f32*/) {
                 vgpr[vdst] = emitLdexp(rawA, rawB);
             } else if (vop3Op == 336u /*v_alignbit_b32*/) {
