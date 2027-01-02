@@ -1117,6 +1117,58 @@ void registerLibKernel(HleRegistry& reg) {
     reg.registerFunc(kMod, "sceKernelMlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "sceKernelMunlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kMod, "sceKernelIsInSandbox", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
+    reg.registerFunc(kMod, "sceKernelAvailableDirectMemorySize", [](HleContext& ctx, CpuState& cpu) {
+        // (searchStart, searchEnd, alignment, physAddrOut*, sizeOut*)
+        u64 searchStart = cpu.gpr[RDI];
+        u64 searchEnd = cpu.gpr[RSI];
+        u64 align = cpu.gpr[RDX];
+        VAddr physOut = cpu.gpr[RCX];
+        VAddr sizeOut = cpu.gpr[R8];
+        u64 avail = ctx.mem.directMemoryAvailable();
+        if (searchEnd > searchStart) {
+            avail = std::min<u64>(avail, searchEnd - searchStart);
+        }
+        if (align > 1 && (align & (align - 1)) == 0) {
+            avail &= ~(align - 1);
+        }
+        if (physOut != 0) ctx.mem.write(physOut, static_cast<u64>(0));
+        if (sizeOut != 0) ctx.mem.write(sizeOut, avail);
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelGetSystemSwVersion", [](HleContext& ctx, CpuState& cpu) {
+        // SceKernelSwVersion (40 bytes): +0 u64 size, +8 char str[28], +36 u32 version
+        VAddr outPtr = cpu.gpr[RDI];
+        if (outPtr == 0) {
+            cpu.gpr[RAX] = static_cast<u64>(static_cast<i64>(SCE_KERNEL_ERROR_EINVAL));
+            return;
+        }
+        ctx.mem.zeroRange(outPtr, 40);
+        ctx.mem.write(outPtr + 0, static_cast<u64>(40));
+        ctx.mem.writeCString(outPtr + 8, "09.000.001");
+        ctx.mem.write(outPtr + 36, static_cast<u32>(0x09000001u));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "sceKernelGetTimezone", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) {
+            ctx.mem.write(cpu.gpr[RDI] + 0, static_cast<i32>(0));
+            ctx.mem.write(cpu.gpr[RDI] + 4, static_cast<i32>(0));
+        }
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadAttrGetdetachstate", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<i32>(0)); // CREATE_JOINABLE
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadAttrGetinheritsched", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<i32>(0)); // EXPLICIT_SCHED
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadAttrGetschedpolicy", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<i32>(0));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kMod, "scePthreadRwlockTryrdlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kMod, "scePthreadRwlockTrywrlock", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 }
 
 } // namespace gunther::modules

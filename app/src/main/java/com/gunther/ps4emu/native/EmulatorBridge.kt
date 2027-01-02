@@ -79,6 +79,8 @@ object EmulatorBridge {
     external fun nativeGetRewindCount(): Int
     external fun nativeSetWatchdogEnabled(enabled: Boolean)
     external fun nativeSetDecodeCacheEnabled(enabled: Boolean)
+    external fun nativeSetCoreAffinityMode(mode: Int)
+    external fun nativeSetLowHeatPacing(enabled: Boolean)
     external fun nativeReadGuestMemoryHex(addr: Long, length: Int): String
     external fun nativeRunQuickBenchmark(): String
     external fun nativeGetArchInfo(): String

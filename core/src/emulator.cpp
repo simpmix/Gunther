@@ -299,6 +299,14 @@ void Emulator::setWatchdogEnabled(bool enabled) {
     watchdogEnabled_.store(enabled, std::memory_order_relaxed);
 }
 
+void Emulator::setCoreAffinityMode(int mode) {
+    coreAffinityMode_.store(std::clamp(mode, 0, 3), std::memory_order_relaxed);
+}
+
+void Emulator::setLowHeatPacing(bool enabled) {
+    lowHeatPacing_.store(enabled, std::memory_order_relaxed);
+}
+
 void Emulator::setDecodeCacheEnabled(bool enabled) {
     std::lock_guard<std::recursive_mutex> opLock(opMutex_);
     bool settled = true;
@@ -869,7 +877,16 @@ void Emulator::clearRewind() {
 }
 
 void Emulator::workerLoop() {
-    vm::hintThreadCoreClass(vm::CoreClass::Performance);
+    auto coreClassForMode = [](int mode) -> vm::CoreClass {
+        switch (mode) {
+            case 1: return vm::CoreClass::PrimeOnly;
+            case 2: return vm::CoreClass::BigOnly;
+            case 3: return vm::CoreClass::Efficiency;
+            default: return vm::CoreClass::Performance;
+        }
+    };
+    int appliedCoreMode = coreAffinityMode_.load(std::memory_order_relaxed);
+    vm::hintThreadCoreClass(coreClassForMode(appliedCoreMode));
     u64 baseFrameBudgetUs = 1000000ULL / std::max<u32>(config_.targetFps, 15u);
     u64 nextFrameDeadlineUs = steadyNowUs();
     u64 lastFrameStampUs = steadyNowUs();
@@ -902,6 +919,11 @@ void Emulator::workerLoop() {
                 lastFrameInstrs = cpu_.state().instructionsExecuted;
             }
             workerInSlice_.store(true, std::memory_order_release);
+        }
+        const int desiredCoreMode = coreAffinityMode_.load(std::memory_order_relaxed);
+        if (desiredCoreMode != appliedCoreMode) {
+            appliedCoreMode = desiredCoreMode;
+            vm::hintThreadCoreClass(coreClassForMode(appliedCoreMode));
         }
         u64 curGen = stateGeneration_.load(std::memory_order_acquire);
         if (curGen != observedGen) {
@@ -1009,12 +1031,13 @@ void Emulator::workerLoop() {
             const u64 targetUs = (sleepUs > 0 && waitUs == sleepUs)
                                      ? nextFrameDeadlineUs
                                      : (steadyNowUs() + waitUs);
-            // Hybrid precision frame pacing: OS sleep down to 1.5ms margin, then tight yield tail
-            // eliminates 2-8ms Android timer overshoot for butter-smooth 30/60 FPS!
+            // Low-heat pacing uses a 0.20 ms final yield tail to slash idle wattage at 30/60 FPS caps;
+            // cold benchmark bursts can disable it for a snappy 1.20 ms low-jitter tail.
+            const u64 tailUs = lowHeatPacing_.load(std::memory_order_relaxed) ? 200ULL : 1200ULL;
             const u64 nowBeforeWait = steadyNowUs();
-            if (targetUs > nowBeforeWait + 1500ULL) {
+            if (targetUs > nowBeforeWait + tailUs) {
                 std::unique_lock<std::mutex> lock(stateMutex_);
-                cv_.wait_for(lock, std::chrono::microseconds(targetUs - nowBeforeWait - 1500ULL), [this] {
+                cv_.wait_for(lock, std::chrono::microseconds(targetUs - nowBeforeWait - tailUs), [this] {
                     return quitWorker_.load() || paused_.load();
                 });
             }
@@ -1103,6 +1126,8 @@ TelemetrySnapshot Emulator::telemetry() const {
     t.stabilityScore = prof.stabilityScore;
     t.watchdogEnabled = watchdogEnabled_.load(std::memory_order_relaxed);
     t.decodeCacheEnabled = cpu_.decodeCacheEnabled();
+    t.coreAffinityMode = coreAffinityMode_.load(std::memory_order_relaxed);
+    t.lowHeatPacing = lowHeatPacing_.load(std::memory_order_relaxed);
     t.activeThreads = ctx_.activeThreadCount.load(std::memory_order_relaxed);
     {
         u64 hits = cpu_.decodeCacheHits();

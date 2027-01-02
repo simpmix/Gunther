@@ -167,6 +167,10 @@ void registerLibSceVideodecAndAvPlayer(HleRegistry& reg) {
     reg.registerFunc(kAv, "sceAvPlayerGetVideoData", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
     reg.registerFunc(kAv, "sceAvPlayerGetAudioData", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
     reg.registerFunc(kAv, "sceAvPlayerSetLooping", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kAv, "sceAvPlayerPostInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kAv, "sceAvPlayerPause", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kAv, "sceAvPlayerResume", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kAv, "sceAvPlayerCurrentTime", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 0; });
 }
 
 void registerLibSceFiber(HleRegistry& reg) {
@@ -219,6 +223,10 @@ void registerLibSceFiber(HleRegistry& reg) {
         }
         cpu.gpr[RAX] = SCE_OK;
     });
+    reg.registerFunc(kMod, "sceFiberGetSelf", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<u64>(0));
+        cpu.gpr[RAX] = SCE_OK;
+    });
 }
 
 void registerLibSceImeAndDialogs(HleRegistry& reg) {
@@ -267,6 +275,7 @@ void registerLibSceNpTrophyAndOfflineNet(HleRegistry& reg) {
     });
     reg.registerFunc(kTr, "sceNpTrophyDestroyContext", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kTr, "sceNpTrophyDestroyHandle", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kTr, "sceNpTrophyAbortHandle", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 
     constexpr const char* kNet = "libSceNet";
     reg.registerFunc(kNet, "sceNetInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
@@ -281,6 +290,12 @@ void registerLibSceNpTrophyAndOfflineNet(HleRegistry& reg) {
         if (cpu.gpr[RDI] != 0) ctx.mem.write(cpu.gpr[RDI], static_cast<i32>(0)); // DISCONNECTED
         cpu.gpr[RAX] = SCE_OK;
     });
+    reg.registerFunc(kNetCtl, "sceNetCtlCheckCallback", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kNetCtl, "sceNetCtlRegisterCallback", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RDX] != 0) ctx.mem.write(cpu.gpr[RDX], static_cast<i32>(1));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kNetCtl, "sceNetCtlUnregisterCallback", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 
     constexpr const char* kHttp = "libSceHttp";
     reg.registerFunc(kHttp, "sceHttpInit", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = 1; });
@@ -314,6 +329,12 @@ void registerLibSceNpTrophyAndOfflineNet(HleRegistry& reg) {
     constexpr const char* kA3d = "libSceAudio3d";
     reg.registerFunc(kA3d, "sceAudio3dInitialize", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
     reg.registerFunc(kA3d, "sceAudio3dTerminate", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kA3d, "sceAudio3dPortOpen", [](HleContext& ctx, CpuState& cpu) {
+        if (cpu.gpr[RSI] != 0) ctx.mem.write(cpu.gpr[RSI], static_cast<u32>(1));
+        cpu.gpr[RAX] = SCE_OK;
+    });
+    reg.registerFunc(kA3d, "sceAudio3dPortClose", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
+    reg.registerFunc(kA3d, "sceAudio3dPortAdvance", [](HleContext&, CpuState& cpu) { cpu.gpr[RAX] = SCE_OK; });
 }
 
 } // namespace gunther::modules
