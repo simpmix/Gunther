@@ -51,9 +51,12 @@ import com.gunther.ps4emu.native.SettingsStore
 import com.gunther.ps4emu.native.TitleConfigStore
 import com.gunther.ps4emu.native.ValkyrieCaps
 import com.gunther.ps4emu.platform.ControllerManager
+import com.gunther.ps4emu.platform.ThermalDecision
 import com.gunther.ps4emu.platform.ThermalGovernor
+import com.gunther.ps4emu.ui.audio.LocalStartupOrchestra
 import com.gunther.ps4emu.ui.audio.LocalUiSfx
 import com.gunther.ps4emu.ui.audio.SfxType
+import com.gunther.ps4emu.ui.audio.rememberStartupOrchestra
 import com.gunther.ps4emu.ui.audio.rememberUiSfx
 import com.gunther.ps4emu.ui.screens.EmulatorScreen
 import com.gunther.ps4emu.ui.screens.InspectorScreen
@@ -93,8 +96,24 @@ fun GuntherApp(
     var tab by remember { mutableStateOf(AppTab.LIBRARY) }
     var settings by remember { mutableStateOf(SettingsStore.load(context)) }
     val sfx = rememberUiSfx(enabled = settings.uiSfxEnabled)
+    val orchestra = rememberStartupOrchestra()
     var caps by remember { mutableStateOf(ValkyrieCaps()) }
     var thermalScale by remember { mutableFloatStateOf(settings.resolutionScale) }
+    var thermalDecision by remember {
+        mutableStateOf(
+            ThermalDecision(
+                resScale = settings.resolutionScale,
+                coreMode = when (settings.thermalSweetSpotMode) {
+                    1 -> 1
+                    2 -> 2
+                    else -> 0
+                },
+                lowHeatPacing = if (settings.thermalSweetSpotMode == 2) true else settings.lowHeatPacing,
+                label = "PRIME PEAK",
+                headroomPct = 0
+            )
+        )
+    }
     var userTitles by remember { mutableStateOf(LibraryStore.loadUserTitles(context)) }
     var titleMeta by remember { mutableStateOf(LibraryStore.loadMeta(context)) }
     var activeTitle by remember { mutableStateOf("") }
@@ -143,19 +162,68 @@ fun GuntherApp(
         }
     }
 
-    // Adaptive predictive thermal scaling while actively playing
-    LaunchedEffect(tab, settings.thermalGovernorEnabled, settings.thermalAggressive, settings.resolutionScale) {
-        if (tab != AppTab.PLAYING || !settings.thermalGovernorEnabled || thermalGovernor == null) {
+    fun resolveCoreAndPacing(cfg: EmulatorSettings, autoDecision: ThermalDecision): Pair<Int, Boolean> {
+        return when (cfg.thermalSweetSpotMode) {
+            1 -> 1 to cfg.lowHeatPacing // MAX PRIME
+            2 -> 2 to true              // COOL BIG-ONLY
+            else -> if (cfg.thermalGovernorEnabled && thermalGovernor != null) {
+                autoDecision.coreMode to autoDecision.lowHeatPacing
+            } else {
+                0 to cfg.lowHeatPacing
+            }
+        }
+    }
+
+    // Adaptive predictive "Thermal Sweet Spot" governor (live while playing & on 04 SYS readout card)
+    LaunchedEffect(
+        tab,
+        settings.thermalGovernorEnabled,
+        settings.thermalAggressive,
+        settings.thermalSweetSpotMode,
+        settings.lowHeatPacing,
+        settings.resolutionScale
+    ) {
+        val gov = thermalGovernor
+        val sampleLive = (tab == AppTab.PLAYING || tab == AppTab.SETTINGS) && gov != null
+        if (!sampleLive) {
+            val (mode, pacing) = resolveCoreAndPacing(settings, thermalDecision)
             thermalScale = settings.resolutionScale
             EmulatorBridge.nativeSetResolutionScale(settings.resolutionScale)
+            EmulatorBridge.nativeSetCoreAffinityMode(mode)
+            EmulatorBridge.nativeSetLowHeatPacing(pacing)
             return@LaunchedEffect
         }
+        var lastAppliedScale = -1f
+        var lastAppliedCore = -1
+        var lastAppliedPacing: Boolean? = null
         while (true) {
-            val recommended = thermalGovernor.sampleRecommendedScale(aggressive = settings.thermalAggressive)
-            val target = minOf(settings.resolutionScale, recommended)
-            if (kotlin.math.abs(target - thermalScale) > 0.01f) {
-                thermalScale = target
-                EmulatorBridge.nativeSetResolutionScale(target)
+            val rawDecision = gov.sampleDecision(
+                aggressive = settings.thermalAggressive,
+                userLowHeatPacing = settings.lowHeatPacing
+            )
+            val (effectiveCore, effectivePacing) = resolveCoreAndPacing(settings, rawDecision)
+            val targetScale = if (tab == AppTab.PLAYING && settings.thermalGovernorEnabled) {
+                minOf(settings.resolutionScale, rawDecision.resScale)
+            } else {
+                settings.resolutionScale
+            }
+            thermalDecision = rawDecision.copy(
+                resScale = targetScale,
+                coreMode = effectiveCore,
+                lowHeatPacing = effectivePacing
+            )
+            if (kotlin.math.abs(targetScale - lastAppliedScale) > 0.01f) {
+                thermalScale = targetScale
+                lastAppliedScale = targetScale
+                EmulatorBridge.nativeSetResolutionScale(targetScale)
+            }
+            if (effectiveCore != lastAppliedCore) {
+                lastAppliedCore = effectiveCore
+                EmulatorBridge.nativeSetCoreAffinityMode(effectiveCore)
+            }
+            if (effectivePacing != lastAppliedPacing) {
+                lastAppliedPacing = effectivePacing
+                EmulatorBridge.nativeSetLowHeatPacing(effectivePacing)
             }
             delay(3000)
         }
@@ -233,6 +301,7 @@ fun GuntherApp(
     val allTitles = remember(bundledTitles, userTitles) { bundledTitles + userTitles }
 
     fun applyNativeConfig(cfg: EmulatorSettings) {
+        val (effectiveCore, effectivePacing) = resolveCoreAndPacing(cfg, thermalDecision)
         EmulatorBridge.nativeSetFilterLinear(cfg.filterLinear)
         EmulatorBridge.nativeSetSpeed(cfg.speedMultiplier)
         EmulatorBridge.nativeSetRewindConfig(cfg.rewindEnabled, cfg.rewindIntervalMs)
@@ -240,6 +309,8 @@ fun GuntherApp(
         EmulatorBridge.nativeSetDecodeCacheEnabled(cfg.decodeCacheEnabled)
         EmulatorBridge.nativeSetJitEnabled(cfg.jitEnabled)
         EmulatorBridge.nativeSetResolutionScale(cfg.resolutionScale)
+        EmulatorBridge.nativeSetCoreAffinityMode(effectiveCore)
+        EmulatorBridge.nativeSetLowHeatPacing(effectivePacing)
         onMotionToggle(cfg.motionEnabled)
         EmulatorBridge.nativeConfigure(
             width = cfg.renderWidth,
@@ -265,6 +336,7 @@ fun GuntherApp(
 
     fun launchBytes(bytes: ByteArray, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
+        orchestra.fadeOutAndStop()
         prewarmForTitle(titleId)
         val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
         applyNativeConfig(effective)
@@ -290,6 +362,7 @@ fun GuntherApp(
 
     fun launchGameDir(dirPath: String, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
+        orchestra.fadeOutAndStop()
         prewarmForTitle(dirPath)
         val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
         applyNativeConfig(effective)
@@ -315,6 +388,7 @@ fun GuntherApp(
 
     fun launchElfFile(filePath: String, name: String, titleId: String, resumeAutoSave: Boolean = false) {
         errorBanner = null
+        orchestra.fadeOutAndStop()
         prewarmForTitle(titleId)
         val effective = TitleConfigStore.load(context, titleId).applyTo(settings)
         applyNativeConfig(effective)
@@ -485,7 +559,10 @@ fun GuntherApp(
         }
     }
 
-    CompositionLocalProvider(LocalUiSfx provides sfx) {
+    CompositionLocalProvider(
+        LocalUiSfx provides sfx,
+        LocalStartupOrchestra provides orchestra
+    ) {
         GuntherTheme(personaTheme = settings.personaTheme) {
             val palette = P
             Box(modifier = Modifier.fillMaxSize().background(palette.bg)) {
@@ -623,6 +700,7 @@ fun GuntherApp(
                                         caps = caps,
                                         preloadStatus = preloadStatus,
                                         thermalScale = thermalScale,
+                                        thermalDecision = thermalDecision,
                                         connectedGamepadNames = connectedGamepads,
                                         onRewarmShaders = { rewarmShaders() },
                                         onUpdateSettings = { applySettings(it) }
@@ -648,6 +726,8 @@ fun GuntherApp(
                     StartupLoadingScreen(
                         configReady = configReady,
                         ambientMotionEnabled = settings.ambientMotionEnabled,
+                        bootChimeEnabled = settings.bootChimeEnabled,
+                        orchestra = orchestra,
                         onStatusUpdate = { preloadStatus = it },
                         onFinished = {
                             refreshCaps()

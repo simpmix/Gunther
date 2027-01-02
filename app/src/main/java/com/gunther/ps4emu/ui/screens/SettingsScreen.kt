@@ -38,6 +38,9 @@ import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.EmulatorSettings
 import com.gunther.ps4emu.native.PreloadStatus
 import com.gunther.ps4emu.native.ValkyrieCaps
+import com.gunther.ps4emu.platform.ThermalDecision
+import com.gunther.ps4emu.platform.ThermalGovernor
+import com.gunther.ps4emu.ui.audio.LocalStartupOrchestra
 import com.gunther.ps4emu.ui.audio.LocalUiSfx
 import com.gunther.ps4emu.ui.audio.SfxType
 import com.gunther.ps4emu.ui.components.EditorialCheckerRibbon
@@ -56,6 +59,7 @@ fun SettingsScreen(
     caps: ValkyrieCaps,
     preloadStatus: PreloadStatus = PreloadStatus(),
     thermalScale: Float,
+    thermalDecision: ThermalDecision = ThermalDecision(resScale = thermalScale),
     connectedGamepadNames: List<String>,
     onRewarmShaders: () -> Unit = {},
     onUpdateSettings: (EmulatorSettings) -> Unit
@@ -66,6 +70,8 @@ fun SettingsScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val sfx = LocalUiSfx.current
+    val orchestra = LocalStartupOrchestra.current
+    val orchestraPlaying = orchestra?.isPlaying?.collectAsState()?.value ?: false
     val scope = rememberCoroutineScope()
     var notice by remember { mutableStateOf<String?>(null) }
     var benchOut by remember { mutableStateOf("") }
@@ -381,6 +387,37 @@ fun SettingsScreen(
                     onUpdateSettings(settings.copy(uiSfxEnabled = next))
                     notice = if (next) "SFX ON" else "SFX OFF"
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        SettingToggleRow("Boot Orchestra Theme", settings.bootChimeEnabled, palette.yellow) { next ->
+                            playToggle(next)
+                            if (!next) orchestra?.fadeOutAndStop()
+                            onUpdateSettings(settings.copy(bootChimeEnabled = next))
+                            notice = if (next) "CHIME ON" else "CHIME OFF"
+                        }
+                    }
+                    PersonaActionButton(
+                        label = if (orchestraPlaying) "STOP ◼" else "PREVIEW",
+                        backgroundColor = if (orchestraPlaying) palette.yellow else palette.surfaceElevated,
+                        contentColor = if (orchestraPlaying) palette.onAccent(palette.yellow) else palette.yellow,
+                        borderColor = palette.yellow.copy(alpha = 0.65f),
+                        verticalPadding = 6.dp,
+                        onClick = {
+                            if (orchestraPlaying) {
+                                orchestra?.fadeOutAndStop()
+                                notice = "FADE OUT"
+                            } else {
+                                sfx?.play(SfxType.TAP)
+                                orchestra?.play(context, enabled = true, forcePreview = true)
+                                notice = "ORCHESTRA"
+                            }
+                        }
+                    )
+                }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("MASTER VOLUME", style = MonoTabularStyle, color = palette.textMuted, fontSize = 8.sp, fontWeight = FontWeight.Bold)
                     Text("${(settings.masterVolume * 100).toInt()}%", style = MonoTabularStyle, color = palette.yellow, fontSize = 9.sp, fontWeight = FontWeight.Bold)
@@ -478,6 +515,23 @@ fun SettingsScreen(
                     playToggle(it)
                     onUpdateSettings(settings.copy(thermalGovernorEnabled = it))
                 }
+                ThermalSweetSpotCard(
+                    decision = thermalDecision,
+                    effectiveScale = thermalScale,
+                    sweetSpotMode = settings.thermalSweetSpotMode,
+                    lowHeatPacing = settings.lowHeatPacing,
+                    governorEnabled = settings.thermalGovernorEnabled,
+                    onModeSelect = { mode ->
+                        sfx?.play(SfxType.TAP)
+                        onUpdateSettings(settings.copy(thermalSweetSpotMode = mode))
+                        notice = ThermalGovernor.sweetSpotModeLabel(mode)
+                    },
+                    onLowHeatPacingChange = { next ->
+                        playToggle(next)
+                        onUpdateSettings(settings.copy(lowHeatPacing = next))
+                        notice = if (next) "LOW-HEAT ON" else "BURST TAIL"
+                    }
+                )
                 if (settings.thermalGovernorEnabled) {
                     Text("GOVERNOR PROFILE (NOW ${"%.2fx".format(thermalScale)})", style = MonoTabularStyle, color = palette.textMuted, fontSize = 8.sp, fontWeight = FontWeight.Bold)
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
@@ -672,6 +726,134 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+@Composable
+private fun ThermalSweetSpotCard(
+    decision: ThermalDecision,
+    effectiveScale: Float,
+    sweetSpotMode: Int,
+    lowHeatPacing: Boolean,
+    governorEnabled: Boolean,
+    onModeSelect: (Int) -> Unit,
+    onLowHeatPacingChange: (Boolean) -> Unit
+) {
+    val palette = P
+    val stageAccent = when (decision.label.uppercase()) {
+        "THERMAL SAVE" -> palette.danger
+        "COOL GUARD" -> palette.yellow
+        "SWEET SPOT" -> palette.primary
+        else -> palette.cyan
+    }
+    val headroomFraction = (decision.headroomPct / 100f).coerceIn(0f, 1f)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.inkDark)
+            .border(1.dp, if (governorEnabled) stageAccent.copy(alpha = 0.55f) else palette.border)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "THERMAL SWEET SPOT",
+                style = MonoTabularStyle,
+                color = palette.ink,
+                fontSize = 8.4.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = 0.8.sp
+            )
+            Box(
+                modifier = Modifier
+                    .clip(SlantRectShape(2.5.dp))
+                    .background(stageAccent)
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = decision.label,
+                    style = MonoTabularStyle,
+                    color = palette.onAccent(stageAccent),
+                    fontSize = 7.4.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 0.6.sp
+                )
+            }
+        }
+
+        PersonaStatBar(
+            fraction = headroomFraction,
+            fillColor = stageAccent,
+            height = 6.dp
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ThermalMetricCell("HEADROOM", "${decision.headroomPct}%", stageAccent, Modifier.weight(1f))
+            ThermalMetricCell("CORE MODE", ThermalGovernor.coreModeLabel(decision.coreMode), palette.yellow, Modifier.weight(1.25f))
+            ThermalMetricCell("SCALE", "%.2fx".format(effectiveScale), palette.cyan, Modifier.weight(0.95f))
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf(
+                0 to "AUTO",
+                1 to "MAX",
+                2 to "COOL"
+            ).forEach { (mode, lbl) ->
+                val accent = when (mode) {
+                    1 -> palette.danger
+                    2 -> palette.cyan
+                    else -> palette.primary
+                }
+                MonoSegment(lbl, sweetSpotMode == mode, accent, Modifier.weight(1f)) {
+                    onModeSelect(mode)
+                }
+            }
+        }
+
+        SettingToggleRow("Low-Heat Frame Pacing", lowHeatPacing, palette.cyan, onLowHeatPacingChange)
+    }
+}
+
+@Composable
+private fun ThermalMetricCell(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    val palette = P
+    Column(
+        modifier = modifier
+            .background(palette.surface.copy(alpha = 0.85f))
+            .border(1.dp, palette.border)
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(1.dp)
+    ) {
+        Text(
+            text = label,
+            style = MonoTabularStyle,
+            color = palette.textDim,
+            fontSize = 6.2.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.5.sp,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            style = MonoTabularStyle,
+            color = accent,
+            fontSize = 8.4.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1
+        )
     }
 }
 

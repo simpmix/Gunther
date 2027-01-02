@@ -24,10 +24,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -36,8 +39,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gunther.ps4emu.native.EmulatorBridge
 import com.gunther.ps4emu.native.PreloadStatus
+import com.gunther.ps4emu.ui.audio.LocalStartupOrchestra
 import com.gunther.ps4emu.ui.audio.LocalUiSfx
 import com.gunther.ps4emu.ui.audio.SfxType
+import com.gunther.ps4emu.ui.audio.StartupOrchestra
 import com.gunther.ps4emu.ui.components.AmbientGlyphDrift
 import com.gunther.ps4emu.ui.components.DiagonalSpeedLinesOverlay
 import com.gunther.ps4emu.ui.components.EditorialCheckerRibbon
@@ -71,11 +76,15 @@ private val EngineeringTips = listOf(
 fun StartupLoadingScreen(
     configReady: Boolean = true,
     ambientMotionEnabled: Boolean,
+    bootChimeEnabled: Boolean = true,
+    orchestra: StartupOrchestra? = null,
     onStatusUpdate: (PreloadStatus) -> Unit,
     onFinished: () -> Unit
 ) {
     val palette = P
+    val context = LocalContext.current
     val sfx = LocalUiSfx.current
+    val activeOrchestra = orchestra ?: LocalStartupOrchestra.current
     val haptics = LocalHapticFeedback.current
 
     var status by remember { mutableStateOf(PreloadStatus()) }
@@ -85,14 +94,30 @@ fun StartupLoadingScreen(
 
     val startTimeMs = remember { SystemClock.elapsedRealtime() }
 
+    val orchestraEnv = activeOrchestra?.envelope?.collectAsState()?.value ?: 0f
+    val orchestraProgress = activeOrchestra?.progress?.collectAsState()?.value ?: 0f
+    val smoothEnv by animateFloatAsState(
+        targetValue = orchestraEnv.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 120, easing = MotionTokens.EaseStandard),
+        label = "orchestra_env"
+    )
+
     fun finishOnce(fromSkip: Boolean) {
         if (exited) return
         exited = true
+        activeOrchestra?.fadeOutAndStop()
         if (fromSkip) {
             sfx?.play(SfxType.TAP)
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
         onFinished()
+    }
+
+    // Play original PS3-inspired harmonic orchestral bloom cleanly on startup appear
+    LaunchedEffect(activeOrchestra, bootChimeEnabled) {
+        if (!exited && bootChimeEnabled) {
+            activeOrchestra?.play(context, enabled = true)
+        }
     }
 
     // Rotate engineering tips smoothly while preloading runs
@@ -141,6 +166,12 @@ fun StartupLoadingScreen(
         targetValue = 360f,
         animationSpec = infiniteRepeatable(tween(12000, easing = LinearEasing)),
         label = "dial_rot"
+    )
+    val auraPhase by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(5200, easing = LinearEasing)),
+        label = "aura_phase"
     )
     val progressAnim by animateFloatAsState(
         targetValue = if (status.done) 1f else status.progress.coerceIn(0.04f, 0.99f),
@@ -264,6 +295,51 @@ fun StartupLoadingScreen(
                     modifier = Modifier.size(182.dp),
                     contentAlignment = Alignment.Center
                 ) {
+                    // Ultra-subtle concentric harmonic aura rings breathing with the orchestral bloom
+                    Canvas(modifier = Modifier.requiredSize(256.dp)) {
+                        val cx = size.width * 0.5f
+                        val cy = size.height * 0.5f
+                        val baseR = size.minDimension * 0.255f
+                        val maxSpread = size.minDimension * 0.235f
+                        val resonance = if (smoothEnv > 0.01f) smoothEnv else (if (status.done) 0.28f else 0.14f)
+                        val bloomBoost = (orchestraProgress * 0.35f).coerceIn(0f, 0.35f)
+
+                        // Soft luminous inner radial halo
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    phaseAccent.copy(alpha = (0.045f + resonance * 0.075f).coerceAtMost(0.12f)),
+                                    palette.cyan.copy(alpha = (0.018f + resonance * 0.030f).coerceAtMost(0.05f)),
+                                    Color.Transparent
+                                ),
+                                center = Offset(cx, cy),
+                                radius = baseR + maxSpread * (0.65f + resonance * 0.35f)
+                            ),
+                            radius = baseR + maxSpread * (0.65f + resonance * 0.35f),
+                            center = Offset(cx, cy)
+                        )
+
+                        // Three serene expanding concentric rings synced gently with bloom amplitude
+                        val ringColors = arrayOf(phaseAccent, palette.cyan, palette.yellow)
+                        for (rIdx in 0 until 3) {
+                            val offset = rIdx / 3f
+                            val p = if (ambientMotionEnabled) {
+                                (auraPhase + offset + bloomBoost * 0.4f) % 1f
+                            } else {
+                                (0.20f + rIdx * 0.28f).coerceIn(0f, 1f)
+                            }
+                            val eased = 1f - (1f - p) * (1f - p)
+                            val ringRadius = baseR + maxSpread * eased + resonance * 8.dp.toPx()
+                            val fade = sin(p * PI).toFloat().coerceIn(0f, 1f)
+                            val alpha = (fade * (0.06f + resonance * 0.16f)).coerceIn(0f, 0.22f)
+                            drawCircle(
+                                color = ringColors[rIdx].copy(alpha = alpha),
+                                radius = ringRadius,
+                                center = Offset(cx, cy),
+                                style = Stroke(width = (1.0f + (1f - eased) * 0.6f) * density)
+                            )
+                        }
+                    }
                     CornerRegistrationTicks(
                         color = phaseAccent.copy(alpha = 0.55f),
                         armDp = 12f,

@@ -484,6 +484,7 @@ data class EmulatorSettings(
     val touchOpacity: Float = 0.72f,
     val hapticsEnabled: Boolean = true,
     val uiSfxEnabled: Boolean = true,
+    val bootChimeEnabled: Boolean = true,
     val ambientMotionEnabled: Boolean = true,
     val showTouchControls: Boolean = true,
     val filterLinear: Boolean = true,
@@ -497,6 +498,8 @@ data class EmulatorSettings(
     val motionEnabled: Boolean = true,
     val thermalGovernorEnabled: Boolean = true,
     val thermalAggressive: Boolean = false,
+    val thermalSweetSpotMode: Int = 0, // 0=AUTO SWEET SPOT, 1=MAX PRIME, 2=COOL BIG-ONLY
+    val lowHeatPacing: Boolean = true,
     val compactHud: Boolean = false,
     val crtScanlines: Boolean = false,
     val orientationMode: Int = 0, // 0=AUTO_LANDSCAPE, 1=LOCK_PORTRAIT, 2=SYSTEM_FREE
@@ -588,6 +591,7 @@ object SettingsStore {
             touchOpacity = p.getFloat("touchOpacity", 0.72f),
             hapticsEnabled = p.getBoolean("hapticsEnabled", true),
             uiSfxEnabled = p.getBoolean("uiSfxEnabled", true),
+            bootChimeEnabled = p.getBoolean("bootChimeEnabled", true),
             ambientMotionEnabled = p.getBoolean("ambientMotionEnabled", true),
             showTouchControls = p.getBoolean("showTouchControls", true),
             filterLinear = p.getBoolean("filterLinear", true),
@@ -601,6 +605,8 @@ object SettingsStore {
             motionEnabled = p.getBoolean("motionEnabled", true),
             thermalGovernorEnabled = p.getBoolean("thermalGovernorEnabled", true),
             thermalAggressive = p.getBoolean("thermalAggressive", false),
+            thermalSweetSpotMode = p.getInt("thermalSweetSpotMode", 0).coerceIn(0, 2),
+            lowHeatPacing = p.getBoolean("lowHeatPacing", true),
             compactHud = p.getBoolean("compactHud", false),
             crtScanlines = p.getBoolean("crtScanlines", false),
             orientationMode = p.getInt("orientationMode", 0),
@@ -620,6 +626,7 @@ object SettingsStore {
             .putFloat("touchOpacity", s.touchOpacity)
             .putBoolean("hapticsEnabled", s.hapticsEnabled)
             .putBoolean("uiSfxEnabled", s.uiSfxEnabled)
+            .putBoolean("bootChimeEnabled", s.bootChimeEnabled)
             .putBoolean("ambientMotionEnabled", s.ambientMotionEnabled)
             .putBoolean("showTouchControls", s.showTouchControls)
             .putBoolean("filterLinear", s.filterLinear)
@@ -633,6 +640,8 @@ object SettingsStore {
             .putBoolean("motionEnabled", s.motionEnabled)
             .putBoolean("thermalGovernorEnabled", s.thermalGovernorEnabled)
             .putBoolean("thermalAggressive", s.thermalAggressive)
+            .putInt("thermalSweetSpotMode", s.thermalSweetSpotMode.coerceIn(0, 2))
+            .putBoolean("lowHeatPacing", s.lowHeatPacing)
             .putBoolean("compactHud", s.compactHud)
             .putBoolean("crtScanlines", s.crtScanlines)
             .putInt("orientationMode", s.orientationMode)
